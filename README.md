@@ -1,6 +1,6 @@
 # vxpg — Branchable, Scale-to-Zero Postgres on Virtax
 
-**`vxpg`** is a Virtax App for **instant copy-on-write PostgreSQL 17 branching, crash-consistent memory snapshots, point-in-time rollback, and transparent scale-to-zero wake-on-connect proxying** — powered by native **Virtax Guest Services** (`before-capture`, `after-start-from-point`, `after-wake` hooks) and a native **Virtax Host Service** (`virtax.cluster.Hosted/WhoIs` + `Call` at `169.254.169.254`).
+**`vxpg`** is a Virtax App for **instant copy-on-write PostgreSQL 17 branching, checkpoint-coordinated memory+disk snapshots, reversible point-in-time rollback, and transparent scale-to-zero wake-on-connect proxying** — powered by native **Virtax Guest Services** (`before-capture`, `after-start-from-point`, `after-wake` hooks) and a native **Virtax Host Service** (`virtax.cluster.Hosted/WhoIs` + `Call` at `169.254.169.254`).
 
 Built for the [Virtax Holiday Hackathon](https://virtax.dev/hackathon/) (21 Dec 2026 – 2 Jan 2027).
 
@@ -48,7 +48,7 @@ flowchart LR
 
 ## Measured Benchmarks (Virtax `0.1.17`, Build `9765f1adf02b3a3f`, Rules `9`)
 
-Measured via `vxpg bench --runs 3` using `docker.io/library/postgres:17-alpine` (1 vCPU, 512 MiB RAM).  
+Measured via `vxpg bench --runs 3` using `docker.io/library/postgres:17-alpine` (1 vCPU, 512 MiB RAM). Raw benchmark output is committed at [`docs/bench-results-virtax-0.1.17-l3.json`](docs/bench-results-virtax-0.1.17-l3.json).  
 *Note: These numbers were recorded on a single-node cluster running inside **3rd-level nested KVM (L3)** — bare-metal hosts will be significantly faster.*
 
 | Operation | Median | Min | Max | Notes |
@@ -114,9 +114,9 @@ Example output from `vxpg host-events main` (served by `vxpg-host` at `169.254.1
 - `psql` (optional, for connecting through the wake-on-connect proxy)
 
 ### 1. Register the Native Virtax Services (`cluster.toml`)
-Pre-built static `FROM scratch` images are published automatically by GitHub Actions ([`.github/workflows/ci-publish.yml`](.github/workflows/ci-publish.yml)) to GitHub Container Registry:
-- `ghcr.io/gifarz/vxpg/host:latest`
-- `ghcr.io/gifarz/vxpg/guest:latest`
+Pre-built static `FROM scratch` images (built with pinned `go.sum` dependencies) are published automatically by GitHub Actions ([`.github/workflows/ci-publish.yml`](.github/workflows/ci-publish.yml)) to GitHub Container Registry, both under immutable commit SHA tags and `:latest`:
+- `ghcr.io/gifarz/vxpg/host:6ae6ce2f38b208185f160f408e172ead93ce579d` (also `:latest`)
+- `ghcr.io/gifarz/vxpg/guest:6ae6ce2f38b208185f160f408e172ead93ce579d` (also `:latest`)
 
 Copy [`cluster/services.snippet.toml`](cluster/services.snippet.toml) into your Virtax `cluster.toml` (or build custom tags locally with `./scripts/build-services.sh my-tag`), then apply:
 ```bash
@@ -138,6 +138,10 @@ Run the full 7-stage end-to-end showcase (pinned template → create & seed via 
 export VIRTAX_API=127.0.0.1
 export VIRTAX_API_KEY="<your-api-key>"
 
+# Pre-flight check: API connectivity, worker health, registered host/guest services, psql
+node dist/cli.js doctor
+
+# Run full 7-stage live showcase
 node dist/cli.js demo
 ```
 
@@ -183,15 +187,16 @@ node dist/cli.js tree
 - `vxpg init [--memory 512] [--cpus 1] [--force]` — Build & pin warm PG17 template
 - `vxpg create <name> [--idle 120]` — Create a branch from the pinned template
 - `vxpg branch <parent> <child> [--idle 120]` — Live capture + instant CoW fork
-- `vxpg capture <name> [--note "..."]` — Capture a named crash-consistent Point
+- `vxpg capture <name> [--note "..."]` — Capture a named checkpoint-coordinated Point
 - `vxpg list` / `vxpg tree` — Show branch status & parent/child lineage DAG
 - `vxpg status <name>` — Query `/vxpg.Guest/Status` via Virtax Control API
 - `vxpg sql <name> "<SQL>" [--db postgres]` — Run SQL via `/vxpg.Guest/Query`
 - `vxpg diff <branchA> <branchB>` — Compare table row counts, byte sizes, and WAL LSN
-- `vxpg rollback <name> [pointId]` — Replace branch with target Point (zero data loss)
+- `vxpg rollback <name> [pointId] [--no-safety-point]` — Replace branch from target Point (captures a pre-rollback safety Point first by default; post-Point writes on the active branch are discarded but recoverable via the safety Point)
 - `vxpg hibernate <name>` / `vxpg wake <name>` — Manual suspend/resume
 - `vxpg host-events [name]` — View `WhoIs`-verified events from `vxpg-host`
 - `vxpg host-probe <name>` — Exercise `virtax.cluster.Hosted/Call` (`vxpg-host` → worker socket → `vxpg-guest`)
+- `vxpg doctor [--json]` — Verify Virtax API connectivity, worker health, registered services, and template status
 - `vxpg proxy [--port 5432] [--ui-port 7543]` — PG wire wake proxy + Live Web UI
 - `vxpg bench [--runs 3] [--out bench-results.json]` — Run reproducible benchmarks
 - `vxpg demo [--keep]` — Run the full 7-stage narrated showcase end-to-end
@@ -215,9 +220,21 @@ src/
   bench.ts             End-to-end benchmark suite (incl. real psql Wake-on-Connect)
   store.ts             Atomic JSON state store & lineage tree builder
   ui.ts                Built-in Live Lineage DAG & Hook Timeline dashboard
+  doctor.ts            Cluster pre-flight checker (API, workers, services, template, psql)
+  demo.ts              One-command 7-stage live showcase runner
   cli.ts               vxpg CLI entrypoint
-test/                  Unit tests + virtax/testing fake control plane integration test
+docs/                  Raw benchmark artifact (Virtax 0.1.17, L3 nested KVM)
+test/                  Unit, TCP wake-proxy, and virtax/testing fake control plane tests
 ```
+
+---
+
+## Consistency Model, Security Boundaries & Limitations
+
+- **Checkpoint-coordinated snapshots & the 5s hook window:** `HOOK_BEFORE_CAPTURE` runs `CHECKPOINT` inside a **3.5s context budget** so it finishes within Virtax init's **5s per-hook timeout** (10s worker cap). On write-heavy workloads with large dirty `shared_buffers`, `CHECKPOINT` can exceed 3.5s; Virtax will still proceed with the capture. Because a Virtax Point snapshots *both* VM RAM and disks at the same instant, a machine resumed or forked from that Point continues with its buffer pool intact, while a cold boot from disk alone relies on standard PostgreSQL WAL crash recovery.
+- **Rollback semantics:** `vxpg rollback` replaces the branch's machine with a fresh copy booted from the target Point, discarding writes made on that branch *after* the target Point. By default, `rollbackBranch()` captures a pre-rollback **safety Point** before tearing down the old VM (`--no-safety-point` disables this) so an unintended rollback can itself be undone.
+- **Manual protobuf wire codec in Go services:** Virtax currently provides official SDKs for TypeScript and Rust (`virtax`), not Go. To keep `vxpg-guest` and `vxpg-host` as tiny zero-dependency `FROM scratch` binaries without requiring a `protoc` toolchain, they use a focused protobuf wire codec (`services/guest/proto_wire.go`, `services/host/main.go`, covered by `go test` in CI) matching `guest.proto`, `init.proto`, `hosted.proto`, and `cluster.proto` in Virtax `0.1.17`. Breaking changes to those internal protos in future Virtax releases would require updating the wire helpers.
+- **Prototype security boundaries:** Built for single-tenant developer/hackathon evaluation — branches default to password `vxpg`, the local wire proxy (`127.0.0.1:5432`) declines `GSSENCRequest`/`SSLRequest` with `'N'` (plaintext on localhost), the local dashboard (`127.0.0.1:7543`, including `/api/sql`) is unauthenticated, and `vxpg-host` (`169.254.169.254`) authenticates `POST /event` callers via `Hosted/WhoIs` while allowing cluster-local VMs to read `/events` and `/probe`. Production deployments should terminate TLS at the proxy, inject per-branch passwords via Virtax Secret Stores (`client.secret`), authenticate dashboard APIs, and restrict machine network egress.
 
 ---
 

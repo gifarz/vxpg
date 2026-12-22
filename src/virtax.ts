@@ -462,7 +462,14 @@ export async function rollbackBranch(
   store: StateStore,
   branchName: string,
   targetPointId?: string,
-): Promise<{ branch: BranchRecord; pointId: string; oldMachineId: string; rollbackMs: number }> {
+  options: { captureSafetyPoint?: boolean } = {},
+): Promise<{
+  branch: BranchRecord;
+  pointId: string;
+  oldMachineId: string;
+  safetyPointId?: string;
+  rollbackMs: number;
+}> {
   const branch = store.requireBranch(branchName);
   const resolvedPointId =
     targetPointId ??
@@ -477,6 +484,25 @@ export async function rollbackBranch(
   const bootSrc = point.disks["boot"] ?? Object.values(point.disks)[0];
   if (!bootSrc) {
     throw new Error(`Point ${resolvedPointId} has no boot disk`);
+  }
+
+  // Capture a pre-rollback safety Point by default so post-Point writes remain recoverable.
+  let safetyPointId: string | undefined;
+  if (options.captureSafetyPoint !== false) {
+    try {
+      const m = await client.machine.get(branch.machineId as MachineId);
+      if (m.phase === "running" || m.phase === "hibernated" || m.phase === "paused") {
+        const { record } = await captureBranchPoint(
+          client,
+          store,
+          branchName,
+          `pre-rollback safety point (before restoring ${resolvedPointId})`,
+        );
+        safetyPointId = record.id;
+      }
+    } catch {
+      // Best-effort: if old machine is unreachable/gone, proceed with rollback.
+    }
   }
 
   const oldMachineId = branch.machineId;
@@ -526,7 +552,7 @@ export async function rollbackBranch(
     // ignore
   }
 
-  return { branch, pointId: resolvedPointId, oldMachineId, rollbackMs };
+  return { branch, pointId: resolvedPointId, oldMachineId, safetyPointId, rollbackMs };
 }
 
 export async function hibernateBranch(

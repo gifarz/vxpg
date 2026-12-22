@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { connect } from "virtax";
 import { control } from "virtax/testing";
 import { StateStore } from "../src/store.js";
+import { runDoctor } from "../src/doctor.js";
 import {
   createBranchFromTemplate,
   ensureBaseTemplate,
@@ -64,8 +65,16 @@ describe("virtax fake control plane integration", () => {
       const oldId = dev.machineId;
       const rb = await rollbackBranch(client, store, "dev");
       expect(rb.oldMachineId).toBe(oldId);
+      expect(rb.safetyPointId).toMatch(/^pnt_/);
+      expect(
+        store.listPointsForBranch("dev").some((p) => p.id === rb.safetyPointId),
+      ).toBe(true);
       expect(rb.branch.machineId).not.toBe(oldId);
       expect(rb.branch.lastPhase).toBe("running");
+
+      const doc = await runDoctor(client, store);
+      expect(doc.checks.find((c) => c.name === "virtax-api")?.ok).toBe(true);
+      expect(doc.checks.find((c) => c.name === "template")?.ok).toBe(true);
     } finally {
       await client.close();
       await fake.close();

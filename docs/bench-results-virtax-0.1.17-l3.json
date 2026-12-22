@@ -1,0 +1,72 @@
+{
+  "timestamp": "2026-12-22T05:49:36.260Z",
+  "clusterBuild": "9765f1adf02b3a3f",
+  "clusterRules": 9,
+  "environment": {
+    "virtaxRelease": "0.1.17",
+    "topology": "single-node (ctl-0 + worker-0 + ingress-0 on one Ubuntu 24.04.5 LTS host, kernel 6.17.0-42-generic)",
+    "virtualizationLayer": "L3 nested KVM (Virtax microVM -> QEMU/KVM Ubuntu 24.04 guest -> boxd 2 vCPU / 8 GiB machine)",
+    "machineSpec": "1 vCPU, 512 MiB RAM, 32 GiB local file pool",
+    "guestService": "ghcr.io/gifarz/vxpg/guest (hooks: before-capture, after-start-from-point, after-wake)",
+    "hostService": "ghcr.io/gifarz/vxpg/host (at 169.254.169.254)"
+  },
+  "image": "docker.io/library/postgres:17-alpine",
+  "metrics": [
+    {
+      "label": "Cold OCI Postgres boot -> ready",
+      "runsMs": [12289, 12321],
+      "medianMs": 12305,
+      "minMs": 12289,
+      "maxMs": 12321,
+      "notes": "initdb + WAL startup"
+    },
+    {
+      "label": "Warm pinned template -> ready",
+      "runsMs": [1834, 1889, 2035],
+      "medianMs": 1889,
+      "minMs": 1834,
+      "maxMs": 2035,
+      "notes": "CoW disk copy + memory resume"
+    },
+    {
+      "label": "Live Point capture (CHECKPOINT hook)",
+      "runsMs": [620, 477, 683],
+      "medianMs": 620,
+      "minMs": 477,
+      "maxMs": 683,
+      "notes": "includes HOOK_BEFORE_CAPTURE"
+    },
+    {
+      "label": "Instant live branch fork -> ready",
+      "runsMs": [1651, 1877, 1986],
+      "medianMs": 1877,
+      "minMs": 1651,
+      "maxMs": 1986,
+      "notes": "CoW fork + HOOK_AFTER_START_FROM_POINT"
+    },
+    {
+      "label": "Hibernate (CHECKPOINT hook)",
+      "runsMs": [1051, 934, 1238],
+      "medianMs": 1051,
+      "minMs": 934,
+      "maxMs": 1238,
+      "notes": "includes HOOK_BEFORE_CAPTURE"
+    },
+    {
+      "label": "Wake (API -> running)",
+      "runsMs": [1504, 1595, 1521],
+      "medianMs": 1521,
+      "minMs": 1504,
+      "maxMs": 1595,
+      "notes": "includes HOOK_AFTER_WAKE"
+    },
+    {
+      "label": "Wake-on-Connect (psql SELECT 1)",
+      "runsMs": [1934, 1600, 1795],
+      "medianMs": 1795,
+      "minMs": 1600,
+      "maxMs": 1934,
+      "notes": "hibernated -> TCP proxy -> query result"
+    }
+  ]
+}

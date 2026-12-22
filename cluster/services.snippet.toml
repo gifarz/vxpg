@@ -1,15 +1,17 @@
 # Add these blocks to your Virtax cluster.toml, then run: ./virtax-install up cluster.toml
-# Pre-built public images are published automatically by GitHub Actions to GHCR,
-# or build your own tags with: ./scripts/build-services.sh
+# Pinned to verified commit tag 6ae6ce2f38b208185f160f408e172ead93ce579d on GHCR
+# (host digest:  sha256:9163d6087ee29b65e13ed636c06bea4f04e5764453f3b49dddf9e402d7afc865)
+# (guest digest: sha256:f93646f68dff4117d741947ffcf9d74a9bd529e0d217552c173bece13af5fddc)
+# Rolling ":latest" tags are also published by CI on every push to main.
 
 [[cluster.host_services]]
 name = "vxpg-host"
 at = "169.254.169.254"
-image = "ghcr.io/gifarz/vxpg/host:latest"
-config = { service = "vxpg-host", version = "0.1.0" }
+image = "ghcr.io/gifarz/vxpg/host:6ae6ce2f38b208185f160f408e172ead93ce579d"
+config = { service = "vxpg-host", version = "0.2.2" }
 
 [[cluster.guest_services]]
 name = "vxpg-guest"
-image = "ghcr.io/gifarz/vxpg/guest:latest"
+image = "ghcr.io/gifarz/vxpg/guest:6ae6ce2f38b208185f160f408e172ead93ce579d"
 command = ["/vxpg-guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]

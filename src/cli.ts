@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import { formatBenchmarkMarkdown, runBenchmarks } from "./bench.js";
 import { runDemo } from "./demo.js";
 import { diffBranches, formatDiffTable } from "./diff.js";
+import { runDoctor } from "./doctor.js";
 import { startProxy } from "./proxy.js";
 import { StateStore } from "./store.js";
 import {
@@ -60,11 +61,12 @@ Usage:
   vxpg status <name>
   vxpg sql <name> "<SQL>" [--db postgres]
   vxpg diff <branchA> <branchB>
-  vxpg rollback <name> [pointId]
+  vxpg rollback <name> [pointId] [--no-safety-point]
   vxpg hibernate <name>
   vxpg wake <name>
   vxpg host-events [name]
   vxpg host-probe <name>
+  vxpg doctor [--json]
   vxpg destroy <name>
   vxpg proxy [--port 5432] [--ui-port 7543] [--default main]
   vxpg bench [--runs 3] [--out bench-results.json]
@@ -188,11 +190,28 @@ async function main(): Promise<void> {
       case "rollback": {
         const name = positional[1];
         const pointId = positional[2];
-        if (!name) throw new Error("Usage: vxpg rollback <name> [pointId]");
-        const res = await rollbackBranch(client, store, name, pointId);
+        if (!name) throw new Error("Usage: vxpg rollback <name> [pointId] [--no-safety-point]");
+        const captureSafetyPoint = !flags["no-safety-point"];
+        const res = await rollbackBranch(client, store, name, pointId, { captureSafetyPoint });
+        const safetyMsg = res.safetyPointId ? ` | safety point ${res.safetyPointId}` : "";
         console.log(
-          `Rolled back "${name}" to point ${res.pointId} in ${res.rollbackMs} ms (old ${res.oldMachineId} -> new ${res.branch.machineId})`,
+          `Rolled back "${name}" to point ${res.pointId} in ${res.rollbackMs} ms (old ${res.oldMachineId} -> new ${res.branch.machineId})${safetyMsg}`,
         );
+        break;
+      }
+
+      case "doctor": {
+        const report = await runDoctor(client, store);
+        if (flags.json) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          for (const c of report.checks) {
+            console.log(`${c.ok ? "[OK]  " : "[FAIL]"} ${c.name.padEnd(15)} ${c.detail}`);
+          }
+        }
+        if (!report.ok) {
+          process.exitCode = 1;
+        }
         break;
       }
 
