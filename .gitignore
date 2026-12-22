@@ -4,3 +4,4 @@ dist/
 *.log
 .env
 bench-results.json
+!site/bench-results.json

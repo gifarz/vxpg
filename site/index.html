@@ -33,8 +33,8 @@
       </a>
       <div class="nav-links">
         <a class="nav-link title-4" href="/" aria-current="page">Home</a>
-        <a class="nav-link title-4" href="tutorial.html">Tutorial</a>
-        <a class="nav-link title-4" href="docs.html">Docs</a>
+        <a class="nav-link title-4" href="/tutorial">Tutorial</a>
+        <a class="nav-link title-4" href="/docs">Docs</a>
       </div>
       <a class="btn btn-primary btn-pill button-sm nav-cta-desktop" href="https://github.com/gifarz/vxpg" target="_blank" rel="noopener">GitHub</a>
       <button class="nav-menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-panel">
@@ -45,18 +45,19 @@
 
   <div class="mobile-panel" id="mobile-panel" aria-hidden="true">
     <a class="heading-5" href="/">Home</a>
-    <a class="heading-5" href="tutorial.html">Tutorial</a>
-    <a class="heading-5" href="docs.html">Documentation</a>
+    <a class="heading-5" href="/tutorial">Tutorial</a>
+    <a class="heading-5" href="/docs">Documentation</a>
     <a class="heading-5" href="https://github.com/gifarz/vxpg" target="_blank" rel="noopener">GitHub repository</a>
   </div>
 
   <main id="main">
     <section class="container hero">
       <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>Verified on Virtax 0.1.17</span>
-      <h1 class="heading-1 hero-title">Branch PostgreSQL like Git.<br/>Hibernate down to zero.</h1>
+      <h1 class="heading-1 hero-title">Branch PostgreSQL like Git.<br/>Hibernate to zero.</h1>
       <p class="body-3 hero-sub">Copy on write PostgreSQL 17 databases built natively on Virtax microVMs, Guest lifecycle hooks, Host WhoIs identity verification, and a Wake on Connect wire proxy.</p>
       <div class="hero-actions">
-        <a class="btn btn-primary button-md" href="tutorial.html">Start the step by step tutorial</a>
+        <a class="btn btn-primary button-md" href="/tutorial">Start the tutorial</a>
+        <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
       <p class="caption-4 hero-proof">6.5× faster than cold initdb · 620 ms capture · 1.80 s Wake on Connect · 19 of 19 CI tests passing</p>
 
@@ -69,7 +70,10 @@
                 <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="wake">Wake</button>
                 <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="whois">WhoIs</button>
               </div>
-              <span class="caption-5 t-dim">virtax 0.1.17 · L3 nested KVM</span>
+              <div class="pane-actions">
+                <span class="caption-5 t-dim pane-meta">virtax 0.1.17 · L3 nested KVM</span>
+                <button class="copy-btn caption-5" id="showcase-copy-btn" type="button">Copy</button>
+              </div>
             </div>
             <pre class="terminal-body" data-showcase-panel="fork"><span class="t-dim">$</span> node dist/cli.js demo
 
@@ -113,33 +117,42 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
               <span class="badge badge-accent caption-5">pinned point</span>
             </div>
             <div class="dag-body">
-              <svg viewBox="0 0 420 220" role="img" aria-label="Branch lineage graph from pinned PostgreSQL 17 template to main and forked dev branches">
-                <path d="M126 110 C156 110 156 70 186 70" stroke="#313131" stroke-width="2" fill="none"/>
-                <path d="M294 70 C318 70 318 150 340 150" stroke="#10B981" stroke-width="2" fill="none"/>
-                <path d="M126 110 C156 110 156 168 186 168" stroke="#313131" stroke-width="2" stroke-dasharray="4 4" fill="none"/>
+              <svg viewBox="0 0 420 220" role="img" aria-label="Branch lineage graph from pinned PostgreSQL 17 template to main, staging, and forked dev branches">
+                <path d="M126 110 C148 110 148 62 168 62" stroke="#525252" stroke-width="2" fill="none"/>
+                <path d="M278 62 L316 62" stroke="#10B981" stroke-width="2" fill="none"/>
+                <path d="M126 110 C148 110 148 158 168 158" stroke="#525252" stroke-width="2" stroke-dasharray="4 4" fill="none"/>
 
-                <g transform="translate(14,82)">
+                <g class="dag-node" data-dag-node="seed" transform="translate(14,82)">
                   <rect width="112" height="56" rx="10" fill="#181818" stroke="#6F6F6F" stroke-width="1.5"/>
                   <text x="56" y="24" text-anchor="middle" fill="#FFFFFF" font-family="Geist Mono, monospace" font-size="11" font-weight="600">PG17 seed</text>
-                  <text x="56" y="42" text-anchor="middle" fill="#9B9B9B" font-family="Geist Mono, monospace" font-size="9">PINNED POINT</text>
+                  <text x="56" y="42" text-anchor="middle" fill="#9B9B9B" font-family="Geist Mono, monospace" font-size="8.5">PINNED POINT</text>
                 </g>
 
-                <g transform="translate(186,42)">
-                  <rect width="108" height="56" rx="10" fill="#181818" stroke="#10B981" stroke-width="1.5"/>
-                  <text x="54" y="24" text-anchor="middle" fill="#FFFFFF" font-family="Geist Mono, monospace" font-size="12" font-weight="600">main</text>
-                  <text x="54" y="42" text-anchor="middle" fill="#10B981" font-family="Geist Mono, monospace" font-size="9">RUNNING · 0/1566EF0</text>
+                <g class="dag-node" data-dag-node="main" transform="translate(168,34)">
+                  <rect width="110" height="56" rx="10" fill="#181818" stroke="#10B981" stroke-width="1.5"/>
+                  <circle cx="14" cy="21" r="3" fill="#10B981"/>
+                  <text x="59" y="24" text-anchor="middle" fill="#FFFFFF" font-family="Geist Mono, monospace" font-size="11.5" font-weight="600">main</text>
+                  <text x="55" y="42" text-anchor="middle" fill="#10B981" font-family="Geist Mono, monospace" font-size="8.5">RUN · 0/1566EF0</text>
                 </g>
 
-                <g transform="translate(186,140)">
-                  <rect width="108" height="56" rx="10" fill="#181818" stroke="#60A5FA" stroke-width="1.5"/>
-                  <text x="54" y="24" text-anchor="middle" fill="#FFFFFF" font-family="Geist Mono, monospace" font-size="12" font-weight="600">staging</text>
-                  <text x="54" y="42" text-anchor="middle" fill="#60A5FA" font-family="Geist Mono, monospace" font-size="9">HIBERNATED · 0 RAM</text>
+                <g class="dag-node" data-dag-node="dev" transform="translate(316,34)">
+                  <rect width="90" height="56" rx="10" fill="#181818" stroke="#10B981" stroke-width="1.5"/>
+                  <circle cx="14" cy="21" r="3" fill="#10B981"/>
+                  <text x="50" y="24" text-anchor="middle" fill="#FFFFFF" font-family="Geist Mono, monospace" font-size="11.5" font-weight="600">dev</text>
+                  <text x="45" y="42" text-anchor="middle" fill="#10B981" font-family="Geist Mono, monospace" font-size="8.5">COW FORK</text>
                 </g>
 
-                <g transform="translate(340,122)">
-                  <rect width="72" height="56" rx="10" fill="#181818" stroke="#10B981" stroke-width="1.5"/>
-                  <text x="36" y="24" text-anchor="middle" fill="#FFFFFF" font-family="Geist Mono, monospace" font-size="12" font-weight="600">dev</text>
-                  <text x="36" y="42" text-anchor="middle" fill="#10B981" font-family="Geist Mono, monospace" font-size="9">FORK</text>
+                <g class="dag-node" data-dag-node="staging" transform="translate(168,130)">
+                  <rect width="110" height="56" rx="10" fill="#181818" stroke="#60A5FA" stroke-width="1.5"/>
+                  <circle cx="14" cy="21" r="3" fill="#60A5FA"/>
+                  <text x="60" y="24" text-anchor="middle" fill="#FFFFFF" font-family="Geist Mono, monospace" font-size="11.5" font-weight="600">staging</text>
+                  <text x="55" y="42" text-anchor="middle" fill="#60A5FA" font-family="Geist Mono, monospace" font-size="8.5">SLEEP · 0 RAM</text>
+                </g>
+
+                <g transform="translate(316,130)">
+                  <rect width="90" height="56" rx="10" fill="#121212" stroke="#272727" stroke-width="1" stroke-dasharray="3 3"/>
+                  <text x="45" y="25" text-anchor="middle" fill="#6F6F6F" font-family="Geist Mono, monospace" font-size="9">WhoIs OK</text>
+                  <text x="45" y="41" text-anchor="middle" fill="#525252" font-family="Geist Mono, monospace" font-size="8">LSN VERIFIED</text>
                 </g>
               </svg>
             </div>
@@ -148,54 +161,82 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
       </div>
     </section>
 
-    <section class="container reveal" aria-label="Verified benchmark highlights">
+    <section class="container metric-section reveal" aria-label="Verified benchmark highlights">
       <div class="grid-4">
-        <div class="card">
+        <div class="card card-hover">
           <div class="heading-4 metric-val metric-accent">6.5×</div>
           <p class="caption-2 metric-label">Faster warm template boot compared to cold PostgreSQL initdb</p>
         </div>
-        <div class="card">
+        <div class="card card-hover">
           <div class="heading-4 metric-val">620 ms</div>
           <p class="caption-2 metric-label">Median live Point capture including before capture CHECKPOINT</p>
         </div>
-        <div class="card">
+        <div class="card card-hover">
           <div class="heading-4 metric-val">1.80 s</div>
           <p class="caption-2 metric-label">Median Wake on Connect query from hibernated microVM</p>
         </div>
-        <div class="card">
+        <div class="card card-hover">
           <div class="heading-4 metric-val">19 / 19</div>
           <p class="caption-2 metric-label">Passing CI tests across TypeScript proxy, fake control plane, and Go</p>
         </div>
       </div>
     </section>
 
-    <section class="container section reveal" id="primitives">
+    <section class="container section section-sep reveal" id="primitives">
       <div class="section-head">
         <span class="caption-3 badge">Native Virtax integration</span>
         <h2 class="heading-2">Built inside the hypervisor boundary, not wrapped around it</h2>
         <p class="body-3 section-sub">Rather than running shell commands against a plain VM, vxpg combines Guest hooks, Host WhoIs verification, pinned Points, and gRPC tunnels into one cohesive database layer.</p>
       </div>
       <div class="grid-2">
-        <article class="card">
+        <article class="card card-hover">
+          <span class="icon-tile" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="80" cy="64" r="24"/>
+              <circle cx="80" cy="192" r="24"/>
+              <circle cx="184" cy="88" r="24"/>
+              <path d="M80 88v80"/>
+              <path d="M184 112c0 36-44 36-104 56"/>
+            </svg>
+          </span>
           <h3 class="title-1" style="margin-bottom:8px">Guest Service lifecycle hooks</h3>
           <p class="body-6" style="color:var(--ink-3);margin:0">Static Go binary running inside every Postgres microVM. Flushes WAL via <code class="ic">CHECKPOINT</code> before capture, terminates inherited parent backends, reseeds the PRNG, and serves <code class="ic">Status</code>, <code class="ic">Query</code>, and <code class="ic">Metrics</code> over Unix socket.</p>
         </article>
-        <article class="card">
+        <article class="card card-hover">
+          <span class="icon-tile" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M128 24l80 32v64c0 54-34 94-80 112-46-18-80-58-80-112V56l80-32z"/>
+              <path d="M96 128l22 22 42-46"/>
+            </svg>
+          </span>
           <h3 class="title-1" style="margin-bottom:8px">Host Service WhoIs verification</h3>
           <p class="body-6" style="color:var(--ink-3);margin:0">Runs on every worker at <code class="ic">169.254.169.254</code>. Calls <code class="ic">virtax.cluster.Hosted/WhoIs</code> to authenticate caller identity, exports Prometheus metrics, and probes guests directly via <code class="ic">Hosted/Call</code>.</p>
         </article>
-        <article class="card">
+        <article class="card card-hover">
+          <span class="icon-tile" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M64 40h128a16 16 0 0 1 16 16v160l-80-48-80 48V56a16 16 0 0 1 16-16z"/>
+            </svg>
+          </span>
           <h3 class="title-1" style="margin-bottom:8px">Pinned warm template Points</h3>
           <p class="body-6" style="color:var(--ink-3);margin:0">Initializes PostgreSQL 17 once, captures a Point, and pins it with <code class="ic">client.point.pin</code> so every new branch resumes memory and copy on write storage without hitting the cold path.</p>
         </article>
-        <article class="card">
+        <article class="card card-hover">
+          <span class="icon-tile" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 256 256" fill="none" stroke="currentColor" stroke-width="18" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M40 96h168"/>
+              <path d="M172 60l36 36-36 36"/>
+              <path d="M216 160H48"/>
+              <path d="M84 124l-36 36 36 36"/>
+            </svg>
+          </span>
           <h3 class="title-1" style="margin-bottom:8px">Wake on Connect wire proxy</h3>
           <p class="body-6" style="color:var(--ink-3);margin:0">Pure TypeScript PostgreSQL v3 proxy routes <code class="ic">psql .../branch</code> over <code class="ic">client.machine.tunnel</code>, handles <code class="ic">GSSENCRequest</code> and <code class="ic">SSLRequest</code>, coalesces concurrent wakes, and hibernates idle branches.</p>
         </article>
       </div>
     </section>
 
-    <section class="container tagline-section" aria-label="Core philosophy">
+    <section class="container tagline-section section-sep" aria-label="Core philosophy">
       <p class="heading-3 tagline-text" id="tagline-reveal">
         <span class="tagline-word">Databases</span>
         <span class="tagline-word">should</span>
@@ -219,24 +260,24 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
       </p>
     </section>
 
-    <section class="container section reveal" id="how-it-works">
+    <section class="container section section-sep reveal" id="how-it-works">
       <div class="section-head">
         <span class="caption-3 badge">Three steps</span>
         <h2 class="heading-2">From fresh cluster to live branching</h2>
         <p class="body-3 section-sub">Permanent static images are published on GitHub Container Registry with pinned commit tags and checksums.</p>
       </div>
       <div class="grid-3">
-        <article class="card">
+        <article class="card card-hover">
           <span class="step-num caption-3">01</span>
           <h3 class="title-1" style="margin-bottom:8px">Register services</h3>
           <p class="body-6" style="color:var(--ink-3);margin:0">Paste the pinned GHCR snippet into <code class="ic">cluster.toml</code> and run <code class="ic">virtax-install up</code>. Confirm both services appear with <code class="ic">vxpg doctor</code>.</p>
         </article>
-        <article class="card">
+        <article class="card card-hover">
           <span class="step-num caption-3">02</span>
           <h3 class="title-1" style="margin-bottom:8px">Pin and fork</h3>
           <p class="body-6" style="color:var(--ink-3);margin:0">Initialize the warm template once, create <code class="ic">main</code>, then fork isolated copy on write branches with automatic <code class="ic">WhoIs</code> identity refresh.</p>
         </article>
-        <article class="card">
+        <article class="card card-hover">
           <span class="step-num caption-3">03</span>
           <h3 class="title-1" style="margin-bottom:8px">Connect and sleep</h3>
           <p class="body-6" style="color:var(--ink-3);margin:0">Point standard <code class="ic">psql</code> at the local proxy. Idle branches hibernate automatically and wake cleanly on the next connection.</p>
@@ -244,11 +285,11 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
       </div>
     </section>
 
-    <section class="container section reveal" id="benchmarks">
+    <section class="container section section-sep reveal" id="benchmarks">
       <div class="section-head">
         <span class="caption-3 badge">Measured evidence</span>
         <h2 class="heading-2">Real numbers from Virtax 0.1.17</h2>
-        <p class="body-3 section-sub">Three run medians measured on <code class="ic">postgres:17-alpine</code> (1 vCPU, 512 MiB RAM) inside third level nested KVM. Bare metal clusters will be faster. <a href="bench-results.json" style="color:var(--accent)">Download raw JSON</a>.</p>
+        <p class="body-3 section-sub">Three run medians measured on <code class="ic">postgres:17-alpine</code> (1 vCPU, 512 MiB RAM) inside third level nested KVM. Bare metal clusters will be faster. <a class="doc-link" href="bench-results.json">Download raw JSON</a>.</p>
       </div>
       <div class="card">
         <div class="bench-list">
@@ -291,7 +332,7 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
       </div>
     </section>
 
-    <section class="container section reveal" id="cow-fix">
+    <section class="container section section-sep reveal" id="cow-fix">
       <div class="card">
         <div class="grid-2" style="align-items:center">
           <div>
@@ -309,7 +350,7 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
       </div>
     </section>
 
-    <section class="container section reveal" id="faq">
+    <section class="container section section-sep reveal" id="faq">
       <div class="section-head">
         <span class="caption-3 badge">Questions</span>
         <h2 class="heading-2">Honest answers before you deploy</h2>
@@ -342,11 +383,12 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
       </div>
     </section>
 
-    <section class="container section reveal" style="text-align:center;display:flex;flex-direction:column;align-items:center;gap:24px">
+    <section class="container section section-sep reveal" style="text-align:center;display:flex;flex-direction:column;align-items:center;gap:24px">
       <h2 class="heading-2" style="max-width:680px">Run the complete seven stage demo on your Virtax cluster</h2>
       <p class="body-3 section-sub" style="max-width:680px">Open source under the MIT license with permanent public container images and green CI.</p>
       <div class="hero-actions">
-        <a class="btn btn-primary button-md" href="tutorial.html">Start the step by step tutorial</a>
+        <a class="btn btn-primary button-md" href="/tutorial">Start the tutorial</a>
+        <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
     </section>
   </main>
@@ -355,10 +397,10 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
     <div class="container footer-inner caption-4">
       <span>vxpg · MIT License · Built for the Virtax Holiday Hackathon 2026</span>
       <div class="footer-links">
-        <a href="tutorial.html">Tutorial</a>
-        <a href="docs.html">Docs</a>
-        <a href="privacy.html">Privacy</a>
-        <a href="terms.html">Terms</a>
+        <a href="/tutorial">Tutorial</a>
+        <a href="/docs">Docs</a>
+        <a href="/privacy">Privacy</a>
+        <a href="/terms">Terms</a>
         <a href="https://github.com/gifarz/vxpg" target="_blank" rel="noopener">GitHub</a>
       </div>
     </div>

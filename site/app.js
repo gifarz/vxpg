@@ -92,9 +92,23 @@
     });
   });
 
-  // 5. Hero showcase interactive tabs
+  // 5. Hero showcase interactive tabs, DAG focus sync & copy button
   const tabs = document.querySelectorAll("[data-showcase-tab]");
   const panels = document.querySelectorAll("[data-showcase-panel]");
+  const dagNodes = document.querySelectorAll("[data-dag-node]");
+  const dagFocusMap = {
+    fork: ["seed", "main", "dev"],
+    wake: ["main", "staging"],
+    whois: ["main", "dev"],
+  };
+  const syncDag = (key) => {
+    if (!dagNodes.length) return;
+    const active = dagFocusMap[key] || ["seed", "main", "dev", "staging"];
+    dagNodes.forEach((node) => {
+      const id = node.getAttribute("data-dag-node");
+      node.classList.toggle("is-dim", !active.includes(id));
+    });
+  };
   tabs.forEach((tab) => {
     tab.addEventListener("click", () => {
       const key = tab.getAttribute("data-showcase-tab");
@@ -102,8 +116,32 @@
       panels.forEach((p) => {
         p.classList.toggle("hidden", p.getAttribute("data-showcase-panel") !== key);
       });
+      syncDag(key);
     });
   });
+  if (tabs.length > 0) {
+    const initial = tabs[0].getAttribute("data-showcase-tab");
+    syncDag(initial);
+  }
+  const showcaseCopyBtn = document.getElementById("showcase-copy-btn");
+  if (showcaseCopyBtn) {
+    showcaseCopyBtn.addEventListener("click", async () => {
+      const activePanel = document.querySelector("[data-showcase-panel]:not(.hidden)");
+      if (!activePanel) return;
+      try {
+        await navigator.clipboard.writeText(activePanel.textContent || "");
+        const prev = showcaseCopyBtn.textContent;
+        showcaseCopyBtn.textContent = "Copied";
+        showcaseCopyBtn.classList.add("copied");
+        setTimeout(() => {
+          showcaseCopyBtn.textContent = prev || "Copy";
+          showcaseCopyBtn.classList.remove("copied");
+        }, 1600);
+      } catch {
+        showcaseCopyBtn.textContent = "Select text";
+      }
+    });
+  }
 
   // 6. Tutorial step completion tracker (localStorage)
   const stepBtns = document.querySelectorAll("[data-step-key]");

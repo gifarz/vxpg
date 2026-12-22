@@ -29,8 +29,8 @@
       </a>
       <div class="nav-links">
         <a class="nav-link title-4" href="/">Home</a>
-        <a class="nav-link title-4" href="tutorial.html" aria-current="page">Tutorial</a>
-        <a class="nav-link title-4" href="docs.html">Docs</a>
+        <a class="nav-link title-4" href="/tutorial" aria-current="page">Tutorial</a>
+        <a class="nav-link title-4" href="/docs">Docs</a>
       </div>
       <a class="btn btn-primary btn-pill button-sm nav-cta-desktop" href="https://github.com/gifarz/vxpg" target="_blank" rel="noopener">GitHub</a>
       <button class="nav-menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-panel">
@@ -41,15 +41,15 @@
 
   <div class="mobile-panel" id="mobile-panel" aria-hidden="true">
     <a class="heading-5" href="/">Home</a>
-    <a class="heading-5" href="tutorial.html">Tutorial</a>
-    <a class="heading-5" href="docs.html">Documentation</a>
+    <a class="heading-5" href="/tutorial">Tutorial</a>
+    <a class="heading-5" href="/docs">Documentation</a>
     <a class="heading-5" href="https://github.com/gifarz/vxpg" target="_blank" rel="noopener">GitHub repository</a>
   </div>
 
   <main id="main" class="container">
     <header class="page-top">
-      <span class="badge badge-accent caption-3" style="margin-bottom:16px">Interactive walkthrough</span>
-      <h1 class="heading-2" style="margin-bottom:16px">Step by step tutorial</h1>
+      <span class="badge badge-accent caption-3">Interactive walkthrough</span>
+      <h1 class="heading-2">Step by step tutorial</h1>
       <p class="body-3 section-sub" style="max-width:680px">Go from a fresh Virtax cluster to instant copy on write PostgreSQL 17 forks, reversible rollbacks, transparent Wake on Connect, and verified Host WhoIs audit logs.</p>
     </header>
 
@@ -70,8 +70,11 @@
 
       <div>
         <section class="step-card" id="step-1">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:16px">
-            <h2 class="heading-5">Step 1 · Verify your Virtax cluster</h2>
+          <div class="step-head">
+            <div class="step-head-text">
+              <span class="step-kicker caption-3">Step 1</span>
+              <h2 class="heading-5">Verify your Virtax cluster</h2>
+            </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s1" aria-pressed="false">Mark complete</button>
           </div>
           <p class="body-3" style="color:var(--ink-3)">You need a running Virtax 0.1.17 or newer cluster (single node is enough), Node.js 22 or newer, and optionally <code class="ic">psql</code>.</p>
@@ -85,7 +88,7 @@ vx node list
 node -v</pre>
           </div>
           <details class="output-toggle">
-            <summary class="caption-1">Expected output</summary>
+            <summary class="caption-1"><span>Expected output</span><span class="toggle-plus" aria-hidden="true">+</span></summary>
             <pre>The cluster runs build 9765f1adf02b3a3f.
 It applies changes by rules 9.
 NAME       KIND     ARCHITECTURE  ADDRESS         HEALTH
@@ -96,8 +99,11 @@ worker-0   worker   x86-64        10.255.255.249  alive</pre>
         </section>
 
         <section class="step-card" id="step-2">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:16px">
-            <h2 class="heading-5">Step 2 · Register native Host and Guest services</h2>
+          <div class="step-head">
+            <div class="step-head-text">
+              <span class="step-kicker caption-3">Step 2</span>
+              <h2 class="heading-5">Register native Host and Guest services</h2>
+            </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s2" aria-pressed="false">Mark complete</button>
           </div>
           <p class="body-3" style="color:var(--ink-3)">Append these blocks from <code class="ic">cluster/services.snippet.toml</code> to your <code class="ic">cluster.toml</code>. Both images are pinned to immutable GHCR commit tags published by CI.</p>
@@ -122,7 +128,7 @@ vx host-service list
 vx guest-service list</pre>
           </div>
           <details class="output-toggle">
-            <summary class="caption-1">Expected output</summary>
+            <summary class="caption-1"><span>Expected output</span><span class="toggle-plus" aria-hidden="true">+</span></summary>
             <pre>NAME       ADDRESS          IMAGE
 vxpg-host  169.254.169.254  ghcr.io/gifarz/vxpg/host:6ae6ce2f38b208185f160f408e172ead93ce579d
 NAME        IMAGE                                                              HOOKS
@@ -131,8 +137,11 @@ vxpg-guest  ghcr.io/gifarz/vxpg/guest:6ae6ce2f38b208185f160f408e172ead93ce579d  
         </section>
 
         <section class="step-card" id="step-3">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:16px">
-            <h2 class="heading-5">Step 3 · Install, test, and run doctor</h2>
+          <div class="step-head">
+            <div class="step-head-text">
+              <span class="step-kicker caption-3">Step 3</span>
+              <h2 class="heading-5">Install, test, and run doctor</h2>
+            </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s3" aria-pressed="false">Mark complete</button>
           </div>
           <p class="body-3" style="color:var(--ink-3)">Clone the repository, install dependencies cleanly with <code class="ic">npm ci</code>, run the test suite, and verify cluster readiness using <code class="ic">vxpg doctor</code>.</p>
@@ -149,8 +158,11 @@ node dist/cli.js doctor</pre>
         </section>
 
         <section class="step-card" id="step-4">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:16px">
-            <h2 class="heading-5">Step 4 · Initialize and pin the warm template</h2>
+          <div class="step-head">
+            <div class="step-head-text">
+              <span class="step-kicker caption-3">Step 4</span>
+              <h2 class="heading-5">Initialize and pin the warm template</h2>
+            </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s4" aria-pressed="false">Mark complete</button>
           </div>
           <p class="body-3" style="color:var(--ink-3)">This pulls <code class="ic">postgres:17-alpine</code> once, boots a seed microVM with <code class="ic">vxpg-guest</code> attached, creates the <code class="ic">_vxpg_lineage</code> table, captures a Point, and pins it on workers.</p>
@@ -163,8 +175,11 @@ node dist/cli.js status main</pre>
         </section>
 
         <section class="step-card" id="step-5">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:16px">
-            <h2 class="heading-5">Step 5 · Start the proxy and seed data with psql</h2>
+          <div class="step-head">
+            <div class="step-head-text">
+              <span class="step-kicker caption-3">Step 5</span>
+              <h2 class="heading-5">Start the proxy and seed data with psql</h2>
+            </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s5" aria-pressed="false">Mark complete</button>
           </div>
           <p class="body-3" style="color:var(--ink-3)">Start the PostgreSQL v3 Wake on Connect proxy on port <code class="ic">5432</code> alongside the live web dashboard on port <code class="ic">7543</code>, then connect with standard <code class="ic">psql</code>.</p>
@@ -180,8 +195,11 @@ psql "postgres://postgres:vxpg@127.0.0.1:5432/main" \
         </section>
 
         <section class="step-card" id="step-6">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:16px">
-            <h2 class="heading-5">Step 6 · Fork, drop a table, diff, and roll back</h2>
+          <div class="step-head">
+            <div class="step-head-text">
+              <span class="step-kicker caption-3">Step 6</span>
+              <h2 class="heading-5">Fork, drop a table, diff, and roll back</h2>
+            </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s6" aria-pressed="false">Mark complete</button>
           </div>
           <p class="body-3" style="color:var(--ink-3)">Forking captures a checkpointed Point of <code class="ic">main</code>, spawns <code class="ic">dev</code> from shared copy on write storage, refreshes its identity via <code class="ic">WhoIs</code>, and drops stale client connections. Rolling back saves a safety Point first by default.</p>
@@ -194,7 +212,7 @@ node dist/cli.js rollback dev
 psql "postgres://postgres:vxpg@127.0.0.1:5432/dev" -c "SELECT count(*) FROM users;"</pre>
           </div>
           <details class="output-toggle">
-            <summary class="caption-1">Expected diff output</summary>
+            <summary class="caption-1"><span>Expected diff output</span><span class="toggle-plus" aria-hidden="true">+</span></summary>
             <pre>TABLE                              main        dev  STATUS
 ----------------------------------------------------------------
 public.users                          3          -  only-a</pre>
@@ -202,8 +220,11 @@ public.users                          3          -  only-a</pre>
         </section>
 
         <section class="step-card" id="step-7">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:16px">
-            <h2 class="heading-5">Step 7 · Hibernate, Wake on Connect, and verify WhoIs</h2>
+          <div class="step-head">
+            <div class="step-head-text">
+              <span class="step-kicker caption-3">Step 7</span>
+              <h2 class="heading-5">Hibernate, Wake on Connect, and verify WhoIs</h2>
+            </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s7" aria-pressed="false">Mark complete</button>
           </div>
           <p class="body-3" style="color:var(--ink-3)">Hibernate <code class="ic">main</code> to release worker memory and CPU, then run <code class="ic">psql</code> directly against it. The proxy holds the startup handshake, wakes the microVM, and streams your query seamlessly.</p>
@@ -225,9 +246,9 @@ node dist/cli.js tree</pre>
       <span>vxpg · MIT License · Built for the Virtax Holiday Hackathon 2026</span>
       <div class="footer-links">
         <a href="/">Home</a>
-        <a href="docs.html">Docs</a>
-        <a href="privacy.html">Privacy</a>
-        <a href="terms.html">Terms</a>
+        <a href="/docs">Docs</a>
+        <a href="/privacy">Privacy</a>
+        <a href="/terms">Terms</a>
         <a href="https://github.com/gifarz/vxpg" target="_blank" rel="noopener">GitHub</a>
       </div>
     </div>
