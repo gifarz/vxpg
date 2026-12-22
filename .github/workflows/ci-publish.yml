@@ -58,13 +58,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push vxpg-guest & vxpg-host
+      - name: Build and push vxpg guest & host images
         run: |
-          OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          GUEST_LATEST="ghcr.io/${OWNER_LC}/vxpg-guest:latest"
-          GUEST_SHA="ghcr.io/${OWNER_LC}/vxpg-guest:${{ github.sha }}"
-          HOST_LATEST="ghcr.io/${OWNER_LC}/vxpg-host:latest"
-          HOST_SHA="ghcr.io/${OWNER_LC}/vxpg-host:${{ github.sha }}"
+          REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          GUEST_LATEST="ghcr.io/${REPO_LC}/guest:latest"
+          GUEST_SHA="ghcr.io/${REPO_LC}/guest:${{ github.sha }}"
+          HOST_LATEST="ghcr.io/${REPO_LC}/host:latest"
+          HOST_SHA="ghcr.io/${REPO_LC}/host:${{ github.sha }}"
 
           docker build \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \

@@ -5,11 +5,11 @@
 [[cluster.host_services]]
 name = "vxpg-host"
 at = "169.254.169.254"
-image = "ghcr.io/gifarz/vxpg-host:latest"
+image = "ghcr.io/gifarz/vxpg/host:latest"
 config = { service = "vxpg-host", version = "0.1.0" }
 
 [[cluster.guest_services]]
 name = "vxpg-guest"
-image = "ghcr.io/gifarz/vxpg-guest:latest"
+image = "ghcr.io/gifarz/vxpg/guest:latest"
 command = ["/vxpg-guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]

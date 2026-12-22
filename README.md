@@ -115,8 +115,8 @@ Example output from `vxpg host-events main` (served by `vxpg-host` at `169.254.1
 
 ### 1. Register the Native Virtax Services (`cluster.toml`)
 Pre-built static `FROM scratch` images are published automatically by GitHub Actions ([`.github/workflows/ci-publish.yml`](.github/workflows/ci-publish.yml)) to GitHub Container Registry:
-- `ghcr.io/gifarz/vxpg-host:latest`
-- `ghcr.io/gifarz/vxpg-guest:latest`
+- `ghcr.io/gifarz/vxpg/host:latest`
+- `ghcr.io/gifarz/vxpg/guest:latest`
 
 Copy [`cluster/services.snippet.toml`](cluster/services.snippet.toml) into your Virtax `cluster.toml` (or build custom tags locally with `./scripts/build-services.sh my-tag`), then apply:
 ```bash
