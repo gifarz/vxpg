@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Documentation · vxpg</title>
+  <meta name="description" content="Complete technical documentation for vxpg: Guest hooks, Host WhoIs service, PostgreSQL v3 Wake on Connect proxy, CLI reference, benchmarks, and limitations." />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <div class="nav-wrap">
+    <nav class="nav-pill" aria-label="Primary navigation">
+      <a class="nav-brand title-4" href="/">
+        <svg width="20" height="20" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#1F1F1F" stroke="#313131" stroke-width="1.5"/>
+          <circle cx="10" cy="10" r="3" fill="#10B981"/>
+          <circle cx="22" cy="11" r="3" fill="#FFFFFF"/>
+          <circle cx="22" cy="22" r="3" fill="#10B981"/>
+          <path d="M13 10h4a2 2 0 0 1 2 2v7" stroke="#9B9B9B" stroke-width="2" stroke-linecap="round"/>
+          <path d="M13 10h6" stroke="#10B981" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <span>vxpg</span>
+      </a>
+      <div class="nav-links">
+        <a class="nav-link title-4" href="/">Home</a>
+        <a class="nav-link title-4" href="tutorial.html">Tutorial</a>
+        <a class="nav-link title-4" href="docs.html" aria-current="page">Docs</a>
+      </div>
+      <a class="btn btn-primary btn-pill button-sm nav-cta-desktop" href="https://github.com/gifarz/vxpg" target="_blank" rel="noopener">GitHub</a>
+      <button class="nav-menu-btn" id="menu-toggle" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mobile-panel">
+        <span class="bars"><span class="bar"></span><span class="bar"></span></span>
+      </button>
+    </nav>
+  </div>
+
+  <div class="mobile-panel" id="mobile-panel" aria-hidden="true">
+    <a class="heading-5" href="/">Home</a>
+    <a class="heading-5" href="tutorial.html">Tutorial</a>
+    <a class="heading-5" href="docs.html">Documentation</a>
+    <a class="heading-5" href="https://github.com/gifarz/vxpg" target="_blank" rel="noopener">GitHub repository</a>
+  </div>
+
+  <main id="main" class="container">
+    <header class="page-top">
+      <span class="badge caption-3" style="margin-bottom:16px">Technical reference</span>
+      <h1 class="heading-2" style="margin-bottom:16px">Documentation</h1>
+      <p class="body-3 section-sub" style="max-width:680px">Complete reference for vxpg architecture, native Virtax services, wire protocol proxying, CLI flags, consistency guarantees, and security boundaries.</p>
+    </header>
+
+    <div class="docs-layout">
+      <aside class="sidebar" aria-label="Documentation navigation">
+        <label class="sr-only" for="docs-search">Filter documentation</label>
+        <input class="search-input body-6" id="docs-search" type="search" placeholder="Filter sections..." />
+        <a class="side-link caption-1 active" href="#overview">Overview</a>
+        <a class="side-link caption-1" href="#guest-service">Guest Service</a>
+        <a class="side-link caption-1" href="#host-service">Host Service</a>
+        <a class="side-link caption-1" href="#proxy">Wire Proxy</a>
+        <a class="side-link caption-1" href="#cli">CLI Reference</a>
+        <a class="side-link caption-1" href="#benchmarks">Benchmarks</a>
+        <a class="side-link caption-1" href="#limits">Consistency &amp; Limits</a>
+      </aside>
+
+      <div>
+        <div id="docs-empty" class="card hidden" style="text-align:center">
+          <p class="title-2" style="margin-bottom:8px">No matching documentation sections</p>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Try clearing the filter or searching for <code class="ic">WhoIs</code>, <code class="ic">CHECKPOINT</code>, <code class="ic">proxy</code>, or <code class="ic">rollback</code>.</p>
+        </div>
+
+        <section class="doc-section" id="overview" data-doc-section>
+          <h2 class="heading-4">Overview &amp; architecture</h2>
+          <p class="body-3">vxpg pairs a TypeScript control plane and PostgreSQL v3 wire proxy with two zero dependency static Go services compiled <code class="ic">FROM scratch</code> and registered natively inside your Virtax cluster.</p>
+          <ul>
+            <li><strong>Guest plane (<code class="ic">services/guest</code>):</strong> runs inside every Postgres microVM, handles Virtax init lifecycle hooks, and serves internal gRPC methods over <code class="ic">/run/virtax/services/vxpg-guest.sock</code>.</li>
+            <li><strong>Host plane (<code class="ic">services/host</code>):</strong> runs on every worker at <code class="ic">169.254.169.254:80</code>, authenticates microVM callers via <code class="ic">virtax.cluster.Hosted/WhoIs</code>, and probes guests directly over <code class="ic">Hosted/Call</code>.</li>
+            <li><strong>Control plane (<code class="ic">src/virtax.ts</code>):</strong> manages pinned warm template Points, copy on write forks, reversible rollbacks with safety Points, and state persistence in <code class="ic">~/.vxpg/state.json</code>.</li>
+            <li><strong>Data plane (<code class="ic">src/proxy.ts</code>):</strong> accepts standard <code class="ic">psql</code> and driver TCP connections, handles single flight Wake on Connect, and pipes framed traffic over <code class="ic">client.machine.tunnel</code>.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section" id="guest-service" data-doc-section>
+          <h2 class="heading-4">Guest Service (vxpg-guest)</h2>
+          <p class="body-3">Registered under <code class="ic">[[cluster.guest_services]]</code> with all three Virtax lifecycle hooks enabled. Uses <code class="ic">github.com/jackc/pgx/v5</code> for native SCRAM SHA 256 authentication and simple protocol multi statement execution.</p>
+          <div class="table-wrap" style="margin-block:16px">
+            <table class="data-table body-6">
+              <thead>
+                <tr><th>Hook or RPC</th><th>Trigger</th><th>Behavior</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code class="ic">HOOK_BEFORE_CAPTURE</code></td><td>Point capture or hibernate</td><td>Runs <code class="ic">CHECKPOINT</code> and reads <code class="ic">pg_current_wal_lsn()</code> inside a 3.5s context budget.</td></tr>
+                <tr><td><code class="ic">HOOK_AFTER_START_FROM_POINT</code></td><td>Branch fork or rollback</td><td>Calls <code class="ic">169.254.169.254/identity</code> to refresh true post fork <code class="ic">mch_...</code> ID, terminates inherited backends, calls <code class="ic">setseed()</code>, and inserts into <code class="ic">_vxpg_lineage</code>.</td></tr>
+                <tr><td><code class="ic">HOOK_AFTER_WAKE</code></td><td>Resume from hibernation</td><td>Verifies PostgreSQL accepts queries and records wake lineage event.</td></tr>
+                <tr><td><code class="ic">/vxpg.Guest/Status</code></td><td>Control API or Host probe</td><td>Returns JSON with <code class="ic">machineId</code>, <code class="ic">pgReady</code>, <code class="ic">lsn</code>, <code class="ic">activeBackends</code>, <code class="ic">hookHistory</code>, and <code class="ic">lineageRows</code>.</td></tr>
+                <tr><td><code class="ic">/vxpg.Guest/Query</code></td><td><code class="ic">vxpg sql</code> or Web UI</td><td>Executes SQL via <code class="ic">pgx.QueryExecModeSimpleProtocol</code> and returns columns, rows, and timing.</td></tr>
+                <tr><td><code class="ic">/vxpg.Guest/Metrics</code></td><td><code class="ic">vxpg diff</code></td><td>Returns database size, active backends, WAL LSN, and exact per table row counts.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="doc-callout accent body-6"><strong>Why WhoIs runs inside the fork hook:</strong> Copy on write RAM cloning preserves the parent daemon's in memory variables. Querying <code class="ic">Hosted/WhoIs</code> guarantees <code class="ic">_vxpg_lineage</code> never records a stale parent machine ID.</div>
+        </section>
+
+        <section class="doc-section" id="host-service" data-doc-section>
+          <h2 class="heading-4">Host Service (vxpg-host)</h2>
+          <p class="body-3">Registered under <code class="ic">[[cluster.host_services]]</code> on link local address <code class="ic">169.254.169.254</code> (allowed by Virtax egress rules when bound by a host service). Connects to the worker socket supplied by <code class="ic">--worker=</code>.</p>
+          <div class="table-wrap" style="margin-block:16px">
+            <table class="data-table body-6">
+              <thead>
+                <tr><th>Endpoint</th><th>Method</th><th>Purpose</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code class="ic">/health</code></td><td>GET</td><td>Service liveness check returning <code class="ic">{"ok":true}</code>.</td></tr>
+                <tr><td><code class="ic">/identity</code></td><td>GET</td><td>Resolves caller IP via <code class="ic">virtax.cluster.Hosted/WhoIs</code> and returns verified <code class="ic">machineId</code> and <code class="ic">machineName</code>.</td></tr>
+                <tr><td><code class="ic">/event</code></td><td>POST</td><td>Accepts hook lifecycle events only after verifying caller identity via <code class="ic">WhoIs</code>; stores last 500 entries.</td></tr>
+                <tr><td><code class="ic">/events</code></td><td>GET</td><td>Returns verified event timeline and map of observed microVMs.</td></tr>
+                <tr><td><code class="ic">/probe?machine=ID</code></td><td>GET</td><td>Calls <code class="ic">virtax.cluster.Hosted/Call</code> to invoke <code class="ic">/vxpg.Guest/Status</code> directly on the worker socket.</td></tr>
+                <tr><td><code class="ic">/metrics</code></td><td>GET</td><td>Prometheus exposition format (<code class="ic">vxpg_hook_events_total</code>, <code class="ic">vxpg_machines_seen</code>).</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="body-6">On zero byte unary guest RPCs like <code class="ic">Status</code>, <code class="ic">Hosted/Call</code> sends an explicit empty <code class="ic">HostedChunk</code> frame (<code class="ic">0x12 0x00</code>) before closing the send stream so the worker dispatches the request frame cleanly.</p>
+        </section>
+
+        <section class="doc-section" id="proxy" data-doc-section>
+          <h2 class="heading-4">PostgreSQL v3 wire proxy</h2>
+          <p class="body-3">Implemented in pure TypeScript (<code class="ic">src/pg-wire.ts</code> and <code class="ic">src/proxy.ts</code>). Listens on <code class="ic">127.0.0.1:5432</code> alongside the Web Lineage UI at <code class="ic">127.0.0.1:7543</code>.</p>
+          <ul>
+            <li><strong>Negotiation:</strong> replies <code class="ic">'N'</code> to both <code class="ic">GSSENCRequest</code> (<code class="ic">80877104</code>) and <code class="ic">SSLRequest</code> (<code class="ic">80877103</code>) so libpq and Homebrew clients connect without falling over.</li>
+            <li><strong>Routing syntax:</strong> <code class="ic">main</code> routes to branch <code class="ic">main</code> database <code class="ic">postgres</code>; <code class="ic">feat/analytics</code> or <code class="ic">feat:analytics</code> routes to branch <code class="ic">feat</code> and rewrites <code class="ic">database=analytics</code> inside <code class="ic">StartupMessage</code>.</li>
+            <li><strong>Errors:</strong> returns properly framed PostgreSQL <code class="ic">ErrorResponse</code> packets (<code class="ic">SQLSTATE 3D000</code> for missing branches, <code class="ic">08006</code> for wake failures).</li>
+            <li><strong>Concurrency safety:</strong> <code class="ic">inflightWakes</code> coalesces simultaneous connections into a single wake call; <code class="ic">inflightHibernates</code> prevents duplicate reaper triggers; unauthenticated sockets time out after 15 seconds pre startup.</li>
+          </ul>
+        </section>
+
+        <section class="doc-section" id="cli" data-doc-section>
+          <h2 class="heading-4">CLI reference</h2>
+          <div class="table-wrap">
+            <table class="data-table body-6">
+              <thead>
+                <tr><th>Command</th><th>Description</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><code class="ic">vxpg doctor [--json]</code></td><td>Pre flight check for API connectivity, workers, services, template, and <code class="ic">psql</code>.</td></tr>
+                <tr><td><code class="ic">vxpg demo [--keep]</code></td><td>Runs the 7 stage narrated live showcase end to end.</td></tr>
+                <tr><td><code class="ic">vxpg init [--memory 512] [--cpus 1] [--force]</code></td><td>Builds and pins the warm PostgreSQL 17 template Point.</td></tr>
+                <tr><td><code class="ic">vxpg create &lt;name&gt; [--idle 120]</code></td><td>Starts a branch from the pinned warm template.</td></tr>
+                <tr><td><code class="ic">vxpg branch &lt;parent&gt; &lt;child&gt; [--idle 120]</code></td><td>Captures parent Point and forks a copy on write child branch.</td></tr>
+                <tr><td><code class="ic">vxpg capture &lt;name&gt; [--note "..."]</code></td><td>Captures a named checkpoint coordinated Point.</td></tr>
+                <tr><td><code class="ic">vxpg list</code> / <code class="ic">vxpg tree</code></td><td>Lists branches with live phases and prints parent/child DAG.</td></tr>
+                <tr><td><code class="ic">vxpg status &lt;name&gt;</code></td><td>Calls <code class="ic">/vxpg.Guest/Status</code> via the Virtax Control API.</td></tr>
+                <tr><td><code class="ic">vxpg sql &lt;name&gt; "&lt;SQL&gt;" [--db postgres]</code></td><td>Executes SQL via <code class="ic">/vxpg.Guest/Query</code>.</td></tr>
+                <tr><td><code class="ic">vxpg diff &lt;branchA&gt; &lt;branchB&gt;</code></td><td>Compares exact table row counts, byte sizes, and WAL LSN.</td></tr>
+                <tr><td><code class="ic">vxpg rollback &lt;name&gt; [pointId] [--no-safety-point]</code></td><td>Replaces branch from target Point (captures safety Point first by default).</td></tr>
+                <tr><td><code class="ic">vxpg hibernate &lt;name&gt;</code> / <code class="ic">vxpg wake &lt;name&gt;</code></td><td>Suspends or resumes a branch manually.</td></tr>
+                <tr><td><code class="ic">vxpg host-events [name]</code></td><td>Prints <code class="ic">WhoIs</code> verified events from <code class="ic">vxpg-host</code>.</td></tr>
+                <tr><td><code class="ic">vxpg host-probe &lt;name&gt;</code></td><td>Invokes <code class="ic">Hosted/Call</code> from <code class="ic">vxpg-host</code> to <code class="ic">vxpg-guest</code>.</td></tr>
+                <tr><td><code class="ic">vxpg proxy [--port 5432] [--ui-port 7543]</code></td><td>Runs the Wake on Connect wire proxy and Live Lineage UI.</td></tr>
+                <tr><td><code class="ic">vxpg bench [--runs 3] [--out file.json]</code></td><td>Executes the reproducible benchmark suite.</td></tr>
+                <tr><td><code class="ic">vxpg destroy &lt;name&gt;</code></td><td>Deletes a branch machine, disks, and associated Points.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="doc-section" id="benchmarks" data-doc-section>
+          <h2 class="heading-4">Benchmarks &amp; raw artifact</h2>
+          <p class="body-3">All published metrics come from <a href="bench-results.json" style="color:var(--accent)"><code class="ic">bench-results-virtax-0.1.17-l3.json</code></a> on Virtax build <code class="ic">9765f1adf02b3a3f</code> (rules <code class="ic">9</code>), single node Ubuntu 24.04.5 LTS running kernel <code class="ic">6.17.0-42-generic</code> inside third level nested KVM.</p>
+          <ul>
+            <li>Cold OCI Postgres boot: <strong>12,305 ms</strong> median</li>
+            <li>Warm pinned template boot: <strong>1,889 ms</strong> median (6.5× speedup)</li>
+            <li>Point capture with <code class="ic">CHECKPOINT</code>: <strong>620 ms</strong> median</li>
+            <li>Live branch fork to ready: <strong>1,877 ms</strong> median</li>
+            <li>Hibernate with <code class="ic">CHECKPOINT</code>: <strong>1,051 ms</strong> median</li>
+            <li>API Wake to running: <strong>1,521 ms</strong> median</li>
+            <li>End to end Wake on Connect (<code class="ic">psql SELECT 1</code>): <strong>1,795 ms</strong> median</li>
+          </ul>
+        </section>
+
+        <section class="doc-section" id="limits" data-doc-section>
+          <h2 class="heading-4">Consistency model, security boundaries &amp; limitations</h2>
+          <div class="doc-callout warn body-6"><strong>Prototype notice:</strong> vxpg was engineered for single tenant developer evaluation during the Virtax Holiday Hackathon. Review these boundaries before deploying anywhere exposed.</div>
+          <ul>
+            <li><strong>Checkpoint timeout budget:</strong> <code class="ic">HOOK_BEFORE_CAPTURE</code> enforces a 3.5s internal timeout to stay inside Virtax init's 5s per hook limit. Very large dirty <code class="ic">shared_buffers</code> can exceed 3.5s; Virtax continues capturing RAM and disk simultaneously.</li>
+            <li><strong>Rollback semantics:</strong> <code class="ic">rollback</code> replaces the active machine from the target Point and discards writes made afterward. A pre rollback safety Point is captured automatically by default (<code class="ic">--no-safety-point</code> opts out).</li>
+            <li><strong>Manual protobuf wire codec:</strong> Built without <code class="ic">protoc</code> because Virtax offers TypeScript and Rust SDKs only. Future breaking changes to internal Virtax protos require updating <code class="ic">proto_wire.go</code> and <code class="ic">services/host/main.go</code>.</li>
+            <li><strong>Authentication boundaries:</strong> Branches default to password <code class="ic">vxpg</code>, the local proxy declines TLS and GSSENC with plaintext on localhost, the local dashboard API (including <code class="ic">/api/sql</code>) has no auth layer, and <code class="ic">vxpg-host</code> trusts cluster local callers for read endpoints. Production deployments should add proxy TLS, Virtax Secret Stores, dashboard auth, and egress rules.</li>
+          </ul>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner caption-4">
+      <span>vxpg · MIT License · Built for the Virtax Holiday Hackathon 2026</span>
+      <div class="footer-links">
+        <a href="/">Home</a>
+        <a href="tutorial.html">Tutorial</a>
+        <a href="privacy.html">Privacy</a>
+        <a href="terms.html">Terms</a>
+        <a href="https://github.com/gifarz/vxpg" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

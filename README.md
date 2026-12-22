@@ -7,12 +7,15 @@
 Copy-on-write database forks · Checkpoint-coordinated Points · Reversible rollbacks · Wake-on-Connect `psql` proxy · Native Guest & Host services
 
 [![CI & GHCR Publish](https://github.com/gifarz/vxpg/actions/workflows/ci-publish.yml/badge.svg)](https://github.com/gifarz/vxpg/actions/workflows/ci-publish.yml)
+[![Website & Docs](https://img.shields.io/badge/Docs-vxpg.pages.dev-10b981)](https://vxpg.pages.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Virtax 0.1.17](https://img.shields.io/badge/Virtax-0.1.17-10b981)
 ![PostgreSQL 17](https://img.shields.io/badge/PostgreSQL-17--alpine-336791)
 ![Node 22+](https://img.shields.io/badge/Node-22%2B-339933)
 ![Go 1.24](https://img.shields.io/badge/Go-1.24-00ADD8)
 
+[Live Site](https://vxpg.pages.dev) ·
+[Tutorial](https://vxpg.pages.dev/tutorial) ·
 [Architecture](#-architecture) ·
 [Benchmarks](#-benchmarks) ·
 [Quickstart](#-quickstart) ·
