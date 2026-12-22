@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.vxpg/
+*.log
+.env
+bench-results.json

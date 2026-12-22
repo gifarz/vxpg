@@ -1,0 +1,28 @@
+{
+  "name": "vxpg",
+  "version": "0.1.0",
+  "description": "Branchable, scale-to-zero Postgres on Virtax with native guest hooks, host WhoIs telemetry, and wake-on-connect TCP proxying",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "vxpg": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx src/cli.ts",
+    "cli": "node dist/cli.js",
+    "test": "vitest run"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "virtax": "0.1.17"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

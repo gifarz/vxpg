@@ -1,0 +1,137 @@
+export type BranchPhase = "running" | "hibernated" | "stopped" | "paused" | "waking" | "unknown";
+
+export interface PointRecord {
+  id: string;
+  name: string;
+  branchName: string;
+  parentMachineId: string;
+  bootDiskId: string;
+  createdAt: string;
+  captureMs?: number;
+  lsn?: string;
+  note?: string;
+}
+
+export interface BranchRecord {
+  name: string;
+  machineId: string;
+  networkId: string;
+  parentBranch: string | null;
+  sourcePointId: string | null;
+  cpus: number;
+  memoryMiB: number;
+  autoHibernateSec: number;
+  createdAt: string;
+  lastPhase: BranchPhase;
+  lastActivityAt: string;
+  lastLsn?: string;
+  bootMs?: number;
+  captureMs?: number;
+  forkMs?: number;
+  lastWakeMs?: number;
+  lastHibernateMs?: number;
+  password: string;
+  guestServiceEnabled: boolean;
+}
+
+export interface TemplateRecord {
+  networkId: string;
+  baseDiskId: string;
+  pointId: string;
+  pointDiskId: string;
+  image: string;
+  cpus: number;
+  memoryMiB: number;
+  password: string;
+  pinned: boolean;
+  guestServiceEnabled: boolean;
+  createdAt: string;
+  coldBootMs: number;
+  captureMs: number;
+}
+
+export interface ClusterState {
+  version: 1;
+  template: TemplateRecord | null;
+  branches: Record<string, BranchRecord>;
+  points: Record<string, PointRecord>;
+}
+
+export interface HookEvent {
+  moment: string;
+  at: string;
+  durationMs: number;
+  lsn?: string;
+  detail?: string;
+  error?: string;
+}
+
+export interface LineageRow {
+  id: number;
+  machineId: string;
+  event: string;
+  lsn: string;
+  createdAt: string;
+}
+
+export interface GuestStatusResponse {
+  machineId: string;
+  branchName?: string;
+  configured: boolean;
+  pgReady: boolean;
+  lsn: string;
+  activeBackends: number;
+  dbSizeBytes: number;
+  hookHistory: HookEvent[] | null;
+  lineageRows: LineageRow[] | null;
+  via?: "guest-service" | "exec-fallback";
+}
+
+export interface GuestQueryResponse {
+  columns: string[];
+  rows: unknown[][];
+  rowCount: number;
+  durationMs: number;
+  error?: string;
+}
+
+export interface TableMetric {
+  schema: string;
+  name: string;
+  rowCount: number;
+  bytes: number;
+}
+
+export interface GuestMetricsResponse {
+  machineId: string;
+  dbSizeBytes: number;
+  activeBackends: number;
+  lsn: string;
+  tables: TableMetric[];
+  error?: string;
+}
+
+export interface ProxyEvent {
+  at: string;
+  type: "connect" | "disconnect" | "wake-start" | "wake-done" | "wake-error" | "auto-hibernate" | "branch" | "rollback" | "error";
+  branch?: string;
+  detail: string;
+  durationMs?: number;
+}
+
+export interface BenchmarkMetric {
+  label: string;
+  runsMs: number[];
+  medianMs: number;
+  minMs: number;
+  maxMs: number;
+  notes?: string;
+}
+
+export interface BenchmarkReport {
+  timestamp: string;
+  clusterBuild: string;
+  clusterRules: number;
+  image: string;
+  metrics: BenchmarkMetric[];
+}
