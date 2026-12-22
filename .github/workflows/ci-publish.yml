@@ -59,6 +59,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push vxpg guest & host images
+        env:
+          BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
         run: |
           REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           GUEST_LATEST="ghcr.io/${REPO_LC}/guest:latest"
@@ -67,6 +69,7 @@ jobs:
           HOST_SHA="ghcr.io/${REPO_LC}/host:${{ github.sha }}"
 
           docker build \
+            --provenance=false \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.description=vxpg native Virtax guest service (PostgreSQL lifecycle hooks)" \
             -t "${GUEST_LATEST}" -t "${GUEST_SHA}" ./services/guest
@@ -74,6 +77,7 @@ jobs:
           docker push "${GUEST_SHA}"
 
           docker build \
+            --provenance=false \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.description=vxpg native Virtax host service (WhoIs + Hosted/Call)" \
             -t "${HOST_LATEST}" -t "${HOST_SHA}" ./services/host
