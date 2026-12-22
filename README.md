@@ -12,7 +12,7 @@ Instead of treating Virtax like a plain VM wrapper, `vxpg` integrates directly w
 
 1. **Native Guest Service (`vxpg-guest`) inside every Postgres microVM** (`[[cluster.guest_services]]`)
    - **`HOOK_BEFORE_CAPTURE`**: Runs `CHECKPOINT` and records the exact PostgreSQL WAL LSN before memory is frozen by `capture` or `hibernate` (bounded inside a 3.5s context timeout to respect Virtax init's 5s hook window).
-   - **`HOOK_AFTER_START_FROM_POINT`**: Terminates stale inherited client TCP backends (`pg_terminate_backend`) inside newly forked branch VMs and records lineage in `_vxpg_lineage`.
+   - **`HOOK_AFTER_START_FROM_POINT`**: Because a Virtax Point clones guest RAM copy-on-write, an in-guest process wakes up inside a fork still holding its *parent's* `mch_...` ID and PRNG state in memory. On thaw, `vxpg-guest` immediately calls `GET http://169.254.169.254/identity` (`vxpg-host` → `Hosted/WhoIs`) to self-discover its **true post-fork `mch_...` ID**, terminates inherited parent client TCP backends (`pg_terminate_backend`), reseeds Postgres's PRNG (`setseed`), and stamps the new branch identity into `_vxpg_lineage`.
    - **`HOOK_AFTER_WAKE`**: Verifies engine readiness and stamps post-hibernate wake lineage.
    - Serves custom gRPC RPCs (`/vxpg.Guest/Status`, `/vxpg.Guest/Query`, `/vxpg.Guest/Metrics`) directly through the Virtax Control API (`client.machine.service`) — zero extra exposed ports.
 2. **Native Host Service (`vxpg-host`) on every worker** (`[[cluster.host_services]]` at `169.254.169.254`)
@@ -23,7 +23,7 @@ Instead of treating Virtax like a plain VM wrapper, `vxpg` integrates directly w
    - `vxpg init` initializes PostgreSQL 17 once, captures a Point, and pins it on every worker so new branches start **6.5× faster** than cold `initdb`.
 4. **PostgreSQL v3 Wire-Protocol Wake-on-Connect Proxy**
    - Routes `psql "postgres://postgres:vxpg@127.0.0.1:5432/<branch>"` (or `<branch>/<db>`) over Virtax's gRPC `client.machine.tunnel(machineId, 5432)`.
-   - Handles `SSLRequest` negotiation, `StartupMessage` rewriting, valid Postgres `ErrorResponse` packets, single-flight wake coalescing, and automatic idle hibernation.
+   - Handles both `GSSENCRequest` (`80877104`) and `SSLRequest` (`80877103`) negotiation, `StartupMessage` rewriting, valid Postgres `ErrorResponse` packets, pre-startup socket timeouts, single-flight wake coalescing, and concurrency-safe automatic idle hibernation.
 5. **Live Lineage DAG Dashboard**
    - Self-contained web UI served alongside the proxy (`http://127.0.0.1:7543`) with SSE live events, SVG lineage graph, one-click fork/hibernate/wake/rollback, SQL runner, and verified `vxpg-host` `WhoIs` timeline.
 
@@ -113,11 +113,12 @@ Example output from `vxpg host-events main` (served by `vxpg-host` at `169.254.1
 - `VIRTAX_API` and `VIRTAX_API_KEY` set in your environment
 - `psql` (optional, for connecting through the wake-on-connect proxy)
 
-### 1. Build & Register the Native Virtax Services
-```bash
-./scripts/build-services.sh my-vxpg-tag
-```
-Add the printed `HOST_IMG` and `GUEST_IMG` into your Virtax `cluster.toml` (see [`cluster/services.snippet.toml`](cluster/services.snippet.toml)), then apply:
+### 1. Register the Native Virtax Services (`cluster.toml`)
+Pre-built static `FROM scratch` images are published automatically by GitHub Actions ([`.github/workflows/ci-publish.yml`](.github/workflows/ci-publish.yml)) to GitHub Container Registry:
+- `ghcr.io/gifarz/vxpg-host:latest`
+- `ghcr.io/gifarz/vxpg-guest:latest`
+
+Copy [`cluster/services.snippet.toml`](cluster/services.snippet.toml) into your Virtax `cluster.toml` (or build custom tags locally with `./scripts/build-services.sh my-tag`), then apply:
 ```bash
 ./virtax-install up cluster.toml
 vx host-service list
@@ -131,7 +132,16 @@ npm run build
 npm test
 ```
 
-### 3. Quickstart Demo Flow
+### 3. One-Command Narrated Showcase (`vxpg demo`)
+Run the full 7-stage end-to-end showcase (pinned template → create & seed via `psql` → instant CoW fork + post-fork `WhoIs` identity verification → destructive `DROP TABLE` & cross-branch diff → instant rollback → hibernate & transparent Wake-on-Connect → `Hosted/Call` `/probe` & `WhoIs` audit log):
+```bash
+export VIRTAX_API=127.0.0.1
+export VIRTAX_API_KEY="<your-api-key>"
+
+node dist/cli.js demo
+```
+
+### 4. Interactive Quickstart Flow
 ```bash
 export VIRTAX_API=127.0.0.1
 export VIRTAX_API_KEY="<your-api-key>"
@@ -180,9 +190,11 @@ node dist/cli.js tree
 - `vxpg diff <branchA> <branchB>` — Compare table row counts, byte sizes, and WAL LSN
 - `vxpg rollback <name> [pointId]` — Replace branch with target Point (zero data loss)
 - `vxpg hibernate <name>` / `vxpg wake <name>` — Manual suspend/resume
-- `vxpg host-events <name>` — View `WhoIs`-verified events from `vxpg-host`
+- `vxpg host-events [name]` — View `WhoIs`-verified events from `vxpg-host`
+- `vxpg host-probe <name>` — Exercise `virtax.cluster.Hosted/Call` (`vxpg-host` → worker socket → `vxpg-guest`)
 - `vxpg proxy [--port 5432] [--ui-port 7543]` — PG wire wake proxy + Live Web UI
 - `vxpg bench [--runs 3] [--out bench-results.json]` — Run reproducible benchmarks
+- `vxpg demo [--keep]` — Run the full 7-stage narrated showcase end-to-end
 - `vxpg destroy <name>` — Cleanly remove branch machine, disks, and points
 
 ---

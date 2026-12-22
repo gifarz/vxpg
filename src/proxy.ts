@@ -54,6 +54,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   const activeConns = new Map<string, number>();
   const lastActiveMs = new Map<string, number>();
   const inflightWakes = new Map<string, Promise<number>>();
+  const inflightHibernates = new Set<string>();
   const eventLog: ProxyEvent[] = [];
   const sseClients = new Set<ServerResponse>();
 
@@ -121,8 +122,15 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     let boundBranch: string | null = null;
     let tunnelClosed = false;
     let tunnelRef: { write(b: Uint8Array): Promise<void>; end(): Promise<void>; close(): Promise<void> } | null = null;
+    const startupTimer = setTimeout(() => {
+      if (!routed && !socket.destroyed) {
+        socket.destroy();
+      }
+    }, 15_000);
+    startupTimer.unref?.();
 
     const sendPgError = (msg: string, sqlState = "08006") => {
+      clearTimeout(startupTimer);
       if (!socket.destroyed) {
         socket.write(encodeErrorResponse(msg, sqlState));
         socket.end();
@@ -130,6 +138,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     };
 
     const cleanup = () => {
+      clearTimeout(startupTimer);
       if (boundBranch) {
         bumpActive(boundBranch, -1);
         emit({
@@ -156,7 +165,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         const inspected = inspectStartupPacket(buffer);
         if (inspected.kind === "incomplete") return;
 
-        if (inspected.kind === "ssl-request") {
+        if (inspected.kind === "ssl-request" || inspected.kind === "gssenc-request") {
           buffer = buffer.subarray(inspected.consumed);
           socket.write(SSL_DENY_BYTE);
           continue;
@@ -169,6 +178,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
         // Valid StartupMessage — pause incoming data while we wake & tunnel.
         routed = true;
+        clearTimeout(startupTimer);
         socket.pause();
         socket.removeListener("data", onStartupData);
 
@@ -264,11 +274,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       if (b.autoHibernateSec <= 0) continue;
       if (b.lastPhase !== "running") continue;
       if ((activeConns.get(b.name) ?? 0) > 0) continue;
-      if (inflightWakes.has(b.name)) continue;
+      if (inflightWakes.has(b.name) || inflightHibernates.has(b.name)) continue;
 
       const lastMs = lastActiveMs.get(b.name) ?? Date.parse(b.lastActivityAt);
       if (now - lastMs < b.autoHibernateSec * 1000) continue;
 
+      inflightHibernates.add(b.name);
       try {
         const { durationMs } = await hibernateBranch(client, store, b.name);
         emit({
@@ -283,6 +294,8 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           branch: b.name,
           detail: `Auto-hibernate failed for ${b.name}: ${err instanceof Error ? err.message : String(err)}`,
         });
+      } finally {
+        inflightHibernates.delete(b.name);
       }
     }
   }, reaperIntervalMs);
@@ -373,14 +386,23 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
       if (req.method === "POST" && url.pathname === "/api/hibernate") {
         const body = JSON.parse(await readBody(req)) as { branch: string };
-        const result = await hibernateBranch(client, store, body.branch);
-        emit({
-          type: "auto-hibernate",
-          branch: body.branch,
-          durationMs: result.durationMs,
-          detail: `Hibernated ${body.branch} (${result.durationMs} ms)`,
-        });
-        json(res, 200, result);
+        if (inflightHibernates.has(body.branch)) {
+          json(res, 409, { error: `Branch "${body.branch}" is already hibernating` });
+          return;
+        }
+        inflightHibernates.add(body.branch);
+        try {
+          const result = await hibernateBranch(client, store, body.branch);
+          emit({
+            type: "auto-hibernate",
+            branch: body.branch,
+            durationMs: result.durationMs,
+            detail: `Hibernated ${body.branch} (${result.durationMs} ms)`,
+          });
+          json(res, 200, result);
+        } finally {
+          inflightHibernates.delete(body.branch);
+        }
         return;
       }
 

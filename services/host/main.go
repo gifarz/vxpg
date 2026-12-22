@@ -249,6 +249,11 @@ func (s *hostState) callGuest(ctx context.Context, machineID, service, method st
 		if err := stream.SendMsg(reqChunk); err != nil {
 			return nil, err
 		}
+	} else {
+		// Always send an empty HostedChunk (field 2, length 0) so unary guest RPCs receive their request frame.
+		if err := stream.SendMsg([]byte{0x12, 0x00}); err != nil {
+			return nil, err
+		}
 	}
 	if err := stream.CloseSend(); err != nil {
 		return nil, err

@@ -2,11 +2,13 @@
 // Supports SSLRequest ('N' response), StartupMessage branch routing, and ErrorResponse.
 
 export const SSL_REQUEST_CODE = 80877103; // 0x04d2162f
+export const GSSENC_REQUEST_CODE = 80877104; // 0x04d21630
 export const PROTOCOL_VERSION_3 = 196608; // 0x00030000
 
 export type PacketInspectResult =
   | { kind: "incomplete" }
   | { kind: "ssl-request"; consumed: number }
+  | { kind: "gssenc-request"; consumed: number }
   | {
       kind: "startup";
       protocolVersion: number;
@@ -26,6 +28,9 @@ export function inspectStartupPacket(buf: Buffer): PacketInspectResult {
   const code = buf.readInt32BE(4);
   if (code === SSL_REQUEST_CODE && length === 8) {
     return { kind: "ssl-request", consumed: 8 };
+  }
+  if (code === GSSENC_REQUEST_CODE && length === 8) {
+    return { kind: "gssenc-request", consumed: 8 };
   }
   if (code === PROTOCOL_VERSION_3) {
     const params: Record<string, string> = {};

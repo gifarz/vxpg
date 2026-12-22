@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { writeFileSync } from "node:fs";
 import { formatBenchmarkMarkdown, runBenchmarks } from "./bench.js";
+import { runDemo } from "./demo.js";
 import { diffBranches, formatDiffTable } from "./diff.js";
 import { startProxy } from "./proxy.js";
 import { StateStore } from "./store.js";
@@ -12,6 +13,7 @@ import {
   forkBranch,
   getBranchStatus,
   hibernateBranch,
+  probeBranchViaHost,
   queryHostEventsFromBranch,
   rollbackBranch,
   runBranchSQL,
@@ -61,10 +63,12 @@ Usage:
   vxpg rollback <name> [pointId]
   vxpg hibernate <name>
   vxpg wake <name>
-  vxpg host-events <name>
+  vxpg host-events [name]
+  vxpg host-probe <name>
   vxpg destroy <name>
   vxpg proxy [--port 5432] [--ui-port 7543] [--default main]
   vxpg bench [--runs 3] [--out bench-results.json]
+  vxpg demo [--keep]
 `);
 }
 
@@ -213,6 +217,19 @@ async function main(): Promise<void> {
         if (!name) throw new Error("No running branch found to query vxpg-host.");
         const ev = await queryHostEventsFromBranch(client, store, name);
         console.log(JSON.stringify(ev, null, 2));
+        break;
+      }
+
+      case "host-probe": {
+        const name = positional[1];
+        if (!name) throw new Error("Usage: vxpg host-probe <name>");
+        const res = await probeBranchViaHost(client, store, name);
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+
+      case "demo": {
+        await runDemo(client, store, { keep: Boolean(flags.keep) });
         break;
       }
 

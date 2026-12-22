@@ -1,13 +1,15 @@
-# Add these blocks to your Virtax cluster.toml (replace images with your built registry tags).
+# Add these blocks to your Virtax cluster.toml, then run: ./virtax-install up cluster.toml
+# Pre-built public images are published automatically by GitHub Actions to GHCR,
+# or build your own tags with: ./scripts/build-services.sh
 
 [[cluster.host_services]]
 name = "vxpg-host"
 at = "169.254.169.254"
-image = "ttl.sh/vxpg-host-PLACEHOLDER:24h"
+image = "ghcr.io/gifarz/vxpg-host:latest"
 config = { service = "vxpg-host", version = "0.1.0" }
 
 [[cluster.guest_services]]
 name = "vxpg-guest"
-image = "ttl.sh/vxpg-guest-PLACEHOLDER:24h"
+image = "ghcr.io/gifarz/vxpg-guest:latest"
 command = ["/vxpg-guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]

@@ -700,6 +700,28 @@ export async function queryHostEventsFromBranch(
   return JSON.parse(new TextDecoder().decode(res.output));
 }
 
+export async function probeBranchViaHost(
+  client: Client,
+  store: StateStore,
+  branchName: string,
+): Promise<unknown> {
+  const target = store.requireBranch(branchName);
+  const phase = await syncBranchPhase(client, store, branchName);
+  if (phase !== "running") {
+    await wakeBranch(client, store, branchName);
+  }
+  const url = `${HOST_SERVICE_URL}/probe?machine=${encodeURIComponent(target.machineId)}`;
+  const res = await client.machine.exec(
+    target.machineId as MachineId,
+    ["wget", "-qO-", url],
+    { timeout: 8 },
+  );
+  if (res.code !== 0) {
+    throw new Error(`host-service /probe failed: ${new TextDecoder().decode(res.errors).trim()}`);
+  }
+  return JSON.parse(new TextDecoder().decode(res.output));
+}
+
 export async function destroyBranch(
   client: Client,
   store: StateStore,

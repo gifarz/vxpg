@@ -85,6 +85,11 @@ func parseConfigureRequest(data []byte) configureRequest {
 			if fieldNum == 3 {
 				req.Why = v
 			}
+		case 1: // 64-bit
+			if i+8 > len(data) {
+				return req
+			}
+			i += 8
 		case 2: // length-delimited
 			l, m := binary.Uvarint(data[i:])
 			if m <= 0 || i+m+int(l) > len(data) {
@@ -99,6 +104,11 @@ func parseConfigureRequest(data []byte) configureRequest {
 			case 2:
 				req.Machine = string(val)
 			}
+		case 5: // 32-bit
+			if i+4 > len(data) {
+				return req
+			}
+			i += 4
 		default:
 			return req
 		}

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   encodeErrorResponse,
   encodeStartupMessage,
+  GSSENC_REQUEST_CODE,
   inspectStartupPacket,
   parseBranchRoute,
   PROTOCOL_VERSION_3,
@@ -14,6 +15,26 @@ describe("pg-wire", () => {
     buf.writeInt32BE(8, 0);
     buf.writeInt32BE(SSL_REQUEST_CODE, 4);
     expect(inspectStartupPacket(buf)).toEqual({ kind: "ssl-request", consumed: 8 });
+  });
+
+  it("detects GSSENCRequest packet and chained negotiation + StartupMessage", () => {
+    const gss = Buffer.alloc(8);
+    gss.writeInt32BE(8, 0);
+    gss.writeInt32BE(GSSENC_REQUEST_CODE, 4);
+    expect(inspectStartupPacket(gss)).toEqual({ kind: "gssenc-request", consumed: 8 });
+
+    const ssl = Buffer.alloc(8);
+    ssl.writeInt32BE(8, 0);
+    ssl.writeInt32BE(SSL_REQUEST_CODE, 4);
+    const startup = encodeStartupMessage({ user: "postgres", database: "dev" });
+    const combined = Buffer.concat([gss, ssl, startup]);
+
+    const p1 = inspectStartupPacket(combined);
+    expect(p1).toEqual({ kind: "gssenc-request", consumed: 8 });
+    const p2 = inspectStartupPacket(combined.subarray(8));
+    expect(p2).toEqual({ kind: "ssl-request", consumed: 8 });
+    const p3 = inspectStartupPacket(combined.subarray(16));
+    expect(p3.kind).toBe("startup");
   });
 
   it("handles incomplete packets", () => {

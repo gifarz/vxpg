@@ -82,6 +82,37 @@ func postHostEvent(url string, body map[string]any) {
 	}
 }
 
+// queryHostIdentity calls vxpg-host (169.254.169.254/identity -> Hosted/WhoIs)
+// so a VM forked from a Point discovers its true new machineId immediately on thaw,
+// instead of keeping the parent's machineId from CoW-cloned memory.
+func queryHostIdentity(ctx context.Context, hostURL string) (machineID, machineName string) {
+	if hostURL == "" {
+		hostURL = "http://169.254.169.254"
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, hostURL+"/identity", nil)
+	if err != nil {
+		return "", ""
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", ""
+	}
+	var out struct {
+		MachineID   string `json:"machineId"`
+		MachineName string `json:"machineName"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", ""
+	}
+	return out.MachineID, out.MachineName
+}
+
 func (s *state) snapshotConfig() (string, guestConfig, []hookEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -94,7 +125,7 @@ type guestHandler struct {
 	st *state
 }
 
-func (h *guestHandler) handleConfigure(_ context.Context, raw []byte) ([]byte, error) {
+func (h *guestHandler) handleConfigure(ctx context.Context, raw []byte) ([]byte, error) {
 	req := parseConfigureRequest(raw)
 	cfg := guestConfig{
 		Password:       "vxpg",
@@ -109,11 +140,19 @@ func (h *guestHandler) handleConfigure(_ context.Context, raw []byte) ([]byte, e
 			cfg.HostServiceURL = "http://169.254.169.254"
 		}
 	}
+	// On WHY_CONFIG_CHANGED after a fork, init's in-memory req.Machine still carries the parent Point's ID.
+	// Prefer WhoIs from vxpg-host whenever reachable so machineID is always the true running VM's ID.
+	verifiedID, _ := queryHostIdentity(ctx, cfg.HostServiceURL)
 	h.st.mu.Lock()
-	h.st.machineID = req.Machine
+	if verifiedID != "" {
+		h.st.machineID = verifiedID
+	} else if h.st.machineID == "" && req.Machine != "" {
+		h.st.machineID = req.Machine
+	}
 	h.st.config = cfg
+	curID := h.st.machineID
 	h.st.mu.Unlock()
-	log.Printf("vxpg-guest configured machine=%s why=%d branch=%s", req.Machine, req.Why, cfg.BranchName)
+	log.Printf("vxpg-guest configured machine=%s why=%d branch=%s", curID, req.Why, cfg.BranchName)
 	return encodeBoolTrue(), nil
 }
 
@@ -142,16 +181,38 @@ func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, erro
 		}
 	case 1: // HOOK_AFTER_START_FROM_POINT
 		ev.Moment = "after-start-from-point"
+		// Refresh our true post-fork machine identity via vxpg-host WhoIs before stamping lineage!
+		if newID, newName := queryHostIdentity(hctx, cfg.HostServiceURL); newID != "" {
+			machineID = newID
+			h.st.mu.Lock()
+			h.st.machineID = newID
+			if newName != "" && (h.st.config.BranchName == "" || h.st.config.BranchName == "__template__") {
+				if len(newName) > 5 && newName[:5] == "vxpg-" {
+					h.st.config.BranchName = newName[5:]
+				} else {
+					h.st.config.BranchName = newName
+				}
+			}
+			h.st.mu.Unlock()
+		}
 		terminated, lsn, err := handleForkHookPG(hctx, cfg.Password, machineID)
 		ev.LSN = lsn
 		if err != nil {
 			ev.Error = err.Error()
 			ev.Detail = "post-fork hook error"
 		} else {
-			ev.Detail = fmt.Sprintf("terminated %d stale backend(s), stamped _vxpg_lineage", terminated)
+			ev.Detail = fmt.Sprintf("WhoIs=%s, terminated %d stale backend(s), reseeded PRNG, stamped _vxpg_lineage", machineID, terminated)
 		}
 	case 2: // HOOK_AFTER_WAKE
 		ev.Moment = "after-wake"
+		if machineID == "" {
+			if newID, _ := queryHostIdentity(hctx, cfg.HostServiceURL); newID != "" {
+				machineID = newID
+				h.st.mu.Lock()
+				h.st.machineID = newID
+				h.st.mu.Unlock()
+			}
+		}
 		lsn, err := handleWakeHookPG(hctx, cfg.Password, machineID)
 		ev.LSN = lsn
 		if err != nil {

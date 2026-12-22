@@ -98,6 +98,9 @@ func handleForkHookPG(ctx context.Context, password, machineID string) (int64, s
 		) t
 	`).Scan(&terminated)
 
+	// Reseed PostgreSQL PRNG after CoW memory fork so sibling branches do not produce identical random() streams.
+	_, _ = conn.Exec(ctx, `SELECT setseed(((extract(microseconds from clock_timestamp())::bigint % 1000000)::double precision / 500000.0) - 1.0)`)
+
 	var lsn string
 	if err := conn.QueryRow(ctx, "SELECT pg_current_wal_lsn()::text").Scan(&lsn); err != nil {
 		return terminated, "", err
