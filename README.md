@@ -131,8 +131,8 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52) -> pgReady=true, machineId=mch_10ba
 
 Pre-built static `FROM scratch` **`linux/amd64`** images (pinned with `go.sum`) are published automatically by [CI](.github/workflows/ci-publish.yml) to GitHub Container Registry under immutable commit tags and `:latest`:
 
-- `ghcr.io/gifarz/vxpg/host:6ae6ce2f38b208185f160f408e172ead93ce579d`
-- `ghcr.io/gifarz/vxpg/guest:6ae6ce2f38b208185f160f408e172ead93ce579d`
+- `ghcr.io/gifarz/vxpg/host:9a72281f26eafcf2aa057fb7ffc59f311749c690`
+- `ghcr.io/gifarz/vxpg/guest:9a72281f26eafcf2aa057fb7ffc59f311749c690`
 
 Copy [`cluster/services.snippet.toml`](cluster/services.snippet.toml) into your `cluster.toml`, then apply and verify:
 
