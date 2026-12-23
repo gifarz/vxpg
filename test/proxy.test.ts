@@ -295,4 +295,60 @@ describe("Wake-on-Connect TCP Proxy", () => {
     expect(mock.getHibernateCalls()).toBe(1);
     expect(store.reload().branches.main?.lastPhase).toBe("hibernated");
   });
+
+  it("strips passwords from /api/state responses", async () => {
+    const store = setupStore();
+    const now = new Date().toISOString();
+    store.setTemplate({
+      networkId: "net_1",
+      baseDiskId: "dsk_base",
+      pointId: "pnt_tpl",
+      pointDiskId: "dsk_tpl",
+      image: "postgres:17-alpine",
+      cpus: 1,
+      memoryMiB: 512,
+      password: "super-secret-template",
+      pinned: true,
+      guestServiceEnabled: true,
+      createdAt: now,
+      coldBootMs: 12000,
+      captureMs: 600,
+    });
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: "pnt_tpl",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "super-secret-branch",
+      guestServiceEnabled: true,
+    });
+
+    const mock = makeMockClient({ mch_main: "running" });
+    const proxy = await startProxy({
+      client: mock.client,
+      store,
+      pgPort: 0,
+      uiPort: 0,
+      reaperIntervalMs: 60_000,
+    });
+    proxies.push(proxy);
+
+    const res = await fetch(`http://127.0.0.1:${proxy.uiPort}/api/state`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      template: Record<string, unknown> | null;
+      branches: Array<Record<string, unknown>>;
+    };
+    expect("password" in (body.template ?? {})).toBe(false);
+    expect(body.branches).toHaveLength(1);
+    expect("password" in body.branches[0]!).toBe(false);
+    expect(JSON.stringify(body)).not.toContain("super-secret");
+  });
 });

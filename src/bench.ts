@@ -51,8 +51,8 @@ export async function runBenchmarks(
   const wakeRuns: number[] = [];
   const wakeOnConnectRuns: number[] = [];
 
-  // 1. Cold OCI boot -> PG ready (run once if slow, or up to runs)
-  const coldCount = Math.min(runs, 2);
+  // 1. Cold OCI boot -> PG ready (from prefetched/cached OCI image, excludes registry pull)
+  const coldCount = runs;
   for (let i = 0; i < coldCount; i++) {
     const t0 = Date.now();
     const dsk = await client.disk.copy(baseImg.disk, { name: `bench-cold-${i}-${Date.now().toString(36)}` }, { wait: true });
@@ -201,7 +201,7 @@ export async function runBenchmarks(
   }
 
   const metrics: BenchmarkMetric[] = [
-    stats("Cold OCI Postgres boot -> ready", coldRuns, "initdb + WAL startup"),
+    stats("Cold OCI Postgres boot -> ready", coldRuns, "cached OCI image + initdb + WAL startup (excludes registry pull)"),
     stats("Warm pinned template -> ready", tplRuns, "CoW disk copy + memory resume"),
     stats("Live Point capture (CHECKPOINT hook)", captureRuns, "includes HOOK_BEFORE_CAPTURE"),
     stats("Instant live branch fork -> ready", forkRuns, "CoW fork + HOOK_AFTER_START_FROM_POINT"),

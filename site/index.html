@@ -59,7 +59,7 @@
         <a class="btn btn-primary button-md" href="/tutorial">Start the tutorial</a>
         <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
-      <p class="caption-4 hero-proof">6.5× faster than cold initdb · 620 ms capture · 1.80 s Wake on Connect · 19 of 19 CI tests passing</p>
+      <p class="caption-4 hero-proof">6.5× faster than cold OCI boot · 620 ms capture · 1.80 s Wake on Connect · 25 of 25 CI tests passing</p>
 
       <div class="showcase" role="region" aria-label="Live Virtax execution preview">
         <div class="showcase-grid">
@@ -165,7 +165,7 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
       <div class="grid-4">
         <div class="card card-hover">
           <div class="heading-4 metric-val metric-accent">6.5×</div>
-          <p class="caption-2 metric-label">Faster warm template boot compared to cold PostgreSQL initdb</p>
+          <p class="caption-2 metric-label">Faster warm template boot compared to cold OCI boot</p>
         </div>
         <div class="card card-hover">
           <div class="heading-4 metric-val">620 ms</div>
@@ -176,7 +176,7 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
           <p class="caption-2 metric-label">Median Wake on Connect query from hibernated microVM</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">19 / 19</div>
+          <div class="heading-4 metric-val">25 / 25</div>
           <p class="caption-2 metric-label">Passing CI tests across TypeScript proxy, fake control plane, and Go</p>
         </div>
       </div>
@@ -200,7 +200,7 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
             </svg>
           </span>
           <h3 class="title-1" style="margin-bottom:8px">Guest Service lifecycle hooks</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Static Go binary running inside every Postgres microVM. Flushes WAL via <code class="ic">CHECKPOINT</code> before capture, terminates inherited parent backends, reseeds the PRNG, and serves <code class="ic">Status</code>, <code class="ic">Query</code>, and <code class="ic">Metrics</code> over Unix socket.</p>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Static Go binary running inside every Postgres microVM. Flushes WAL via <code class="ic">CHECKPOINT</code> before capture, terminates inherited parent backends, refreshes true post fork identity via <code class="ic">WhoIs</code>, and serves <code class="ic">Status</code>, <code class="ic">Query</code>, and <code class="ic">Metrics</code> over Unix socket.</p>
         </article>
         <article class="card card-hover">
           <span class="icon-tile" aria-hidden="true">
@@ -289,7 +289,7 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
       <div class="section-head">
         <span class="caption-3 badge">Measured evidence</span>
         <h2 class="heading-2">Real numbers from Virtax 0.1.17</h2>
-        <p class="body-3 section-sub">Three run medians measured on <code class="ic">postgres:17-alpine</code> (1 vCPU, 512 MiB RAM) inside third level nested KVM. Bare metal clusters will be faster. <a class="doc-link" href="bench-results.json">Download raw JSON</a>.</p>
+        <p class="body-3 section-sub">Medians measured on cached <code class="ic">postgres:17-alpine</code> (excludes registry pull; 1 vCPU, 512 MiB RAM) inside third level nested KVM (cold boot <code class="ic">n=2</code>, all other rows <code class="ic">n=3</code>). Bare metal clusters will be faster. <a class="doc-link" href="bench-results.json">Download raw JSON</a>.</p>
       </div>
       <div class="card">
         <div class="bench-list">
@@ -338,7 +338,7 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52)
           <div>
             <span class="badge badge-warn caption-3" style="margin-bottom:16px">Engineering detail</span>
             <h2 class="heading-4" style="margin-bottom:16px">Solving the memory fork identity problem</h2>
-            <p class="body-3" style="color:var(--ink-3);margin:0">When a Virtax Point clones guest memory copy on write, any daemon inside the child microVM wakes up still carrying the parent machine identifier and random seed in RAM. On <code class="ic">after-start-from-point</code>, vxpg queries the worker Host Service over <code class="ic">169.254.169.254/identity</code>, replaces its cached identifier via <code class="ic">Hosted/WhoIs</code>, and runs <code class="ic">setseed()</code> before logging lineage.</p>
+            <p class="body-3" style="color:var(--ink-3);margin:0">When a Virtax Point clones guest memory copy on write, any daemon inside the child microVM wakes up still carrying the parent machine identifier in RAM. On <code class="ic">after-start-from-point</code>, vxpg queries the worker Host Service over <code class="ic">169.254.169.254/identity</code> with bounded retries, replaces its cached identifier via <code class="ic">Hosted/WhoIs</code>, and terminates stale parent backends before logging lineage.</p>
           </div>
           <div class="code-box" style="margin:0">
             <div class="code-head caption-4"><span>_vxpg_lineage (live fork)</span></div>

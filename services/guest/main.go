@@ -85,32 +85,63 @@ func postHostEvent(url string, body map[string]any) {
 // queryHostIdentity calls vxpg-host (169.254.169.254/identity -> Hosted/WhoIs)
 // so a VM forked from a Point discovers its true new machineId immediately on thaw,
 // instead of keeping the parent's machineId from CoW-cloned memory.
-func queryHostIdentity(ctx context.Context, hostURL string) (machineID, machineName string) {
+// It retries up to 3 times with short backoff inside the caller's hook budget.
+func queryHostIdentity(ctx context.Context, hostURL string) (machineID, machineName string, err error) {
 	if hostURL == "" {
 		hostURL = "http://169.254.169.254"
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, hostURL+"/identity", nil)
-	if err != nil {
-		return "", ""
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt) * 150 * time.Millisecond
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", "", ctx.Err()
+			case <-timer.C:
+			}
+		}
+
+		reqCtx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, hostURL+"/identity", nil)
+		if reqErr != nil {
+			cancel()
+			return "", "", reqErr
+		}
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			cancel()
+			lastErr = doErr
+			continue
+		}
+		var out struct {
+			MachineID   string `json:"machineId"`
+			MachineName string `json:"machineName"`
+		}
+		status := resp.StatusCode
+		decodeErr := json.NewDecoder(resp.Body).Decode(&out)
+		_ = resp.Body.Close()
+		cancel()
+
+		if status != http.StatusOK {
+			lastErr = fmt.Errorf("unexpected status %d from %s/identity", status, hostURL)
+			continue
+		}
+		if decodeErr != nil {
+			lastErr = decodeErr
+			continue
+		}
+		if out.MachineID == "" {
+			lastErr = fmt.Errorf("empty machineId from %s/identity", hostURL)
+			continue
+		}
+		return out.MachineID, out.MachineName, nil
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", ""
+	if lastErr == nil {
+		lastErr = fmt.Errorf("failed to resolve identity from %s/identity", hostURL)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", ""
-	}
-	var out struct {
-		MachineID   string `json:"machineId"`
-		MachineName string `json:"machineName"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", ""
-	}
-	return out.MachineID, out.MachineName
+	return "", "", lastErr
 }
 
 func (s *state) snapshotConfig() (string, guestConfig, []hookEvent) {
@@ -142,7 +173,7 @@ func (h *guestHandler) handleConfigure(ctx context.Context, raw []byte) ([]byte,
 	}
 	// On WHY_CONFIG_CHANGED after a fork, init's in-memory req.Machine still carries the parent Point's ID.
 	// Prefer WhoIs from vxpg-host whenever reachable so machineID is always the true running VM's ID.
-	verifiedID, _ := queryHostIdentity(ctx, cfg.HostServiceURL)
+	verifiedID, _, _ := queryHostIdentity(ctx, cfg.HostServiceURL)
 	h.st.mu.Lock()
 	if verifiedID != "" {
 		h.st.machineID = verifiedID
@@ -181,8 +212,9 @@ func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, erro
 		}
 	case 1: // HOOK_AFTER_START_FROM_POINT
 		ev.Moment = "after-start-from-point"
-		// Refresh our true post-fork machine identity via vxpg-host WhoIs before stamping lineage!
-		if newID, newName := queryHostIdentity(hctx, cfg.HostServiceURL); newID != "" {
+		// Refresh our true post-fork machine identity via vxpg-host WhoIs before stamping lineage.
+		newID, newName, whoIsErr := queryHostIdentity(hctx, cfg.HostServiceURL)
+		if whoIsErr == nil && newID != "" {
 			machineID = newID
 			h.st.mu.Lock()
 			h.st.machineID = newID
@@ -200,13 +232,16 @@ func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, erro
 		if err != nil {
 			ev.Error = err.Error()
 			ev.Detail = "post-fork hook error"
+		} else if whoIsErr != nil {
+			ev.Error = fmt.Sprintf("WhoIs identity refresh failed: %v", whoIsErr)
+			ev.Detail = fmt.Sprintf("WhoIs=unavailable (kept %s), terminated %d stale backend(s), stamped _vxpg_lineage", machineID, terminated)
 		} else {
-			ev.Detail = fmt.Sprintf("WhoIs=%s, terminated %d stale backend(s), reseeded PRNG, stamped _vxpg_lineage", machineID, terminated)
+			ev.Detail = fmt.Sprintf("WhoIs=%s, terminated %d stale backend(s), stamped _vxpg_lineage", machineID, terminated)
 		}
 	case 2: // HOOK_AFTER_WAKE
 		ev.Moment = "after-wake"
 		if machineID == "" {
-			if newID, _ := queryHostIdentity(hctx, cfg.HostServiceURL); newID != "" {
+			if newID, _, err := queryHostIdentity(hctx, cfg.HostServiceURL); err == nil && newID != "" {
 				machineID = newID
 				h.st.mu.Lock()
 				h.st.machineID = newID

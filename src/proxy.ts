@@ -312,6 +312,17 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     res.end(JSON.stringify(body));
   };
 
+  function sanitizeBranch<T extends { password?: string }>(b: T): Omit<T, "password"> {
+    const { password: _pw, ...rest } = b;
+    return rest;
+  }
+
+  function sanitizeTemplate<T extends { password?: string }>(t: T | null): Omit<T, "password"> | null {
+    if (!t) return null;
+    const { password: _pw, ...rest } = t;
+    return rest;
+  }
+
   const uiServer = createHttpServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", `http://${uiHost}:${uiPort}`);
@@ -340,11 +351,11 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       if (req.method === "GET" && url.pathname === "/api/state") {
         store.reload();
         const branches = store.listBranches().map((b) => ({
-          ...b,
+          ...sanitizeBranch(b),
           activeConnections: activeConns.get(b.name) ?? 0,
         }));
         json(res, 200, {
-          template: store.getTemplate(),
+          template: sanitizeTemplate(store.getTemplate()),
           branches,
           points: store.listPoints(),
           events: eventLog.slice(-60),
@@ -356,7 +367,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       if (req.method === "GET" && url.pathname === "/api/status") {
         const name = url.searchParams.get("branch") ?? "";
         const st = await getBranchStatus(client, store, name);
-        json(res, 200, st);
+        json(res, 200, { ...st, branch: sanitizeBranch(st.branch) });
         return;
       }
 
@@ -380,7 +391,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           durationMs: result.branch.forkMs,
           detail: `Forked ${body.child} from ${body.parent} (capture ${result.point.captureMs} ms, fork ${result.branch.forkMs} ms)`,
         });
-        json(res, 200, result);
+        json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
         return;
       }
 
@@ -399,7 +410,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
             durationMs: result.durationMs,
             detail: `Hibernated ${body.branch} (${result.durationMs} ms)`,
           });
-          json(res, 200, result);
+          json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
         } finally {
           inflightHibernates.delete(body.branch);
         }
@@ -422,7 +433,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           durationMs: result.rollbackMs,
           detail: `Rolled back ${body.branch} to ${result.pointId} (${result.rollbackMs} ms)`,
         });
-        json(res, 200, result);
+        json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
         return;
       }
 

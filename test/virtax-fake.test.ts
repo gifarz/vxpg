@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { connect } from "virtax";
 import { control } from "virtax/testing";
+import type { Client } from "virtax";
 import { StateStore } from "../src/store.js";
 import { runDoctor } from "../src/doctor.js";
 import {
@@ -12,7 +13,9 @@ import {
   forkBranch,
   hibernateBranch,
   rollbackBranch,
+  runBranchSQL,
   wakeBranch,
+  withTransientRetry,
 } from "../src/virtax.js";
 
 describe("virtax fake control plane integration", () => {
@@ -79,5 +82,79 @@ describe("virtax fake control plane integration", () => {
       await client.close();
       await fake.close();
     }
+  });
+
+  it("withTransientRetry retries transient disk lock errors and fails fast on non-transient errors", async () => {
+    let transientCalls = 0;
+    const ok = await withTransientRetry(
+      async () => {
+        transientCalls++;
+        if (transientCalls < 3) {
+          throw new Error("another worker has not let the disk go yet");
+        }
+        return "captured";
+      },
+      { attempts: 3, baseDelayMs: 1 },
+    );
+    expect(ok).toBe("captured");
+    expect(transientCalls).toBe(3);
+
+    let fatalCalls = 0;
+    await expect(
+      withTransientRetry(
+        async () => {
+          fatalCalls++;
+          throw new Error("invalid point id");
+        },
+        { attempts: 3, baseDelayMs: 1 },
+      ),
+    ).rejects.toThrow("invalid point id");
+    expect(fatalCalls).toBe(1);
+  });
+
+  it("runBranchSQL falls back to client.machine.exec when guest service fails", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "vxpg-sql-fallback-"));
+    const store = new StateStore(join(tempDir, "state.json"));
+    const now = new Date().toISOString();
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_1",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: "pnt_1",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: true,
+    });
+
+    let execCalled = false;
+    const mockClient = {
+      machine: {
+        async get(id: string) {
+          return { id, phase: "running" };
+        },
+        service() {
+          return {
+            async call() {
+              throw new Error("guest socket unavailable");
+            },
+          };
+        },
+        async exec() {
+          execCalled = true;
+          return { code: 0, output: new TextEncoder().encode("42\n"), errors: new Uint8Array() };
+        },
+      },
+    } as unknown as Client;
+
+    const res = await runBranchSQL(mockClient, store, "main", "SELECT 42;");
+    expect(execCalled).toBe(true);
+    expect(res.rows).toEqual([["42"]]);
+    expect(res.error).toBeUndefined();
   });
 });

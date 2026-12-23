@@ -33,6 +33,32 @@ export async function connectVirtax(): Promise<Client> {
   return connect();
 }
 
+function isTransientVirtaxError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /not let .* go|busy|conflict|in use|temporarily|try again|unavailable|locked|aborted/i.test(msg);
+}
+
+export async function withTransientRetry<T>(
+  fn: () => Promise<T>,
+  options: { attempts?: number; baseDelayMs?: number } = {},
+): Promise<T> {
+  const attempts = options.attempts ?? 3;
+  const baseDelayMs = options.baseDelayMs ?? 300;
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= attempts || !isTransientVirtaxError(err)) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, baseDelayMs * attempt));
+    }
+  }
+  throw lastErr;
+}
+
 export function extractArrived(arrival: { arrived?: Machine; calledOff?: Machine; why?: string; overtaken?: Machine }): Machine {
   if (arrival.arrived) return arrival.arrived;
   if (arrival.calledOff) {
@@ -280,11 +306,14 @@ export async function createBranchFromTemplate(
 
   const point = (await client.point.get(tpl.pointId as PointId)) as OciPoint;
   const t0 = Date.now();
-  const bootDisk = await client.disk.copy(tpl.pointDiskId as DiskId, { name: `vxpg-${name}-boot` }, { wait: true });
+  const bootDisk = await withTransientRetry(() =>
+    client.disk.copy(tpl.pointDiskId as DiskId, { name: `vxpg-${name}-boot` }, { wait: true }),
+  );
+  const fromImg = await withTransientRetry(() => client.image.point(point, { disk: bootDisk.id }));
   const arrival = await client.machine.create(
     {
       name: `vxpg-${name}`,
-      from: await client.image.point(point, { disk: bootDisk.id }),
+      from: fromImg,
       devices: [client.machine.device.net({ name: "eth0", network: tpl.networkId as NetworkId })],
       labels: { "vxpg.branch": name, "vxpg.parent": "__template__" },
       tags: ["vxpg", "branch"],
@@ -344,10 +373,12 @@ export async function captureBranchPoint(
   const branch = store.requireBranch(branchName);
   const t0 = Date.now();
   const pointName = `vxpg-${branchName}-${Date.now().toString(36)}`;
-  const point = (await client.machine.capture(
-    branch.machineId as MachineId,
-    { name: pointName, labels: { "vxpg.branch": branchName } },
-    { wait: true },
+  const point = (await withTransientRetry(() =>
+    client.machine.capture(
+      branch.machineId as MachineId,
+      { name: pointName, labels: { "vxpg.branch": branchName } },
+      { wait: true },
+    ),
   )) as OciPoint;
   const captureMs = Date.now() - t0;
 
@@ -401,11 +432,14 @@ export async function forkBranch(
   const { point, record } = await captureBranchPoint(client, store, parentName, `fork -> ${childName}`);
 
   const t0 = Date.now();
-  const bootDisk = await client.disk.copy(record.bootDiskId as DiskId, { name: `vxpg-${childName}-boot` }, { wait: true });
+  const bootDisk = await withTransientRetry(() =>
+    client.disk.copy(record.bootDiskId as DiskId, { name: `vxpg-${childName}-boot` }, { wait: true }),
+  );
+  const fromImg = await withTransientRetry(() => client.image.point(point, { disk: bootDisk.id }));
   const arrival = await client.machine.create(
     {
       name: `vxpg-${childName}`,
-      from: await client.image.point(point, { disk: bootDisk.id }),
+      from: fromImg,
       devices: [client.machine.device.net({ name: "eth0", network: parent.networkId as NetworkId })],
       labels: { "vxpg.branch": childName, "vxpg.parent": parentName },
       tags: ["vxpg", "branch"],
@@ -507,11 +541,14 @@ export async function rollbackBranch(
 
   const oldMachineId = branch.machineId;
   const t0 = Date.now();
-  const bootDisk = await client.disk.copy(bootSrc, { name: `vxpg-${branchName}-rb-${Date.now().toString(36)}` }, { wait: true });
+  const bootDisk = await withTransientRetry(() =>
+    client.disk.copy(bootSrc, { name: `vxpg-${branchName}-rb-${Date.now().toString(36)}` }, { wait: true }),
+  );
+  const fromImg = await withTransientRetry(() => client.image.point(point, { disk: bootDisk.id }));
   const arrival = await client.machine.create(
     {
       name: `vxpg-${branchName}-rb-${Date.now().toString(36)}`,
-      from: await client.image.point(point, { disk: bootDisk.id }),
+      from: fromImg,
       devices: [client.machine.device.net({ name: "eth0", network: branch.networkId as NetworkId })],
       labels: { "vxpg.branch": branchName, "vxpg.rollbackFrom": oldMachineId },
       tags: ["vxpg", "branch"],
@@ -677,7 +714,11 @@ export async function runBranchSQL(
   store.upsertBranch(branch);
 
   if (branch.guestServiceEnabled) {
-    return guestQuery(client, branch.machineId, sql, database);
+    try {
+      return await guestQuery(client, branch.machineId, sql, database);
+    } catch {
+      // fall through to exec fallback
+    }
   }
   const t0 = Date.now();
   const res = await client.machine.exec(

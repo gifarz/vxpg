@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,22 +30,29 @@ type queryResult struct {
 	Error      string   `json:"error,omitempty"`
 }
 
-func pgDSN(password, database string) string {
+func buildPGConfig(password, database string) (*pgx.ConnConfig, error) {
 	if database == "" {
 		database = "postgres"
 	}
 	if password == "" {
 		password = "vxpg"
 	}
-	return fmt.Sprintf("postgres://postgres:%s@127.0.0.1:5432/%s?sslmode=disable", password, database)
-}
-
-func connectPG(ctx context.Context, password, database string) (*pgx.Conn, error) {
-	cfg, err := pgx.ParseConfig(pgDSN(password, database))
+	cfg, err := pgx.ParseConfig("postgres://127.0.0.1:5432/postgres?sslmode=disable")
 	if err != nil {
 		return nil, err
 	}
+	cfg.User = "postgres"
+	cfg.Password = password
+	cfg.Database = database
 	cfg.ConnectTimeout = 2 * time.Second
+	return cfg, nil
+}
+
+func connectPG(ctx context.Context, password, database string) (*pgx.Conn, error) {
+	cfg, err := buildPGConfig(password, database)
+	if err != nil {
+		return nil, err
+	}
 	return pgx.ConnectConfig(ctx, cfg)
 }
 
@@ -97,9 +103,6 @@ func handleForkHookPG(ctx context.Context, password, machineID string) (int64, s
 			  AND backend_type = 'client backend'
 		) t
 	`).Scan(&terminated)
-
-	// Reseed PostgreSQL PRNG after CoW memory fork so sibling branches do not produce identical random() streams.
-	_, _ = conn.Exec(ctx, `SELECT setseed(((extract(microseconds from clock_timestamp())::bigint % 1000000)::double precision / 500000.0) - 1.0)`)
 
 	var lsn string
 	if err := conn.QueryRow(ctx, "SELECT pg_current_wal_lsn()::text").Scan(&lsn); err != nil {

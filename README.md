@@ -28,10 +28,10 @@ Copy-on-write database forks · Checkpoint-coordinated Points · Reversible roll
 
 <table>
   <tr>
-    <td align="center" width="25%"><b>6.5×</b><br/><sub>faster than cold <code>initdb</code><br/>(pinned warm template)</sub></td>
+    <td align="center" width="25%"><b>6.5×</b><br/><sub>faster than cold OCI boot<br/>(pinned warm template)</sub></td>
     <td align="center" width="25%"><b>620 ms</b><br/><sub>median live Point capture<br/>(with <code>CHECKPOINT</code> hook)</sub></td>
     <td align="center" width="25%"><b>1.80 s</b><br/><sub>median Wake-on-Connect<br/>(<code>psql SELECT 1</code>, L3 nested)</sub></td>
-    <td align="center" width="25%"><b>19 / 19</b><br/><sub>tests passing in CI<br/>(13 TS · 6 Go + <code>go vet</code>)</sub></td>
+    <td align="center" width="25%"><b>25 / 25</b><br/><sub>tests passing in CI<br/>(16 TS · 9 Go + <code>go vet</code>)</sub></td>
   </tr>
 </table>
 
@@ -45,16 +45,16 @@ Instead of treating Virtax like a plain VM wrapper, `vxpg` wires PostgreSQL dire
 
 | Virtax Primitive | How `vxpg` Uses It |
 |---|---|
-| **Guest Service (`vxpg-guest`)** | Runs inside every Postgres microVM (`[[cluster.guest_services]]`). Executes `CHECKPOINT` on `before-capture`; self-discovers post-fork `mch_...` ID via `WhoIs`, terminates stale parent backends (`pg_terminate_backend`), reseeds PRNG (`setseed`), and stamps `_vxpg_lineage` on `after-start-from-point`; logs readiness on `after-wake`. |
+| **Guest Service (`vxpg-guest`)** | Runs inside every Postgres microVM (`[[cluster.guest_services]]`). Executes `CHECKPOINT` on `before-capture`; self-discovers post-fork `mch_...` ID via `WhoIs` (with retry and error surfacing), terminates stale parent backends (`pg_terminate_backend`), and stamps `_vxpg_lineage` on `after-start-from-point`; logs readiness on `after-wake`. |
 | **Custom Guest gRPC RPCs** | Exposes `/vxpg.Guest/Status`, `/vxpg.Guest/Query`, and `/vxpg.Guest/Metrics` over Virtax's Unix socket via `client.machine.service` — zero extra open ports inside the VM. |
 | **Host Service (`vxpg-host`)** | Runs on every worker at `169.254.169.254` (`[[cluster.host_services]]`). Authenticates lifecycle events with unspoofable `virtax.cluster.Hosted/WhoIs`, exposes Prometheus `/metrics`, and probes guest services directly via `virtax.cluster.Hosted/Call` (`GET /probe?machine=<id>`). |
-| **Pinned Warm Points** | `vxpg init` initializes PostgreSQL 17 once, captures a Point, and pins it (`client.point.pin`) so new branches boot **6.5× faster** than cold `initdb`. |
+| **Pinned Warm Points** | `vxpg init` initializes PostgreSQL 17 once, captures a Point, and pins it (`client.point.pin`) so new branches boot **6.5× faster** than cold OCI boot. |
 | **Hibernate / Wake + Tunnel** | Pure-TS PostgreSQL v3 wire proxy routes `psql .../branch` over `client.machine.tunnel(id, 5432)`, handles `GSSENCRequest` & `SSLRequest`, coalesces concurrent wakes (single-flight), and auto-hibernates idle branches. |
 | **Live Lineage Dashboard** | Self-contained web UI (`http://127.0.0.1:7543`) with SSE live events, SVG lineage DAG, one-click fork/hibernate/wake/rollback, SQL runner, and verified `WhoIs` timeline. |
 
 ### The CoW Memory-Fork Identity Fix
 
-When a Virtax Point clones guest RAM copy-on-write, any in-guest daemon wakes up inside the forked VM still holding its *parent's* `mch_...` ID and PRNG state in memory. `vxpg-guest` solves this at the hypervisor boundary: on `HOOK_AFTER_START_FROM_POINT`, it queries `GET http://169.254.169.254/identity` (`vxpg-host` → `virtax.cluster.Hosted/WhoIs`) to obtain the **true post-fork `mch_...` ID** before stamping `_vxpg_lineage` and calls `setseed()` so sibling branches never emit identical `random()` sequences.
+When a Virtax Point clones guest RAM copy-on-write, any in-guest daemon wakes up inside the forked VM still holding its *parent's* `mch_...` ID in memory. `vxpg-guest` solves this at the hypervisor boundary: on `HOOK_AFTER_START_FROM_POINT`, it queries `GET http://169.254.169.254/identity` (`vxpg-host` → `virtax.cluster.Hosted/WhoIs`) with short bounded retries to obtain the **true post-fork `mch_...` ID** before stamping `_vxpg_lineage` (and surfaces any `WhoIs` lookup failure in the hook event if unreachable).
 
 ---
 
@@ -80,11 +80,11 @@ flowchart LR
 Measured with `vxpg bench --runs 3` on **Virtax `0.1.17`** (build `9765f1adf02b3a3f`, rules `9`), `docker.io/library/postgres:17-alpine` (1 vCPU, 512 MiB RAM).  
 Raw output committed at [`docs/bench-results-virtax-0.1.17-l3.json`](docs/bench-results-virtax-0.1.17-l3.json).
 
-> **Environment note:** Recorded on a single-node cluster running inside **3rd-level nested KVM (L3)** — bare-metal hosts will be substantially faster.
+> **Environment & methodology note:** Recorded on a single-node cluster running inside **3rd-level nested KVM (L3)** — bare-metal hosts will be substantially faster. `client.image.oci(...)` is prefetched before timing, so cold boot measures a **cached OCI image boot** (`initdb` + WAL startup, excluding registry pull). In the committed artifact above, cold boot had `n=2` while all other operations had `n=3`; `vxpg bench --runs 3` now runs all 3 iterations for cold boot as well.
 
 | Operation | Median | Min | Max | Notes |
 |---|---:|---:|---:|---|
-| Cold OCI Postgres boot → ready | **12,305 ms** | 12,289 ms | 12,321 ms | `initdb` + WAL startup |
+| Cold OCI Postgres boot → ready (`n=2`) | **12,305 ms** | 12,289 ms | 12,321 ms | cached OCI image + `initdb` + WAL startup |
 | Warm pinned template → ready | **1,889 ms** | 1,834 ms | 2,035 ms | **6.5× faster** — CoW disk copy + memory resume |
 | Live Point capture (`CHECKPOINT` hook) | **620 ms** | 477 ms | 683 ms | includes `HOOK_BEFORE_CAPTURE` |
 | Instant live branch fork → ready | **1,877 ms** | 1,651 ms | 1,986 ms | CoW fork + `HOOK_AFTER_START_FROM_POINT` |
@@ -129,7 +129,7 @@ Hosted/Call /probe(mch_10ba756cf789de1c2b52) -> pgReady=true, machineId=mch_10ba
 
 ### 1. Register the Native Virtax Services
 
-Pre-built static `FROM scratch` images (pinned with `go.sum`) are published automatically by [CI](.github/workflows/ci-publish.yml) to GitHub Container Registry under immutable commit tags and `:latest`:
+Pre-built static `FROM scratch` **`linux/amd64`** images (pinned with `go.sum`) are published automatically by [CI](.github/workflows/ci-publish.yml) to GitHub Container Registry under immutable commit tags and `:latest`:
 
 - `ghcr.io/gifarz/vxpg/host:6ae6ce2f38b208185f160f408e172ead93ce579d`
 - `ghcr.io/gifarz/vxpg/guest:6ae6ce2f38b208185f160f408e172ead93ce579d`
@@ -257,15 +257,16 @@ test/                              Unit, TCP wake-proxy, and virtax/testing fake
 
 - **Checkpoint-coordinated snapshots & the 5s hook window:** `HOOK_BEFORE_CAPTURE` runs `CHECKPOINT` inside a **3.5s context budget** so it finishes within Virtax init's **5s per-hook timeout** (10s worker cap). On write-heavy workloads with large dirty `shared_buffers`, `CHECKPOINT` can exceed 3.5s; Virtax still proceeds with the capture. Because a Virtax Point snapshots *both* VM RAM and disks at the same instant, a machine resumed or forked from that Point continues with its buffer pool intact, while a cold boot from disk alone relies on standard PostgreSQL WAL crash recovery.
 - **Rollback semantics:** `vxpg rollback` replaces the branch's machine with a fresh copy booted from the target Point, discarding writes made on that branch *after* the target Point. By default, `rollbackBranch()` captures a pre-rollback **safety Point** before tearing down the old VM (`--no-safety-point` disables this) so an unintended rollback can itself be undone.
+- **Host telemetry ring & image architecture:** `vxpg-host` keeps the last 500 `/events` entries and Prometheus `/metrics` counters in memory (cleared if the host service restarts — live telemetry, not durable audit storage). Published GHCR service images are built for **`linux/amd64`**; arm64 clusters should rebuild from `services/guest` and `services/host`.
 - **Manual protobuf wire codec in Go services:** Virtax currently ships official SDKs for TypeScript and Rust (`virtax`), not Go. To keep `vxpg-guest` and `vxpg-host` as tiny zero-dependency `FROM scratch` binaries without requiring `protoc`, they use a focused protobuf wire codec (`services/guest/proto_wire.go`, `services/host/main.go`, covered by `go test` in CI) matching `guest.proto`, `init.proto`, `hosted.proto`, and `cluster.proto` in Virtax `0.1.17`. Breaking changes to those internal protos in future Virtax releases would require updating the wire helpers.
-- **Prototype security boundaries:** Built for single-tenant developer/hackathon evaluation — branches default to password `vxpg`, the local wire proxy (`127.0.0.1:5432`) declines `GSSENCRequest`/`SSLRequest` with `'N'` (plaintext on localhost), the local dashboard (`127.0.0.1:7543`, including `/api/sql`) is unauthenticated, and `vxpg-host` (`169.254.169.254`) authenticates `POST /event` callers via `Hosted/WhoIs` while allowing cluster-local VMs to read `/events` and `/probe`. Production deployments should terminate TLS at the proxy, inject per-branch passwords via Virtax Secret Stores (`client.secret`), authenticate dashboard APIs, and restrict machine network egress.
+- **Prototype security boundaries:** Built for single-tenant developer/hackathon evaluation — branches default to password `vxpg`, the local wire proxy (`127.0.0.1:5432`) declines `GSSENCRequest`/`SSLRequest` with `'N'` (plaintext on localhost), the local dashboard (`127.0.0.1:7543`, including `/api/sql`) is unauthenticated (API responses omit branch passwords and escape rendered HTML), and `vxpg-host` (`169.254.169.254`) authenticates `POST /event` callers via `Hosted/WhoIs` while allowing cluster-local VMs to read `/events` and `/probe`. Production deployments should terminate TLS at the proxy, inject per-branch passwords via Virtax Secret Stores (`client.secret`), authenticate dashboard APIs, and restrict machine network egress.
 
 ---
 
 ## Built During the Hackathon
 
 **100% of this repository was designed and built during the Virtax Holiday Hackathon (21 Dec 2026 – 2 Jan 2027)**, including:
-- `vxpg-guest` static Go Virtax Guest Service (`virtax.init.Guest` + `vxpg.Guest`, `pgx/v5` SCRAM-SHA-256 client with `QueryExecModeSimpleProtocol`, `WhoIs` post-fork identity refresh, `setseed` PRNG reseed)
+- `vxpg-guest` static Go Virtax Guest Service (`virtax.init.Guest` + `vxpg.Guest`, `pgx/v5` SCRAM-SHA-256 client with `QueryExecModeSimpleProtocol`, `WhoIs` post-fork identity refresh with retries)
 - `vxpg-host` static Go Virtax Host Service (`virtax.cluster.Hosted` `WhoIs` & `Call` client, Prometheus metrics, event ring buffer)
 - TypeScript `vxpg` control plane, PostgreSQL v3 Wake-on-Connect TCP proxy, idle reaper, diff engine, `doctor`, `demo`, benchmark harness, live SVG lineage dashboard, and CLI
 - TypeScript (`vitest` + `virtax/testing`), TCP wake-proxy socket tests, Go wire/gRPC unit tests, and GitHub Actions CI + GHCR publishing

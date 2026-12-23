@@ -193,6 +193,9 @@ export function renderDashboardHtml(): string {
   </main>
   <script>
     const $ = (id) => document.getElementById(id);
+    function esc(v) {
+      return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+    }
     async function api(path, body) {
       const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : undefined);
       return r.json();
@@ -223,8 +226,8 @@ export function renderDashboardHtml(): string {
         edges.map((e) => \`<path d="M\${e.x1},\${e.y1} C\${(e.x1+e.x2)/2},\${e.y1} \${(e.x1+e.x2)/2},\${e.y2} \${e.x2},\${e.y2}" stroke="#334155" stroke-width="2" fill="none"/>\`).join("") +
         nodes.map((n) => \`<g transform="translate(\${n.x},\${n.y})">
           <rect x="-58" y="-20" width="116" height="40" rx="8" fill="#131720" stroke="\${n.color}" stroke-width="1.5"/>
-          <text x="0" y="-2" text-anchor="middle" fill="#eef1f7" font-family="ui-monospace,monospace" font-size="12" font-weight="600">\${n.label}</text>
-          <text x="0" y="12" text-anchor="middle" fill="\${n.color}" font-family="ui-monospace,monospace" font-size="9">\${n.sub}</text>
+          <text x="0" y="-2" text-anchor="middle" fill="#eef1f7" font-family="ui-monospace,monospace" font-size="12" font-weight="600">\${esc(n.label)}</text>
+          <text x="0" y="12" text-anchor="middle" fill="\${n.color}" font-family="ui-monospace,monospace" font-size="9">\${esc(n.sub)}</text>
         </g>\`).join("");
     }
     async function refresh() {
@@ -233,16 +236,16 @@ export function renderDashboardHtml(): string {
       $("tpl-info").textContent = s.template ? s.template.pointId + (s.template.pinned ? " (pinned)" : "") : "not initialized";
       const list = $("branches");
       list.innerHTML = s.branches.map((b) => \`<div class="branch-row">
-        <div><strong>\${b.name}</strong><div class="muted mono">\${b.machineId}</div></div>
-        <div><span class="pill \${b.lastPhase}">\${b.lastPhase}</span></div>
-        <div class="mono muted">\${b.activeConnections} conn · \${b.memoryMiB}MiB</div>
-        <div class="mono muted">LSN \${b.lastLsn || "-"}</div>
+        <div><strong>\${esc(b.name)}</strong><div class="muted mono">\${esc(b.machineId)}</div></div>
+        <div><span class="pill \${esc(b.lastPhase)}">\${esc(b.lastPhase)}</span></div>
+        <div class="mono muted">\${esc(b.activeConnections)} conn · \${esc(b.memoryMiB)}MiB</div>
+        <div class="mono muted">LSN \${esc(b.lastLsn || "-")}</div>
         <div style="display:flex;gap:4px">
-          \${b.lastPhase === "running" ? \`<button onclick="doHibernate('\${b.name}')">Hibernate</button>\` : \`<button onclick="doWake('\${b.name}')">Wake</button>\`}
-          <button onclick="doRollback('\${b.name}')">Rollback</button>
+          \${b.lastPhase === "running" ? \`<button data-action="hibernate" data-branch="\${esc(b.name)}">Hibernate</button>\` : \`<button data-action="wake" data-branch="\${esc(b.name)}">Wake</button>\`}
+          <button data-action="rollback" data-branch="\${esc(b.name)}">Rollback</button>
         </div>
       </div>\`).join("") || '<div class="muted">No branches yet.</div>';
-      const opts = s.branches.map((b) => \`<option value="\${b.name}">\${b.name}</option>\`).join("");
+      const opts = s.branches.map((b) => \`<option value="\${esc(b.name)}">\${esc(b.name)}</option>\`).join("");
       const prevParent = $("fork-parent").value;
       const prevSql = $("sql-branch").value;
       $("fork-parent").innerHTML = opts;
@@ -269,12 +272,22 @@ export function renderDashboardHtml(): string {
       const res = await api("/api/sql", { branch, sql });
       $("sql-out").textContent = JSON.stringify(res, null, 2);
     }
+    $("branches").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-action]");
+      if (!btn) return;
+      const action = btn.dataset.action;
+      const branch = btn.dataset.branch;
+      if (!branch) return;
+      if (action === "hibernate") doHibernate(branch);
+      else if (action === "wake") doWake(branch);
+      else if (action === "rollback") doRollback(branch);
+    });
     async function loadHooks() {
       const d = await api("/api/hooks");
       const list = d.events || [];
       $("hooks").innerHTML = list.slice().reverse().map((e) => \`<div class="ev">
-        <span><strong>\${e.verifiedMachineName || e.verifiedMachineId}</strong> · \${e.moment}</span>
-        <span class="muted">\${e.lsn || ""} \${e.durationMs ? e.durationMs.toFixed(1)+"ms" : ""}</span>
+        <span><strong>\${esc(e.verifiedMachineName || e.verifiedMachineId)}</strong> · \${esc(e.moment)}</span>
+        <span class="muted">\${esc(e.lsn || "")} \${e.durationMs ? e.durationMs.toFixed(1)+"ms" : ""}</span>
       </div>\`).join("") || '<div class="muted">No verified hook events yet.</div>';
     }
     const es = new EventSource("/api/events");
@@ -282,7 +295,7 @@ export function renderDashboardHtml(): string {
       const e = JSON.parse(m.data);
       const row = document.createElement("div");
       row.className = "ev";
-      row.innerHTML = \`<span>[\${e.type}] \${e.detail}</span><span class="muted">\${new Date(e.at).toLocaleTimeString()}</span>\`;
+      row.innerHTML = \`<span>[\${esc(e.type)}] \${esc(e.detail)}</span><span class="muted">\${esc(new Date(e.at).toLocaleTimeString())}</span>\`;
       $("events").prepend(row);
       if (["wake-done","auto-hibernate","branch","rollback"].includes(e.type)) refresh();
     };

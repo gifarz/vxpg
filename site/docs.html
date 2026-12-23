@@ -93,7 +93,7 @@
               </thead>
               <tbody>
                 <tr><td><code class="ic">HOOK_BEFORE_CAPTURE</code></td><td>Point capture or hibernate</td><td>Runs <code class="ic">CHECKPOINT</code> and reads <code class="ic">pg_current_wal_lsn()</code> inside a 3.5s context budget.</td></tr>
-                <tr><td><code class="ic">HOOK_AFTER_START_FROM_POINT</code></td><td>Branch fork or rollback</td><td>Calls <code class="ic">169.254.169.254/identity</code> to refresh true post fork <code class="ic">mch_...</code> ID, terminates inherited backends, calls <code class="ic">setseed()</code>, and inserts into <code class="ic">_vxpg_lineage</code>.</td></tr>
+                <tr><td><code class="ic">HOOK_AFTER_START_FROM_POINT</code></td><td>Branch fork or rollback</td><td>Calls <code class="ic">169.254.169.254/identity</code> (with bounded retries) to refresh true post fork <code class="ic">mch_...</code> ID, terminates inherited backends, and inserts into <code class="ic">_vxpg_lineage</code>. Surfaces lookup failures in the hook event.</td></tr>
                 <tr><td><code class="ic">HOOK_AFTER_WAKE</code></td><td>Resume from hibernation</td><td>Verifies PostgreSQL accepts queries and records wake lineage event.</td></tr>
                 <tr><td><code class="ic">/vxpg.Guest/Status</code></td><td>Control API or Host probe</td><td>Returns JSON with <code class="ic">machineId</code>, <code class="ic">pgReady</code>, <code class="ic">lsn</code>, <code class="ic">activeBackends</code>, <code class="ic">hookHistory</code>, and <code class="ic">lineageRows</code>.</td></tr>
                 <tr><td><code class="ic">/vxpg.Guest/Query</code></td><td><code class="ic">vxpg sql</code> or Web UI</td><td>Executes SQL via <code class="ic">pgx.QueryExecModeSimpleProtocol</code> and returns columns, rows, and timing.</td></tr>
@@ -115,10 +115,10 @@
               <tbody>
                 <tr><td><code class="ic">/health</code></td><td>GET</td><td>Service liveness check returning <code class="ic">{"ok":true}</code>.</td></tr>
                 <tr><td><code class="ic">/identity</code></td><td>GET</td><td>Resolves caller IP via <code class="ic">virtax.cluster.Hosted/WhoIs</code> and returns verified <code class="ic">machineId</code> and <code class="ic">machineName</code>.</td></tr>
-                <tr><td><code class="ic">/event</code></td><td>POST</td><td>Accepts hook lifecycle events only after verifying caller identity via <code class="ic">WhoIs</code>; stores last 500 entries.</td></tr>
-                <tr><td><code class="ic">/events</code></td><td>GET</td><td>Returns verified event timeline and map of observed microVMs.</td></tr>
+                <tr><td><code class="ic">/event</code></td><td>POST</td><td>Accepts hook lifecycle events only after verifying caller identity via <code class="ic">WhoIs</code>; stores last 500 entries in memory.</td></tr>
+                <tr><td><code class="ic">/events</code></td><td>GET</td><td>Returns in memory verified event timeline and map of observed microVMs (cleared on restart).</td></tr>
                 <tr><td><code class="ic">/probe?machine=ID</code></td><td>GET</td><td>Calls <code class="ic">virtax.cluster.Hosted/Call</code> to invoke <code class="ic">/vxpg.Guest/Status</code> directly on the worker socket.</td></tr>
-                <tr><td><code class="ic">/metrics</code></td><td>GET</td><td>Prometheus exposition format (<code class="ic">vxpg_hook_events_total</code>, <code class="ic">vxpg_machines_seen</code>).</td></tr>
+                <tr><td><code class="ic">/metrics</code></td><td>GET</td><td>In memory Prometheus exposition format (<code class="ic">vxpg_hook_events_total</code>, <code class="ic">vxpg_machines_seen</code>).</td></tr>
               </tbody>
             </table>
           </div>
@@ -168,7 +168,7 @@
 
         <section class="doc-section" id="benchmarks" data-doc-section>
           <h2 class="heading-4">Benchmarks &amp; raw artifact</h2>
-          <p class="body-3">All published metrics come from <a class="doc-link" href="bench-results.json"><code class="ic">bench-results-virtax-0.1.17-l3.json</code></a> on Virtax build <code class="ic">9765f1adf02b3a3f</code> (rules <code class="ic">9</code>), single node Ubuntu 24.04.5 LTS running kernel <code class="ic">6.17.0-42-generic</code> inside third level nested KVM.</p>
+          <p class="body-3">All published metrics come from <a class="doc-link" href="bench-results.json"><code class="ic">bench-results-virtax-0.1.17-l3.json</code></a> on Virtax build <code class="ic">9765f1adf02b3a3f</code> (rules <code class="ic">9</code>), single node Ubuntu 24.04.5 LTS running kernel <code class="ic">6.17.0-42-generic</code> inside third level nested KVM. The OCI image is prefetched before timing (measuring cached image boot, excluding registry pull). In the committed artifact, cold boot has <code class="ic">n=2</code> while all other metrics have <code class="ic">n=3</code>; <code class="ic">vxpg bench --runs 3</code> now runs all three iterations for cold boot as well.</p>
           <ul>
             <li>Cold OCI Postgres boot: <strong>12,305 ms</strong> median</li>
             <li>Warm pinned template boot: <strong>1,889 ms</strong> median (6.5× speedup)</li>
@@ -187,7 +187,8 @@
             <li><strong>Checkpoint timeout budget:</strong> <code class="ic">HOOK_BEFORE_CAPTURE</code> enforces a 3.5s internal timeout to stay inside Virtax init's 5s per hook limit. Very large dirty <code class="ic">shared_buffers</code> can exceed 3.5s; Virtax continues capturing RAM and disk simultaneously.</li>
             <li><strong>Rollback semantics:</strong> <code class="ic">rollback</code> replaces the active machine from the target Point and discards writes made afterward. A pre rollback safety Point is captured automatically by default (<code class="ic">--no-safety-point</code> opts out).</li>
             <li><strong>Manual protobuf wire codec:</strong> Built without <code class="ic">protoc</code> because Virtax offers TypeScript and Rust SDKs only. Future breaking changes to internal Virtax protos require updating <code class="ic">proto_wire.go</code> and <code class="ic">services/host/main.go</code>.</li>
-            <li><strong>Authentication boundaries:</strong> Branches default to password <code class="ic">vxpg</code>, the local proxy declines TLS and GSSENC with plaintext on localhost, the local dashboard API (including <code class="ic">/api/sql</code>) has no auth layer, and <code class="ic">vxpg-host</code> trusts cluster local callers for read endpoints. Production deployments should add proxy TLS, Virtax Secret Stores, dashboard auth, and egress rules.</li>
+            <li><strong>Host telemetry &amp; image architecture:</strong> <code class="ic">vxpg-host</code> stores the last 500 <code class="ic">/events</code> entries and Prometheus <code class="ic">/metrics</code> counters in memory (cleared on service restart). Published GHCR service images target <code class="ic">linux/amd64</code>; arm64 clusters should rebuild from <code class="ic">services/guest</code> and <code class="ic">services/host</code>.</li>
+            <li><strong>Authentication boundaries:</strong> Branches default to password <code class="ic">vxpg</code>, the local proxy declines TLS and GSSENC with plaintext on localhost, the local dashboard API (including <code class="ic">/api/sql</code>) has no auth layer (passwords are stripped from JSON responses and rendered HTML is escaped), and <code class="ic">vxpg-host</code> trusts cluster local callers for read endpoints. Production deployments should add proxy TLS, Virtax Secret Stores, dashboard auth, and egress rules.</li>
           </ul>
         </section>
       </div>

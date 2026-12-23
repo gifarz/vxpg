@@ -1,8 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -70,5 +74,63 @@ func TestPayloadStringMultiByteVarint(t *testing.T) {
 	got := parsePayloadString(encoded)
 	if got != want {
 		t.Fatalf("payload mismatch: len(got)=%d len(want)=%d", len(got), len(want))
+	}
+}
+
+func TestBuildPGConfigSpecialPassword(t *testing.T) {
+	wantPw := "p@ss:w/ord?%#1"
+	wantDB := "analytics"
+	cfg, err := buildPGConfig(wantPw, wantDB)
+	if err != nil {
+		t.Fatalf("buildPGConfig failed: %v", err)
+	}
+	if cfg.User != "postgres" {
+		t.Fatalf("unexpected user: %q", cfg.User)
+	}
+	if cfg.Password != wantPw {
+		t.Fatalf("unexpected password: got %q want %q", cfg.Password, wantPw)
+	}
+	if cfg.Database != wantDB {
+		t.Fatalf("unexpected database: got %q want %q", cfg.Database, wantDB)
+	}
+}
+
+func TestQueryHostIdentityRetriesTransientFailure(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"machineId":"mch_new","machineName":"vxpg-dev"}`))
+	}))
+	defer srv.Close()
+
+	id, name, err := queryHostIdentity(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatalf("expected retry success, got error: %v", err)
+	}
+	if id != "mch_new" || name != "vxpg-dev" {
+		t.Fatalf("unexpected identity: id=%q name=%q", id, name)
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("expected 3 attempts, got %d", got)
+	}
+}
+
+func TestQueryHostIdentityReturnsErrorWhenUnavailable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	id, _, err := queryHostIdentity(context.Background(), srv.URL)
+	if err == nil {
+		t.Fatalf("expected error when host identity service is unavailable")
+	}
+	if id != "" {
+		t.Fatalf("expected empty machineId on failure, got %q", id)
 	}
 }
