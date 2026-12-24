@@ -168,15 +168,15 @@
 
         <section class="doc-section" id="benchmarks" data-doc-section>
           <h2 class="heading-4">Benchmarks &amp; raw artifact</h2>
-          <p class="body-3">All published metrics come from <a class="doc-link" href="bench-results.json"><code class="ic">bench-results-virtax-0.1.17-l3.json</code></a> on Virtax build <code class="ic">9765f1adf02b3a3f</code> (rules <code class="ic">9</code>), single node Ubuntu 24.04.5 LTS running kernel <code class="ic">6.17.0-42-generic</code> inside third level nested KVM. The OCI image is prefetched before timing (measuring cached image boot, excluding registry pull). In the committed artifact, cold boot has <code class="ic">n=2</code> while all other metrics have <code class="ic">n=3</code>; <code class="ic">vxpg bench --runs 3</code> now runs all three iterations for cold boot as well.</p>
+          <p class="body-3">All published metrics come from <a class="doc-link" href="bench-results.json"><code class="ic">bench-results-virtax-0.1.17-l3.json</code></a> on Virtax <code class="ic">0.1.19</code> (build <code class="ic">f4b34be023851dd2</code>, rules <code class="ic">9</code>, commit <code class="ic">f059b8e</code>, GHCR tag <code class="ic">9a72281</code>), single node Ubuntu 24.04.5 LTS running kernel <code class="ic">6.17.0-42-generic</code> inside third level nested KVM (<code class="ic">n=3</code> on every metric, cached OCI image boot excluding registry pull).</p>
           <ul>
-            <li>Cold OCI Postgres boot: <strong>12,305 ms</strong> median</li>
-            <li>Warm pinned template boot: <strong>1,889 ms</strong> median (6.5× speedup)</li>
-            <li>Point capture with <code class="ic">CHECKPOINT</code>: <strong>620 ms</strong> median</li>
-            <li>Live branch fork to ready: <strong>1,877 ms</strong> median</li>
-            <li>Hibernate with <code class="ic">CHECKPOINT</code>: <strong>1,051 ms</strong> median</li>
-            <li>API Wake to running: <strong>1,521 ms</strong> median</li>
-            <li>End to end Wake on Connect (<code class="ic">psql SELECT 1</code>): <strong>1,795 ms</strong> median</li>
+            <li>Cold OCI Postgres boot: <strong>11,166 ms</strong> median</li>
+            <li>Warm pinned template boot: <strong>1,784 ms</strong> median (6.3× speedup)</li>
+            <li>Point capture with <code class="ic">CHECKPOINT</code>: <strong>473 ms</strong> median</li>
+            <li>Live branch fork to ready: <strong>1,554 ms</strong> median</li>
+            <li>Hibernate with <code class="ic">CHECKPOINT</code>: <strong>949 ms</strong> median</li>
+            <li>API Wake to running: <strong>1,410 ms</strong> median</li>
+            <li>End to end Wake on Connect (<code class="ic">psql SELECT 1</code>): <strong>1,367 ms</strong> median</li>
           </ul>
         </section>
 

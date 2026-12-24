@@ -9,7 +9,7 @@ Copy-on-write database forks · Checkpoint-coordinated Points · Reversible roll
 [![CI & GHCR Publish](https://github.com/gifarz/vxpg/actions/workflows/ci-publish.yml/badge.svg)](https://github.com/gifarz/vxpg/actions/workflows/ci-publish.yml)
 [![Website & Docs](https://img.shields.io/badge/Docs-vxpg.pages.dev-10b981)](https://vxpg.pages.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![Virtax 0.1.17](https://img.shields.io/badge/Virtax-0.1.17-10b981)
+![Virtax 0.1.19](https://img.shields.io/badge/Virtax-0.1.19-10b981)
 ![PostgreSQL 17](https://img.shields.io/badge/PostgreSQL-17--alpine-336791)
 ![Node 22+](https://img.shields.io/badge/Node-22%2B-339933)
 ![Go 1.24](https://img.shields.io/badge/Go-1.24-00ADD8)
@@ -28,9 +28,9 @@ Copy-on-write database forks · Checkpoint-coordinated Points · Reversible roll
 
 <table>
   <tr>
-    <td align="center" width="25%"><b>6.5×</b><br/><sub>faster than cold OCI boot<br/>(pinned warm template)</sub></td>
-    <td align="center" width="25%"><b>620 ms</b><br/><sub>median live Point capture<br/>(with <code>CHECKPOINT</code> hook)</sub></td>
-    <td align="center" width="25%"><b>1.80 s</b><br/><sub>median Wake-on-Connect<br/>(<code>psql SELECT 1</code>, L3 nested)</sub></td>
+    <td align="center" width="25%"><b>6.3×</b><br/><sub>faster than cold OCI boot<br/>(pinned warm template)</sub></td>
+    <td align="center" width="25%"><b>473 ms</b><br/><sub>median live Point capture<br/>(with <code>CHECKPOINT</code> hook)</sub></td>
+    <td align="center" width="25%"><b>1.37 s</b><br/><sub>median Wake-on-Connect<br/>(<code>psql SELECT 1</code>, L3 nested)</sub></td>
     <td align="center" width="25%"><b>25 / 25</b><br/><sub>tests passing in CI<br/>(16 TS · 9 Go + <code>go vet</code>)</sub></td>
   </tr>
 </table>
@@ -48,7 +48,7 @@ Instead of treating Virtax like a plain VM wrapper, `vxpg` wires PostgreSQL dire
 | **Guest Service (`vxpg-guest`)** | Runs inside every Postgres microVM (`[[cluster.guest_services]]`). Executes `CHECKPOINT` on `before-capture`; self-discovers post-fork `mch_...` ID via `WhoIs` (with retry and error surfacing), terminates stale parent backends (`pg_terminate_backend`), and stamps `_vxpg_lineage` on `after-start-from-point`; logs readiness on `after-wake`. |
 | **Custom Guest gRPC RPCs** | Exposes `/vxpg.Guest/Status`, `/vxpg.Guest/Query`, and `/vxpg.Guest/Metrics` over Virtax's Unix socket via `client.machine.service` — zero extra open ports inside the VM. |
 | **Host Service (`vxpg-host`)** | Runs on every worker at `169.254.169.254` (`[[cluster.host_services]]`). Authenticates lifecycle events with unspoofable `virtax.cluster.Hosted/WhoIs`, exposes Prometheus `/metrics`, and probes guest services directly via `virtax.cluster.Hosted/Call` (`GET /probe?machine=<id>`). |
-| **Pinned Warm Points** | `vxpg init` initializes PostgreSQL 17 once, captures a Point, and pins it (`client.point.pin`) so new branches boot **6.5× faster** than cold OCI boot. |
+| **Pinned Warm Points** | `vxpg init` initializes PostgreSQL 17 once, captures a Point, and pins it (`client.point.pin`) so new branches boot **6.3× faster** than cold OCI boot. |
 | **Hibernate / Wake + Tunnel** | Pure-TS PostgreSQL v3 wire proxy routes `psql .../branch` over `client.machine.tunnel(id, 5432)`, handles `GSSENCRequest` & `SSLRequest`, coalesces concurrent wakes (single-flight), and auto-hibernates idle branches. |
 | **Live Lineage Dashboard** | Self-contained web UI (`http://127.0.0.1:7543`) with SSE live events, SVG lineage DAG, one-click fork/hibernate/wake/rollback, SQL runner, and verified `WhoIs` timeline. |
 
@@ -77,42 +77,49 @@ flowchart LR
 
 ## ⚡ Benchmarks
 
-Measured with `vxpg bench --runs 3` on **Virtax `0.1.17`** (build `9765f1adf02b3a3f`, rules `9`), `docker.io/library/postgres:17-alpine` (1 vCPU, 512 MiB RAM).  
+Measured with `vxpg bench --runs 3` (`n=3` on every metric) on **Virtax `0.1.19`** (build `f4b34be023851dd2`, rules `9`, commit `f059b8e`, GHCR tag `9a72281`), `docker.io/library/postgres:17-alpine` (1 vCPU, 512 MiB RAM).  
 Raw output committed at [`docs/bench-results-virtax-0.1.17-l3.json`](docs/bench-results-virtax-0.1.17-l3.json).
 
-> **Environment & methodology note:** Recorded on a single-node cluster running inside **3rd-level nested KVM (L3)** — bare-metal hosts will be substantially faster. `client.image.oci(...)` is prefetched before timing, so cold boot measures a **cached OCI image boot** (`initdb` + WAL startup, excluding registry pull). In the committed artifact above, cold boot had `n=2` while all other operations had `n=3`; `vxpg bench --runs 3` now runs all 3 iterations for cold boot as well.
+> **Environment & methodology note:** Recorded on a single-node cluster running inside **3rd-level nested KVM (L3)** (`3 vCPU / 12 GiB` nested Ubuntu 24.04 QEMU/KVM VM on a `4 vCPU / 16 GiB` boxd machine) — bare-metal hosts will be substantially faster. `client.image.oci(...)` is prefetched before timing, so cold boot measures a **cached OCI image boot** (`initdb` + WAL startup, excluding registry pull).
 
 | Operation | Median | Min | Max | Notes |
 |---|---:|---:|---:|---|
-| Cold OCI Postgres boot → ready (`n=2`) | **12,305 ms** | 12,289 ms | 12,321 ms | cached OCI image + `initdb` + WAL startup |
-| Warm pinned template → ready | **1,889 ms** | 1,834 ms | 2,035 ms | **6.5× faster** — CoW disk copy + memory resume |
-| Live Point capture (`CHECKPOINT` hook) | **620 ms** | 477 ms | 683 ms | includes `HOOK_BEFORE_CAPTURE` |
-| Instant live branch fork → ready | **1,877 ms** | 1,651 ms | 1,986 ms | CoW fork + `HOOK_AFTER_START_FROM_POINT` |
-| Hibernate (`CHECKPOINT` hook) | **1,051 ms** | 934 ms | 1,238 ms | includes `HOOK_BEFORE_CAPTURE` |
-| Wake (API → running) | **1,521 ms** | 1,504 ms | 1,595 ms | includes `HOOK_AFTER_WAKE` |
-| Wake-on-Connect (`psql SELECT 1`) | **1,795 ms** | 1,600 ms | 1,934 ms | hibernated → TCP proxy → query result |
+| Cold OCI Postgres boot → ready | **11,166 ms** | 10,909 ms | 12,699 ms | cached OCI image + `initdb` + WAL startup |
+| Warm pinned template → ready | **1,784 ms** | 1,631 ms | 1,884 ms | **6.3× faster** — CoW disk copy + memory resume |
+| Live Point capture (`CHECKPOINT` hook) | **473 ms** | 381 ms | 594 ms | includes `HOOK_BEFORE_CAPTURE` |
+| Instant live branch fork → ready | **1,554 ms** | 1,388 ms | 1,955 ms | CoW fork + `HOOK_AFTER_START_FROM_POINT` |
+| Hibernate (`CHECKPOINT` hook) | **949 ms** | 860 ms | 992 ms | includes `HOOK_BEFORE_CAPTURE` |
+| Wake (API → running) | **1,410 ms** | 1,223 ms | 1,420 ms | includes `HOOK_AFTER_WAKE` |
+| Wake-on-Connect (`psql SELECT 1`) | **1,367 ms** | 1,330 ms | 1,641 ms | hibernated → TCP proxy → query result |
 
 <details>
 <summary><b>Verified live <code>vxpg-host</code> <code>WhoIs</code> & <code>Hosted/Call</code> output</b></summary>
 
-From `vxpg demo` on Virtax `0.1.17`:
+From `vxpg demo` on Virtax `0.1.19` (`9a72281` services):
 
 ```text
-━━━ 3/7 · Instant Copy-on-Write Fork ━━━
-Captured Point pnt_75bb5574b3acbc3bbf12 in 691 ms (CHECKPOINT hook) -> Forked "demo-fork-4oe1" (mch_75625507e04e356ca78e) in 1661 ms
-Post-fork guest identity verified via WhoIs: guest.machineId=mch_75625507e04e356ca78e (distinct from parent mch_10ba756cf789de1c2b52)
+━━━ 3/7 · Instant Copy-on-Write Fork: "demo-main-kxyg" -> "demo-fork-kxyg" ━━━
+Captured Point pnt_b5df7c572960b23527f4 in 475 ms (CHECKPOINT hook) -> Forked "demo-fork-kxyg" (mch_ba0b2588e6cfb0d6b95f) in 1332 ms
+Post-fork guest identity verified via WhoIs: guest.machineId=mch_ba0b2588e6cfb0d6b95f (distinct from parent mch_5a067425adfd45866c63)
 Latest _vxpg_lineage rows inside fork:
-  #3 machine=mch_75625507e04e356ca78e event=forked-from-point lsn=0/1564EA8
-  #2 machine=mch_10ba756cf789de1c2b52 event=forked-from-point lsn=0/153A968
-  #1 machine=mch_4f8502e327c8dd5116a4 event=template-initialized lsn=0/153A5E0
+  #3 machine=mch_ba0b2588e6cfb0d6b95f event=forked-from-point lsn=0/1564EA8
+  #2 machine=mch_5a067425adfd45866c63 event=forked-from-point lsn=0/153A968
+  #1 machine=mch_9d6d767ef382662f8184 event=template-initialized lsn=0/153A5E0
+
+━━━ 5/7 · Instant Point-in-Time Rollback of "demo-fork-kxyg" ━━━
+Rolled back "demo-fork-kxyg" to pnt_b5df7c572960b23527f4 in 1393 ms -> restored_customers=3
+
+━━━ 6/7 · Scale-to-Zero Hibernate & Transparent Wake-on-Connect ━━━
+Hibernated "demo-main-kxyg" in 573 ms (0 worker CPU/RAM held)
+psql Wake-on-Connect succeeded in 1767 ms -> count=3 (zero dropped connections)
 
 ━━━ 7/7 · Host Service Verification (WhoIs Events + Hosted/Call Guest Probe) ━━━
-Hosted/Call /probe(mch_10ba756cf789de1c2b52) -> pgReady=true, machineId=mch_10ba756cf789de1c2b52, lsn=0/15671A0
-  [WhoIs] vxpg-demo-main-4oe1 (mch_10ba756cf789de1c2b52) · before-capture · 341.3 ms · LSN 0/1564EA8
-  [WhoIs] vxpg-demo-fork-4oe1 (mch_75625507e04e356ca78e) · after-start-from-point · 481.1 ms · LSN 0/1564EA8
-  [WhoIs] vxpg-demo-fork-4oe1-rb-mxyb54jr (mch_b82339e006c7ebb42d89) · after-start-from-point · 462.6 ms · LSN 0/1564EA8
-  [WhoIs] vxpg-demo-main-4oe1 (mch_10ba756cf789de1c2b52) · before-capture · 148.3 ms · LSN 0/1566EF0
-  [WhoIs] vxpg-demo-main-4oe1 (mch_10ba756cf789de1c2b52) · after-wake · 605.6 ms · LSN 0/1566EF0
+Hosted/Call /probe(mch_5a067425adfd45866c63) -> pgReady=true, machineId=mch_5a067425adfd45866c63, lsn=0/15671A0
+  [WhoIs] vxpg-demo-fork-kxyg (mch_ba0b2588e6cfb0d6b95f) · after-start-from-point · 562.9 ms · LSN 0/1564EA8
+  [WhoIs] vxpg-demo-fork-kxyg (mch_ba0b2588e6cfb0d6b95f) · before-capture · 255.5 ms · LSN 0/156FC50
+  [WhoIs] vxpg-demo-fork-kxyg-rb-my0sl2pj (mch_fccc270329ac6c0cfdb6) · after-start-from-point · 610.7 ms · LSN 0/1564EA8
+  [WhoIs] vxpg-demo-main-kxyg (mch_5a067425adfd45866c63) · before-capture · 142.5 ms · LSN 0/1566EF0
+  [WhoIs] vxpg-demo-main-kxyg (mch_5a067425adfd45866c63) · after-wake · 580.6 ms · LSN 0/1566EF0
 ```
 
 </details>
@@ -270,7 +277,7 @@ test/                              Unit, TCP wake-proxy, and virtax/testing fake
 - `vxpg-host` static Go Virtax Host Service (`virtax.cluster.Hosted` `WhoIs` & `Call` client, Prometheus metrics, event ring buffer)
 - TypeScript `vxpg` control plane, PostgreSQL v3 Wake-on-Connect TCP proxy, idle reaper, diff engine, `doctor`, `demo`, benchmark harness, live SVG lineage dashboard, and CLI
 - TypeScript (`vitest` + `virtax/testing`), TCP wake-proxy socket tests, Go wire/gRPC unit tests, and GitHub Actions CI + GHCR publishing
-- Full live end-to-end verification and committed benchmarks on Virtax `0.1.17`
+- Full live end-to-end verification and committed benchmarks on Virtax `0.1.17` & `0.1.19`
 
 Third-party dependencies (`virtax`, `vitest`, `typescript`, `tsx`, `google.golang.org/grpc`, `github.com/jackc/pgx/v5`, `postgres:17-alpine`) are used under their respective open-source licenses.
 
