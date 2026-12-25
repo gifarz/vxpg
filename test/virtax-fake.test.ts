@@ -179,6 +179,14 @@ describe("virtax fake control plane integration", () => {
       await ensureBaseTemplate(client, store, { memoryMiB: 512, cpus: 1 });
       const oldMain = await createBranchFromTemplate(client, store, "main");
       const { branch: candidate } = await forkBranch(client, store, "main", "release");
+      store.addPoint({
+        id: "pnt_rel_custom",
+        name: "rel-pt",
+        branchName: "release",
+        parentMachineId: candidate.machineId,
+        bootDiskId: "dsk_rel",
+        createdAt: new Date().toISOString(),
+      });
 
       const res = await promoteBranch(client, store, "release", "main");
       expect(res.branch.name).toBe("main");
@@ -190,6 +198,7 @@ describe("virtax fake control plane integration", () => {
       expect(store.getBranch("release")).toBeUndefined();
       expect(store.getBranch(res.archivedOldAs!)?.machineId).toBe(oldMain.machineId);
       expect(store.getBranch(res.archivedOldAs!)?.lastPhase).toBe("hibernated");
+      expect(store.getPoint("pnt_rel_custom")?.branchName).toBe("main");
     } finally {
       await client.close();
       await fake.close();

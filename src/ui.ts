@@ -266,7 +266,11 @@ export function renderDashboardHtml(): string {
     async function doHibernate(branch) { await api("/api/hibernate", { branch }); refresh(); }
     async function doWake(branch) { await api("/api/wake", { branch }); refresh(); }
     async function doRollback(branch) { await api("/api/rollback", { branch }); refresh(); }
-    async function doPromote(source) { await api("/api/promote", { source, target: "main" }); refresh(); }
+    async function doPromote(source) {
+      if (!confirm('Promote branch "' + source + '" to main? Current main will be archived and a pre-promote safety Point will be captured.')) return;
+      await api("/api/promote", { source, target: "main" });
+      refresh();
+    }
     async function runSQL() {
       const branch = $("sql-branch").value;
       const sql = $("sql-input").value;

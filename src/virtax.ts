@@ -704,6 +704,9 @@ export async function promoteBranch(
     }
   }
 
+  // Migrate point records owned by sourceName onto targetName so point listings stay accurate.
+  store.reassignPoints(sourceName, targetName);
+
   if (promoted.guestServiceEnabled) {
     try {
       await client.machine.configureService(promoted.machineId as MachineId, GUEST_SERVICE_NAME, {

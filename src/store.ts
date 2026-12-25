@@ -119,6 +119,18 @@ export class StateStore {
     this.save();
   }
 
+  reassignPoints(fromBranch: string, toBranch: string): number {
+    let changed = 0;
+    for (const p of Object.values(this.state.points)) {
+      if (p.branchName === fromBranch) {
+        p.branchName = toBranch;
+        changed++;
+      }
+    }
+    if (changed > 0) this.save();
+    return changed;
+  }
+
   buildTree(): Array<{ branch: BranchRecord; depth: number; children: string[] }> {
     const branches = this.listBranches();
     const byParent = new Map<string | null, BranchRecord[]>();

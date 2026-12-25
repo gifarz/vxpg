@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type OciMachine, type OciPoint } from "virtax";
 import { GUEST_SERVICE_NAME } from "./guest-rpc.js";
+import { collectProvenance } from "./provenance.js";
 import { startProxy } from "./proxy.js";
 import type { StateStore } from "./store.js";
 import type { BranchRecord, ForkAudit } from "./types.js";
@@ -76,19 +77,38 @@ export interface WarmCachePair {
 export interface DensityResult {
   branchCount: number;
   guestMemoryMiB: number;
+  symmetricQuery: string;
+  queryVerifiedBranches: {
+    cow: number;
+    independent: number;
+  };
   cowBaselineMiB: number;
+  cowAfterIdleMiB: number;
+  cowIdleAddedMiB: number;
+  cowIdlePerBranchMiB: number;
   cowAfterMiB: number;
   cowAddedMiB: number;
   cowPerBranchMiB: number;
   independentBaselineMiB: number;
+  independentAfterIdleMiB: number;
+  independentIdleAddedMiB: number;
+  independentIdlePerBranchMiB: number;
   independentAfterMiB: number;
   independentAddedMiB: number;
   independentPerBranchMiB: number;
+  idleMemorySavingsPct: number;
   memorySavingsPct: number;
 }
 
 export interface ProofReport {
   timestamp: string;
+  commit: string;
+  serviceImagesTag: string;
+  serviceImages?: {
+    guest?: string;
+    host?: string;
+  };
+  environment: string;
   clusterBuild: string;
   clusterRules: number;
   image: string;
@@ -102,7 +122,11 @@ export interface ProofReport {
     totalChecks: number;
     medianForkReadyMs: number;
     medianDumpRestoreMs: number;
+    ratioOfMedians: number;
     medianSpeedupVsDumpRestore: number;
+    minSpeedupVsDumpRestore: number;
+    maxSpeedupVsDumpRestore: number;
+    maxWriterCommitMs: number;
     totalCommittedTxns: number;
     totalFailedTxns: number;
   };
@@ -404,6 +428,7 @@ export async function runWorkloadProof(
   const densityCount = opts.densityCount ?? 12;
 
   const ver = await client.cluster.version();
+  const provenance = await collectProvenance(client);
   const netId = await ensureNetwork(client);
   const guestEnabled = await hasGuestService(client);
   const baseImg = await client.image.oci(DEFAULT_PG_IMAGE);
@@ -415,13 +440,13 @@ export async function runWorkloadProof(
   const mainVm = await createPostgresVM(client, mainName, baseImg.disk, netId, guestEnabled, {
     cpus: 2,
     memoryMiB: 1024,
-    sharedBuffers: "256MB",
+    sharedBuffers: "320MB",
     maxConnections: 64,
   });
   const restoreVm = await createPostgresVM(client, restoreName, baseImg.disk, netId, guestEnabled, {
     cpus: 2,
     memoryMiB: 1024,
-    sharedBuffers: "256MB",
+    sharedBuffers: "320MB",
     maxConnections: 64,
   });
 
@@ -522,8 +547,36 @@ export async function runWorkloadProof(
       const forkDsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${forkName}`;
 
       await psqlExec(mainDsn, `INSERT INTO witness (marker) VALUES ('${preMarker}');`);
+      // Ensure an inactive physical replication slot exists on parent so forkAudit must drop it in the fork.
+      await psqlExec(
+        mainDsn,
+        `SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = 'vxpg_probe') THEN 'exists' ELSE (SELECT slot_name FROM pg_create_physical_replication_slot('vxpg_probe')) END;`,
+      );
       const pool = startConcurrentWriters(mainDsn, writers, rows);
       await pool.waitForProgress(Math.max(writers, 8), 20_000);
+
+      // Hold an in-guest local psql backend across capture so both socket ends live inside guest RAM
+      // and wake up in the CoW fork, exercising vxpg-guest's pg_terminate_backend() cleanup.
+      const sleepTag = `vxpg_probe_sleep_t${t}`;
+      const localBackendProbe = client.machine
+        .exec(
+          mainVm.id,
+          ["psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres", "-c", `SELECT pg_sleep(20) AS ${sleepTag};`],
+          { env: { PGPASSWORD: DEFAULT_PG_PASSWORD }, timeout: 25 },
+        )
+        .catch(() => undefined);
+      const sleepDeadline = Date.now() + 8_000;
+      let localBackendSeen = false;
+      while (Date.now() < sleepDeadline) {
+        const cnt = Number(
+          await psqlExec(mainDsn, `SELECT count(*)::bigint FROM pg_stat_activity WHERE query LIKE '%${sleepTag}%';`),
+        );
+        if (cnt >= 1) {
+          localBackendSeen = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
 
       let captureMs = 0;
       let forkMs = 0;
@@ -545,11 +598,27 @@ export async function runWorkloadProof(
 
         await psqlExec(mainDsn, `INSERT INTO witness (marker) VALUES ('${postMarker}');`);
         writerStats = await pool.stop();
+        // Clean up the parent probe backend immediately so we don't wait out pg_sleep(20).
+        await psqlExec(
+          mainDsn,
+          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%${sleepTag}%' AND pid <> pg_backend_pid();`,
+        ).catch(() => undefined);
+        await localBackendProbe;
 
         postStart = await psqlExec(mainDsn, "SELECT pg_postmaster_start_time()::text;");
         forkStart = await psqlExec(forkDsn, "SELECT pg_postmaster_start_time()::text;");
         const forkStatus = await getBranchStatus(client, store, forkName);
         forkAudit = forkStatus.guest?.lastForkAudit ?? null;
+
+        const forkProbeSlots = Number(
+          await psqlExec(forkDsn, "SELECT count(*)::bigint FROM pg_replication_slots WHERE slot_name = 'vxpg_probe';"),
+        );
+        const parentProbeSlots = Number(
+          await psqlExec(mainDsn, "SELECT count(*)::bigint FROM pg_replication_slots WHERE slot_name = 'vxpg_probe';"),
+        );
+        const forkSleepBackends = Number(
+          await psqlExec(forkDsn, `SELECT count(*)::bigint FROM pg_stat_activity WHERE query LIKE '%${sleepTag}%';`),
+        );
 
         const prePresent = await psqlExec(forkDsn, `SELECT count(*) FROM witness WHERE marker = '${preMarker}';`);
         const postAbsent = await psqlExec(forkDsn, `SELECT count(*) FROM witness WHERE marker = '${postMarker}';`);
@@ -570,6 +639,7 @@ export async function runWorkloadProof(
           await psqlExec(forkDsn, `SELECT count(*) FROM _vxpg_lineage WHERE machine_id = '${forkMachineId}' AND event = 'forked-from-point';`),
         );
 
+        const auditErrCount = forkAudit?.auditErrors?.length ?? 0;
         const invariants: InvariantCheck[] = [
           {
             name: "parent_postmaster_continuity",
@@ -588,10 +658,20 @@ export async function runWorkloadProof(
           },
           {
             name: "guest_fork_audit_healthy",
-            ok: Boolean(forkAudit && forkAudit.whoIsVerified && !forkAudit.inRecovery && forkAudit.writeProbeOk),
+            ok: Boolean(forkAudit && forkAudit.whoIsVerified && !forkAudit.inRecovery && forkAudit.writeProbeOk && auditErrCount === 0),
             detail: forkAudit
-              ? `whoIs=${forkAudit.whoIsVerified} inRecovery=${forkAudit.inRecovery} writeProbe=${forkAudit.writeProbeOk} term=${forkAudit.terminatedBackends}`
+              ? `whoIs=${forkAudit.whoIsVerified} inRecovery=${forkAudit.inRecovery} writeProbe=${forkAudit.writeProbeOk} term=${forkAudit.terminatedBackends} slots=${forkAudit.droppedReplicationSlots} errs=${auditErrCount}`
               : "missing",
+          },
+          {
+            name: "inherited_backend_terminated",
+            ok: Boolean(localBackendSeen && forkAudit && forkAudit.terminatedBackends >= 1 && forkSleepBackends === 0),
+            detail: `probeSeen=${localBackendSeen} terminated=${forkAudit?.terminatedBackends ?? 0} remainingSleep=${forkSleepBackends}`,
+          },
+          {
+            name: "inherited_replication_slot_dropped",
+            ok: Boolean(forkAudit && forkAudit.droppedReplicationSlots >= 1 && forkProbeSlots === 0 && parentProbeSlots === 1),
+            detail: `dropped=${forkAudit?.droppedReplicationSlots ?? 0} forkSlots=${forkProbeSlots} parentSlots=${parentProbeSlots}`,
           },
           {
             name: "zero_failed_writer_txns",
@@ -690,6 +770,11 @@ export async function runWorkloadProof(
     }
 
     // ─── Experiment B: Warm shared_buffers Continuity (paired alternating trials) ───
+    // Drop the Experiment A probe slot on main before Experiment B so warm forks start clean.
+    await psqlExec(
+      mainDsn,
+      "SELECT pg_drop_replication_slot('vxpg_probe') FROM pg_replication_slots WHERE slot_name = 'vxpg_probe';",
+    ).catch(() => undefined);
     console.log(`[prove] Experiment B · ${cachePairs} alternating warm-vs-cold shared_buffers pairs...`);
     await psqlExec(mainDsn, "SELECT count(*), sum(balance), sum(length(payload)) FROM accounts; CHECKPOINT;", 60_000);
     const cachePoint = (await withTransientRetry(() =>
@@ -728,9 +813,9 @@ export async function runWorkloadProof(
         const runCold = async () => {
           // Cold disk-copy boot: clone disk via OCI image so Postgres restarts with empty shared_buffers.
           const m = await createPostgresVM(client, coldName, cacheBootDisk, netId, guestEnabled, {
-            cpus: 1,
+            cpus: 2,
             memoryMiB: 1024,
-            sharedBuffers: "256MB",
+            sharedBuffers: "320MB",
             maxConnections: 64,
           });
           registerTempBranch(coldName, m, 1024);
@@ -807,7 +892,10 @@ export async function runWorkloadProof(
         )) as OciPoint;
         const dBootDisk = dPoint.disks["boot"] ?? Object.values(dPoint.disks)[0]!;
 
-        // CoW forks group
+        // CoW forks group (symmetric: sample idle post-boot AND post-query after identical full scan)
+        const densityQuery = "SELECT count(*), sum(length(payload)) FROM d_rows;";
+        const cowNames: string[] = [];
+        let cowVerified = 0;
         const cowBaselineMiB = await sampleWorkerMemUsedMiB(opts.workerMemCmd);
         for (let i = 1; i <= densityCount; i++) {
           const fname = `prove-dfk-${i}-${stamp}`;
@@ -819,15 +907,29 @@ export async function runWorkloadProof(
           );
           const fm = extractArrived(arr) as OciMachine;
           cowIds.push(fm.id);
+          cowNames.push(fname);
+          registerTempBranch(fname, fm, guestMem);
           await waitForPostgresReady(client, fm.id, DEFAULT_PG_PASSWORD, guestEnabled, 30_000);
         }
+        const cowAfterIdleMiB = await sampleWorkerMemUsedMiB(opts.workerMemCmd);
+        for (const fname of cowNames) {
+          const out = await psqlExec(
+            `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${fname}`,
+            densityQuery,
+            60_000,
+          );
+          if (out.startsWith("80000|")) cowVerified++;
+        }
         const cowAfterMiB = await sampleWorkerMemUsedMiB(opts.workerMemCmd);
+        for (const fname of cowNames) store.deleteBranch(fname);
         for (const id of cowIds) await removeMachineSafe(client, id);
         cowIds.length = 0;
 
         await new Promise((r) => setTimeout(r, 1500));
 
-        // Independent DBs group
+        // Independent DBs group (identical idle post-boot + post-query sampling)
+        const indNames: string[] = [];
+        let indVerified = 0;
         const independentBaselineMiB = await sampleWorkerMemUsedMiB(opts.workerMemCmd);
         for (let i = 1; i <= densityCount; i++) {
           const iname = `prove-din-${i}-${stamp}`;
@@ -838,14 +940,27 @@ export async function runWorkloadProof(
             maxConnections: 32,
           });
           indIds.push(im.id);
+          indNames.push(iname);
           registerTempBranch(iname, im, guestMem);
           await waitForPostgresReady(client, im.id, DEFAULT_PG_PASSWORD, guestEnabled, 120_000);
-          await psqlExec(`postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${iname}`, "SELECT count(*), sum(length(payload)) FROM d_rows;", 60_000);
+        }
+        const independentAfterIdleMiB = await sampleWorkerMemUsedMiB(opts.workerMemCmd);
+        for (const iname of indNames) {
+          const out = await psqlExec(
+            `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${iname}`,
+            densityQuery,
+            60_000,
+          );
+          if (out.startsWith("80000|")) indVerified++;
         }
         const independentAfterMiB = await sampleWorkerMemUsedMiB(opts.workerMemCmd);
-        for (let i = 1; i <= densityCount; i++) store.deleteBranch(`prove-din-${i}-${stamp}`);
+        for (const iname of indNames) store.deleteBranch(iname);
         for (const id of indIds) await removeMachineSafe(client, id);
         indIds.length = 0;
+
+        const cowIdleAddedMiB = round(Math.max(0.1, cowAfterIdleMiB - cowBaselineMiB), 2);
+        const independentIdleAddedMiB = round(Math.max(0.1, independentAfterIdleMiB - independentBaselineMiB), 2);
+        const idleMemorySavingsPct = round((1 - cowIdleAddedMiB / independentIdleAddedMiB) * 100, 1);
 
         const cowAddedMiB = round(Math.max(0.1, cowAfterMiB - cowBaselineMiB), 2);
         const independentAddedMiB = round(Math.max(0.1, independentAfterMiB - independentBaselineMiB), 2);
@@ -854,22 +969,37 @@ export async function runWorkloadProof(
         densityResult = {
           branchCount: densityCount,
           guestMemoryMiB: guestMem,
+          symmetricQuery: densityQuery,
+          queryVerifiedBranches: {
+            cow: cowVerified,
+            independent: indVerified,
+          },
           cowBaselineMiB,
+          cowAfterIdleMiB,
+          cowIdleAddedMiB,
+          cowIdlePerBranchMiB: round(cowIdleAddedMiB / densityCount, 2),
           cowAfterMiB,
           cowAddedMiB,
           cowPerBranchMiB: round(cowAddedMiB / densityCount, 2),
           independentBaselineMiB,
+          independentAfterIdleMiB,
+          independentIdleAddedMiB,
+          independentIdlePerBranchMiB: round(independentIdleAddedMiB / densityCount, 2),
           independentAfterMiB,
           independentAddedMiB,
           independentPerBranchMiB: round(independentAddedMiB / densityCount, 2),
+          idleMemorySavingsPct,
           memorySavingsPct,
         };
         console.log(
-          `  -> density ${densityCount}: CoW +${cowAddedMiB} MiB (${densityResult.cowPerBranchMiB}/branch) vs independent +${independentAddedMiB} MiB (${densityResult.independentPerBranchMiB}/branch) => ${memorySavingsPct}% lower RAM`,
+          `  -> density ${densityCount}: idle CoW +${cowIdleAddedMiB} MiB vs +${independentIdleAddedMiB} MiB (${idleMemorySavingsPct}%); post-query CoW +${cowAddedMiB} MiB (${densityResult.cowPerBranchMiB}/branch, verified ${cowVerified}/${densityCount}) vs independent +${independentAddedMiB} MiB (${densityResult.independentPerBranchMiB}/branch, verified ${indVerified}/${densityCount}) => ${memorySavingsPct}% lower RAM`,
         );
       } finally {
         for (const id of cowIds) await removeMachineSafe(client, id);
-        for (let i = 1; i <= densityCount; i++) store.deleteBranch(`prove-din-${i}-${stamp}`);
+        for (let i = 1; i <= densityCount; i++) {
+          store.deleteBranch(`prove-dfk-${i}-${stamp}`);
+          store.deleteBranch(`prove-din-${i}-${stamp}`);
+        }
         for (const id of indIds) await removeMachineSafe(client, id);
         if (dPoint) {
           try {
@@ -887,9 +1017,17 @@ export async function runWorkloadProof(
     const totalChecks = loadTrials.reduce((acc, t) => acc + t.invariantsTotal, 0);
     const totalCommittedTxns = loadTrials.reduce((acc, t) => acc + t.committedTxns, 0);
     const totalFailedTxns = loadTrials.reduce((acc, t) => acc + t.failedTxns, 0);
+    const medianForkReadyMs = Math.round(median(loadTrials.map((t) => t.totalForkReadyMs)));
+    const medianDumpRestoreMs = Math.round(median(loadTrials.map((t) => t.dumpRestoreMs)));
+    const speedups = loadTrials.map((t) => t.speedupVsDumpRestore);
+    const maxWriterCommitMs = Math.max(0, ...loadTrials.map((t) => t.maxWriterCommitMs));
 
     return {
       timestamp: new Date().toISOString(),
+      commit: provenance.commit,
+      serviceImagesTag: provenance.serviceImagesTag,
+      serviceImages: provenance.serviceImages,
+      environment: provenance.environment,
       clusterBuild: ver.build,
       clusterRules: ver.rules,
       image: DEFAULT_PG_IMAGE,
@@ -901,9 +1039,13 @@ export async function runWorkloadProof(
         allInvariantsPassed: passedChecks === totalChecks && totalChecks > 0,
         passedChecks,
         totalChecks,
-        medianForkReadyMs: Math.round(median(loadTrials.map((t) => t.totalForkReadyMs))),
-        medianDumpRestoreMs: Math.round(median(loadTrials.map((t) => t.dumpRestoreMs))),
-        medianSpeedupVsDumpRestore: round(median(loadTrials.map((t) => t.speedupVsDumpRestore)), 2),
+        medianForkReadyMs,
+        medianDumpRestoreMs,
+        ratioOfMedians: round(medianDumpRestoreMs / Math.max(1, medianForkReadyMs), 2),
+        medianSpeedupVsDumpRestore: round(median(speedups), 2),
+        minSpeedupVsDumpRestore: round(Math.min(...speedups), 2),
+        maxSpeedupVsDumpRestore: round(Math.max(...speedups), 2),
+        maxWriterCommitMs,
         totalCommittedTxns,
         totalFailedTxns,
       },
@@ -930,11 +1072,11 @@ export function formatProofMarkdown(r: ProofReport): string {
   const lines: string[] = [];
   lines.push(`### Workload Proof Summary (${r.dbSizeMiB} MiB DB, ${r.dbRows.toLocaleString()} accounts)`);
   lines.push(`- **Concurrent-writer fork correctness:** ${r.concurrentWriterFork.passedChecks}/${r.concurrentWriterFork.totalChecks} invariants passed | ${r.concurrentWriterFork.totalCommittedTxns} txns committed, ${r.concurrentWriterFork.totalFailedTxns} failed`);
-  lines.push(`- **Fork vs pg_dump/pg_restore:** **${r.concurrentWriterFork.medianForkReadyMs} ms** vs ${r.concurrentWriterFork.medianDumpRestoreMs} ms (**${r.concurrentWriterFork.medianSpeedupVsDumpRestore}×** faster)`);
+  lines.push(`- **Fork vs pg_dump/pg_restore:** **${r.concurrentWriterFork.medianForkReadyMs} ms** vs ${r.concurrentWriterFork.medianDumpRestoreMs} ms (median per-trial **${r.concurrentWriterFork.medianSpeedupVsDumpRestore}×**, ratio of medians **${r.concurrentWriterFork.ratioOfMedians}×**, range ${r.concurrentWriterFork.minSpeedupVsDumpRestore}×–${r.concurrentWriterFork.maxSpeedupVsDumpRestore}×, max commit ${r.concurrentWriterFork.maxWriterCommitMs} ms)`);
   lines.push(`- **Warm shared_buffers first query:** **${r.warmSharedBuffers.medianWarmFirstMs} ms** (${r.warmSharedBuffers.medianWarmSharedReadBlocks} reads) vs ${r.warmSharedBuffers.medianColdFirstMs} ms (${r.warmSharedBuffers.medianColdSharedReadBlocks} reads) (**${r.warmSharedBuffers.medianFirstQuerySpeedup}×** faster)`);
   if (r.cowMemoryDensity) {
     const d = r.cowMemoryDensity;
-    lines.push(`- **${d.branchCount}-branch CoW RAM density:** +${d.cowAddedMiB} MiB vs +${d.independentAddedMiB} MiB independent (**${d.memorySavingsPct}% lower memory**)`);
+    lines.push(`- **${d.branchCount}-branch CoW RAM density (symmetric scan):** idle +${d.cowIdleAddedMiB} vs +${d.independentIdleAddedMiB} MiB (${d.idleMemorySavingsPct}%); post-query +${d.cowAddedMiB} vs +${d.independentAddedMiB} MiB (**${d.memorySavingsPct}% lower RAM**)`);
   }
   return lines.join("\n");
 }

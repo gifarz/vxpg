@@ -69,6 +69,7 @@ export interface ForkAudit {
   postmasterStartTime: string;
   writeProbeOk: boolean;
   lsn: string;
+  auditErrors?: string[];
 }
 
 export interface HookEvent {
@@ -148,6 +149,13 @@ export interface BenchmarkMetric {
 
 export interface BenchmarkReport {
   timestamp: string;
+  commit?: string;
+  serviceImagesTag?: string;
+  serviceImages?: {
+    guest?: string;
+    host?: string;
+  };
+  environment?: string;
   clusterBuild: string;
   clusterRules: number;
   image: string;

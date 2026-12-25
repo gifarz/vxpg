@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,15 +24,16 @@ type lineageRow struct {
 }
 
 type forkAudit struct {
-	MachineID             string `json:"machineId"`
-	WhoIsVerified         bool   `json:"whoIsVerified"`
-	TerminatedBackends    int64  `json:"terminatedBackends"`
-	DroppedReplSlots      int64  `json:"droppedReplicationSlots"`
-	DisabledSubscriptions int64  `json:"disabledSubscriptions"`
-	InRecovery            bool   `json:"inRecovery"`
-	PostmasterStartTime   string `json:"postmasterStartTime"`
-	WriteProbeOK          bool   `json:"writeProbeOk"`
-	LSN                   string `json:"lsn"`
+	MachineID             string   `json:"machineId"`
+	WhoIsVerified         bool     `json:"whoIsVerified"`
+	TerminatedBackends    int64    `json:"terminatedBackends"`
+	DroppedReplSlots      int64    `json:"droppedReplicationSlots"`
+	DisabledSubscriptions int64    `json:"disabledSubscriptions"`
+	InRecovery            bool     `json:"inRecovery"`
+	PostmasterStartTime   string   `json:"postmasterStartTime"`
+	WriteProbeOK          bool     `json:"writeProbeOk"`
+	LSN                   string   `json:"lsn"`
+	AuditErrors           []string `json:"auditErrors,omitempty"`
 }
 
 type queryResult struct {
@@ -109,38 +111,71 @@ func handleForkHookPG(ctx context.Context, password, machineID string, whoIsVeri
 	}
 	defer conn.Close(ctx)
 
-	// Terminate inherited client TCP backends from parent point so stale sockets cannot linger.
-	_ = conn.QueryRow(ctx, `
+	// Terminate inherited client backends from parent point so stale sessions cannot linger.
+	var termCount int64
+	if err := conn.QueryRow(ctx, `
 		SELECT count(*)::bigint FROM (
-			SELECT pg_terminate_backend(pid)
+			SELECT pg_terminate_backend(pid) AS ok
 			FROM pg_stat_activity
 			WHERE pid <> pg_backend_pid()
 			  AND backend_type = 'client backend'
 		) t
-	`).Scan(&audit.TerminatedBackends)
+		WHERE ok
+	`).Scan(&termCount); err != nil {
+		audit.AuditErrors = append(audit.AuditErrors, "terminate_backends: "+err.Error())
+	} else {
+		audit.TerminatedBackends = termCount
+	}
 
-	// Drop inherited inactive replication slots best-effort so forks cannot collide with parent slots.
-	_ = conn.QueryRow(ctx, `
-		SELECT count(*)::bigint FROM (
-			SELECT pg_drop_replication_slot(slot_name)
-			FROM pg_replication_slots
-			WHERE NOT active
-		) s
-	`).Scan(&audit.DroppedReplSlots)
+	// Drop inherited inactive replication slots so forks cannot collide with parent slots.
+	slotRows, slotErr := conn.Query(ctx, `SELECT slot_name FROM pg_replication_slots WHERE NOT active`)
+	if slotErr != nil {
+		audit.AuditErrors = append(audit.AuditErrors, "list_slots: "+slotErr.Error())
+	} else {
+		var slots []string
+		for slotRows.Next() {
+			var name string
+			if err := slotRows.Scan(&name); err != nil {
+				audit.AuditErrors = append(audit.AuditErrors, "scan_slot: "+err.Error())
+			} else {
+				slots = append(slots, name)
+			}
+		}
+		if err := slotRows.Err(); err != nil {
+			audit.AuditErrors = append(audit.AuditErrors, "iter_slots: "+err.Error())
+		}
+		slotRows.Close()
+		for _, slot := range slots {
+			if _, err := conn.Exec(ctx, `SELECT pg_drop_replication_slot($1)`, slot); err != nil {
+				audit.AuditErrors = append(audit.AuditErrors, fmt.Sprintf("drop_slot(%s): %v", slot, err))
+			} else {
+				audit.DroppedReplSlots++
+			}
+		}
+	}
 
-	// Disable inherited logical replication subscriptions best-effort so forks do not pull from parent upstream.
+	// Disable inherited logical replication subscriptions so forks do not pull from parent upstream.
 	subRows, subErr := conn.Query(ctx, `SELECT subname FROM pg_subscription WHERE subenabled`)
-	if subErr == nil {
+	if subErr != nil {
+		audit.AuditErrors = append(audit.AuditErrors, "list_subscriptions: "+subErr.Error())
+	} else {
 		var subs []string
 		for subRows.Next() {
 			var name string
-			if err := subRows.Scan(&name); err == nil {
+			if err := subRows.Scan(&name); err != nil {
+				audit.AuditErrors = append(audit.AuditErrors, "scan_subscription: "+err.Error())
+			} else {
 				subs = append(subs, name)
 			}
 		}
+		if err := subRows.Err(); err != nil {
+			audit.AuditErrors = append(audit.AuditErrors, "iter_subscriptions: "+err.Error())
+		}
 		subRows.Close()
 		for _, sub := range subs {
-			if _, err := conn.Exec(ctx, "ALTER SUBSCRIPTION "+pgx.Identifier{sub}.Sanitize()+" DISABLE"); err == nil {
+			if _, err := conn.Exec(ctx, "ALTER SUBSCRIPTION "+pgx.Identifier{sub}.Sanitize()+" DISABLE"); err != nil {
+				audit.AuditErrors = append(audit.AuditErrors, fmt.Sprintf("disable_subscription(%s): %v", sub, err))
+			} else {
 				audit.DisabledSubscriptions++
 			}
 		}
@@ -154,21 +189,30 @@ func handleForkHookPG(ctx context.Context, password, machineID string, whoIsVeri
 		return audit, err
 	}
 
-	if err := ensureLineageTable(ctx, conn); err == nil {
+	if err := ensureLineageTable(ctx, conn); err != nil {
+		audit.AuditErrors = append(audit.AuditErrors, "ensure_lineage_table: "+err.Error())
+	} else {
 		// Atomic write-and-rollback probe to confirm the forked database accepts writes cleanly.
-		if tx, txErr := conn.Begin(ctx); txErr == nil {
+		if tx, txErr := conn.Begin(ctx); txErr != nil {
+			audit.AuditErrors = append(audit.AuditErrors, "write_probe_begin: "+txErr.Error())
+		} else {
 			_, wErr := tx.Exec(ctx,
 				"INSERT INTO _vxpg_lineage (machine_id, event, lsn) VALUES ($1, 'write-probe-rollback', $2)",
 				machineID, audit.LSN,
 			)
 			_ = tx.Rollback(ctx)
+			if wErr != nil {
+				audit.AuditErrors = append(audit.AuditErrors, "write_probe_exec: "+wErr.Error())
+			}
 			audit.WriteProbeOK = (wErr == nil && !audit.InRecovery)
 		}
 
-		_, _ = conn.Exec(ctx,
+		if _, err := conn.Exec(ctx,
 			"INSERT INTO _vxpg_lineage (machine_id, event, lsn) VALUES ($1, $2, $3)",
 			machineID, "forked-from-point", audit.LSN,
-		)
+		); err != nil {
+			audit.AuditErrors = append(audit.AuditErrors, "insert_lineage: "+err.Error())
+		}
 	}
 	return audit, nil
 }

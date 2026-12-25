@@ -13,6 +13,7 @@ import {
   waitForPostgresReady,
 } from "./virtax.js";
 import { GUEST_SERVICE_NAME } from "./guest-rpc.js";
+import { collectProvenance } from "./provenance.js";
 import { startProxy } from "./proxy.js";
 import type { BenchmarkMetric, BenchmarkReport } from "./types.js";
 
@@ -38,6 +39,7 @@ export async function runBenchmarks(
   runs = 3,
 ): Promise<BenchmarkReport> {
   const ver = await client.cluster.version();
+  const provenance = await collectProvenance(client);
   const { template } = await ensureBaseTemplate(client, store);
   const netId = (template.networkId || (await ensureNetwork(client))) as NetworkId;
   const guestEnabled = await hasGuestService(client);
@@ -204,7 +206,7 @@ export async function runBenchmarks(
     stats("Cold OCI Postgres boot -> ready", coldRuns, "cached OCI image + initdb + WAL startup (excludes registry pull)"),
     stats("Warm pinned template -> ready", tplRuns, "CoW disk copy + memory resume"),
     stats("Live Point capture (CHECKPOINT hook)", captureRuns, "includes HOOK_BEFORE_CAPTURE"),
-    stats("Instant live branch fork -> ready", forkRuns, "CoW fork + HOOK_AFTER_START_FROM_POINT"),
+    stats("Idle template branch fork -> ready", forkRuns, "idle CoW fork + HOOK_AFTER_START_FROM_POINT"),
     stats("Hibernate (CHECKPOINT hook)", hibernateRuns, "includes HOOK_BEFORE_CAPTURE"),
     stats("Wake (API -> running)", wakeRuns, "includes HOOK_AFTER_WAKE"),
   ];
@@ -214,6 +216,10 @@ export async function runBenchmarks(
 
   return {
     timestamp: new Date().toISOString(),
+    commit: provenance.commit,
+    serviceImagesTag: provenance.serviceImagesTag,
+    serviceImages: provenance.serviceImages,
+    environment: provenance.environment,
     clusterBuild: ver.build,
     clusterRules: ver.rules,
     image: DEFAULT_PG_IMAGE,

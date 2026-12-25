@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -252,6 +253,9 @@ func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, erro
 		} else if whoIsErr != nil {
 			ev.Error = fmt.Sprintf("WhoIs identity refresh failed: %v", whoIsErr)
 			ev.Detail = fmt.Sprintf("WhoIs=unavailable (kept %s), terminated=%d, slotsDropped=%d, subsDisabled=%d, inRecovery=%t, writeProbe=%t", machineID, audit.TerminatedBackends, audit.DroppedReplSlots, audit.DisabledSubscriptions, audit.InRecovery, audit.WriteProbeOK)
+		} else if len(audit.AuditErrors) > 0 {
+			ev.Error = "forkAudit errors: " + strings.Join(audit.AuditErrors, "; ")
+			ev.Detail = fmt.Sprintf("WhoIs=%s, terminated=%d, slotsDropped=%d, subsDisabled=%d, inRecovery=%t, writeProbe=%t, errors=%d", machineID, audit.TerminatedBackends, audit.DroppedReplSlots, audit.DisabledSubscriptions, audit.InRecovery, audit.WriteProbeOK, len(audit.AuditErrors))
 		} else {
 			ev.Detail = fmt.Sprintf("WhoIs=%s, terminated=%d, slotsDropped=%d, subsDisabled=%d, inRecovery=%t, writeProbe=%t", machineID, audit.TerminatedBackends, audit.DroppedReplSlots, audit.DisabledSubscriptions, audit.InRecovery, audit.WriteProbeOK)
 		}

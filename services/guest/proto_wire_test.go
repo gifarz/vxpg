@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -147,6 +148,7 @@ func TestForkAuditJSONSerialization(t *testing.T) {
 		PostmasterStartTime:   "2026-12-25 01:00:00+00",
 		WriteProbeOK:          true,
 		LSN:                   "0/1A2B3C4",
+		AuditErrors:           []string{"drop_slot(s1): busy"},
 	}
 	b, err := json.Marshal(in)
 	if err != nil {
@@ -156,7 +158,7 @@ func TestForkAuditJSONSerialization(t *testing.T) {
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatalf("unmarshal forkAudit: %v", err)
 	}
-	if out != in {
+	if !reflect.DeepEqual(out, in) {
 		t.Fatalf("round-trip mismatch: got %+v want %+v", out, in)
 	}
 }
