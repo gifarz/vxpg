@@ -246,8 +246,58 @@ function verifyProof(path) {
     }
   }
 
+  // 7. Wire-level TLS+SCRAM traffic shadowing & promote gate (Experiment G)
+  if (data.liveTrafficShadow) {
+    const g = data.liveTrafficShadow;
+    assert(g.allPassed === true, `${path}: liveTrafficShadow.allPassed must be true`);
+    assert(g.clientCount >= 4, `${path}: expected >= 4 TLS shadow clients`);
+    assert(
+      g.safeCandidate.replayedQueries >= 60 &&
+        g.safeCandidate.errorDivergences === 0 &&
+        g.safeCandidate.checksumDivergences === 0 &&
+        g.safeCandidate.gatePassed === true,
+      `${path}: safeCandidate shadow check failed`,
+    );
+    assert(
+      g.brokenCandidate.replayedQueries >= 30 &&
+        g.brokenCandidate.errorDivergences >= 10 &&
+        g.brokenCandidate.checksumDivergences >= 10 &&
+        g.brokenCandidate.detectedSqlStates.includes("42703") &&
+        g.brokenCandidate.promoteGateBlocked === true &&
+        g.brokenCandidate.primaryUntouched === true,
+      `${path}: brokenCandidate shadow gate check failed`,
+    );
+  }
+
+  // 8. Automated O(log N) VirtaX CoW Point regression bisection (Experiment H)
+  if (data.livePointBisect) {
+    const h = data.livePointBisect;
+    assert(h.allPassed === true, `${path}: livePointBisect.allPassed must be true`);
+    assert(h.totalPoints >= 16, `${path}: expected >= 16 bisected Points`);
+    assert(h.forksTested <= Math.ceil(Math.log2(h.totalPoints - 1)), `${path}: forksTested exceeded O(log N) bound`);
+    assert(
+      h.exactMatch === true &&
+        h.firstBadIndex === h.injectedCorruptionIndex &&
+        h.firstBadPointId === h.expectedBadPointId &&
+        h.lastGoodIndex === h.injectedCorruptionIndex - 1 &&
+        h.leakedMachines === 0,
+      `${path}: livePointBisect pinpointing or cleanup failed`,
+    );
+  }
+
+  const extraSummary = [
+    data.liveTrafficShadow
+      ? `TLS shadow ${data.liveTrafficShadow.safeCandidate.replayedQueries}q safe / ${data.liveTrafficShadow.brokenCandidate.errorDivergences} err + ${data.liveTrafficShadow.brokenCandidate.checksumDivergences} hash blocked`
+      : null,
+    data.livePointBisect
+      ? `Point bisect #${data.livePointBisect.firstBadIndex}/${data.livePointBisect.totalPoints} in ${data.livePointBisect.forksTested} forks`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
+
   console.log(
-    `[OK]   ${path} (${totalPassed}/${totalChecks} invariants, ${cwf.medianSpeedupVsDumpRestore}x median / ${cwf.ratioOfMedians}x ratio vs pg_dump/restore, ${wsb.medianFirstQuerySpeedup}x warm first query, repeat ${warmRepeatMed}ms warm vs ${coldRepeatMed}ms cold, ${data.cowMemoryDensity.idleMemorySavingsPct}% idle / ${data.cowMemoryDensity.memorySavingsPct}% post-query RAM saved, PrepareCapture ${data.twoPhaseCaptureAB.medianTwoPhaseHookMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseHookMs}ms (${data.twoPhaseCaptureAB.hookReductionRatio}x), TLS ${data.multiplexedTlsContinuity.clientCount}/${data.multiplexedTlsContinuity.clientCount} survived + CancelRequest ${data.multiplexedTlsContinuity.cancelLatencyMs}ms, live SIGKILL ${data.liveSigkillRecovery.scenarios.length}/${data.liveSigkillRecovery.scenarios.length} clean, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (${totalPassed}/${totalChecks} invariants, ${cwf.medianSpeedupVsDumpRestore}x median / ${cwf.ratioOfMedians}x ratio vs pg_dump/restore, ${wsb.medianFirstQuerySpeedup}x warm first query, repeat ${warmRepeatMed}ms warm vs ${coldRepeatMed}ms cold, ${data.cowMemoryDensity.idleMemorySavingsPct}% idle / ${data.cowMemoryDensity.memorySavingsPct}% post-query RAM saved, PrepareCapture ${data.twoPhaseCaptureAB.medianTwoPhaseHookMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseHookMs}ms (${data.twoPhaseCaptureAB.hookReductionRatio}x), TLS ${data.multiplexedTlsContinuity.clientCount}/${data.multiplexedTlsContinuity.clientCount} survived + CancelRequest ${data.multiplexedTlsContinuity.cancelLatencyMs}ms, live SIGKILL ${data.liveSigkillRecovery.scenarios.length}/${data.liveSigkillRecovery.scenarios.length} clean${extraSummary ? `, ${extraSummary}` : ""}, sha256=${sha256(raw)})`,
   );
   return raw;
 }

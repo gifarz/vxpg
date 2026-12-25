@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type OciMachine, type OciPoint } from "virtax";
+import { bisectPoints, type BisectStep } from "./bisect.js";
 import { GUEST_SERVICE_NAME } from "./guest-rpc.js";
 import { collectProvenance } from "./provenance.js";
 import { startProxy } from "./proxy.js";
@@ -179,6 +180,59 @@ export interface LiveSigkillRecoveryResult {
   allPassed: boolean;
 }
 
+export interface LiveTrafficShadowResult {
+  clientCount: number;
+  tlsMode: string;
+  safeCandidate: {
+    branchName: string;
+    replayedTurns: number;
+    replayedQueries: number;
+    errorDivergences: number;
+    rowCountDivergences: number;
+    checksumDivergences: number;
+    nonDeterministicSkipped: number;
+    droppedForBackpressure: number;
+    primaryP50Ms: number;
+    primaryP95Ms: number;
+    shadowP50Ms: number;
+    shadowP95Ms: number;
+    p95Ratio: number;
+    gatePassed: boolean;
+  };
+  brokenCandidate: {
+    branchName: string;
+    injectedBugs: string[];
+    replayedTurns: number;
+    replayedQueries: number;
+    errorDivergences: number;
+    rowCountDivergences: number;
+    checksumDivergences: number;
+    detectedSqlStates: string[];
+    promoteGateBlocked: boolean;
+    promoteGateError: string;
+    primaryUntouched: boolean;
+  };
+  allPassed: boolean;
+}
+
+export interface LivePointBisectResult {
+  totalPoints: number;
+  injectedCorruptionIndex: number;
+  maxTheoreticalSteps: number;
+  forksTested: number;
+  lastGoodIndex: number;
+  lastGoodPointId: string;
+  firstBadIndex: number;
+  firstBadPointId: string;
+  expectedBadPointId: string;
+  exactMatch: boolean;
+  captureAllPointsMs: number;
+  bisectTotalMs: number;
+  leakedMachines: number;
+  steps: BisectStep[];
+  allPassed: boolean;
+}
+
 export interface ProofReport {
   timestamp: string;
   commit: string;
@@ -237,6 +291,8 @@ export interface ProofReport {
   twoPhaseCaptureAB?: TwoPhaseCaptureResult;
   multiplexedTlsContinuity?: MultiplexedTlsContinuityResult;
   liveSigkillRecovery?: LiveSigkillRecoveryResult;
+  liveTrafficShadow?: LiveTrafficShadowResult;
+  livePointBisect?: LivePointBisectResult;
 }
 
 function median(values: number[]): number {
@@ -359,7 +415,7 @@ function openPersistentTlsPsql(dsn: string): PersistentTlsPsql {
           }
         }, timeoutMs);
         pending = { marker, resolve, reject, timer };
-        child.stdin.write(`${sql.replace(/;\s*$/, "")};\nSELECT '${marker}';\n`);
+        child.stdin.write(`${sql.replace(/;\s*$/, "")};\n\\echo ${marker}\n`);
         tryFinish();
       });
     },
@@ -1680,6 +1736,205 @@ export async function runWorkloadProof(
       }
     }
 
+    // ─── Experiment G: Live TLS+SCRAM Wire-Level Traffic Shadowing & Promote Gate ───
+    let liveTrafficShadow: LiveTrafficShadowResult | undefined;
+    {
+      const shadowClients = 4;
+      console.log(
+        `[prove] Experiment G · Live TLS+SCRAM wire-level traffic shadowing (${shadowClients} concurrent sslmode=require clients, safe + broken candidate + --shadow-gate)...`,
+      );
+      await psqlExec(
+        mainDsn,
+        `CREATE TABLE IF NOT EXISTS shadow_probe (
+           id INTEGER PRIMARY KEY,
+           sku TEXT NOT NULL,
+           price_cents INTEGER NOT NULL
+         );
+         TRUNCATE shadow_probe;
+         INSERT INTO shadow_probe SELECT g, 'sku-' || g, g * 100 FROM generate_series(1, 500) g;
+         CHECKPOINT;`,
+        60_000,
+      );
+
+      const shadowTlsDsn = `${mainDsn}?sslmode=require`;
+      const safeName = `prove-shd-safe-${stamp}`;
+      const badName = `prove-shd-bad-${stamp}`;
+      const shadowCleanupBranches: string[] = [];
+      const shadowCleanupMachineIds: string[] = [];
+      const shadowCleanupPointIds: string[] = [];
+
+      try {
+        // Sub-test G1: Safe candidate with an extra covering index (zero divergences, gate PASSES)
+        const safeFork = await forkBranch(client, store, mainName, safeName, { autoHibernateSec: 0 });
+        shadowCleanupBranches.push(safeName);
+        shadowCleanupMachineIds.push(safeFork.branch.machineId);
+        shadowCleanupPointIds.push(safeFork.point.id);
+        await psqlExec(
+          `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${safeName}?sslmode=require`,
+          "CREATE INDEX idx_shadow_probe_sku ON shadow_probe(sku);",
+          30_000,
+        );
+
+        await proxy.startShadow(mainName, safeName, { maxQueue: 512 });
+        const safeConns = Array.from({ length: shadowClients }, () => openPersistentTlsPsql(shadowTlsDsn));
+        try {
+          await Promise.all(
+            safeConns.map(async (conn, idx) => {
+              const w = idx + 1;
+              for (let i = 1; i <= 5; i++) {
+                await conn.query(`SELECT id, sku, price_cents FROM shadow_probe WHERE id = ${w * 10 + i};`);
+              }
+              for (let i = 1; i <= 5; i++) {
+                await conn.query(
+                  `UPDATE shadow_probe SET price_cents = price_cents + 1 WHERE id = ${w * 100 + i} RETURNING id, price_cents;`,
+                );
+              }
+              for (let i = 1; i <= 5; i++) {
+                await conn.query(
+                  `SELECT count(*), sum(price_cents) FROM shadow_probe WHERE id BETWEEN ${w * 100 + 1} AND ${w * 100 + 5};`,
+                );
+              }
+              // Non-deterministic query must be filtered from checksum diffing
+              await conn.query("SELECT now();");
+            }),
+          );
+        } finally {
+          for (const c of safeConns) c.close();
+        }
+
+        await proxy.drainShadow(mainName, 60_000);
+        const safeReport = proxy.getShadowReport(mainName, {
+          maxErrorDivergences: 0,
+          maxChecksumDivergences: 0,
+          minReplayedQueries: 60,
+        })!;
+        await proxy.stopShadow(mainName, { drainMs: 1000 });
+
+        // Tear down safe candidate before launching bad candidate to keep VM count low
+        store.deleteBranch(safeName);
+        await removeMachineSafe(client, safeFork.branch.machineId);
+
+        // Sub-test G2: Broken candidate (silent DataRow corruption + dropped column SQLSTATE 42703 -> gate BLOCKS promote)
+        const badFork = await forkBranch(client, store, mainName, badName, { autoHibernateSec: 0 });
+        shadowCleanupBranches.push(badName);
+        shadowCleanupMachineIds.push(badFork.branch.machineId);
+        shadowCleanupPointIds.push(badFork.point.id);
+        await psqlExec(
+          `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${badName}?sslmode=require`,
+          `UPDATE shadow_probe SET price_cents = price_cents + 999 WHERE id = 10;
+           ALTER TABLE shadow_probe DROP COLUMN sku;`,
+          30_000,
+        );
+
+        await proxy.startShadow(mainName, badName, { maxQueue: 512 });
+        const badConn = openPersistentTlsPsql(shadowTlsDsn);
+        try {
+          // 10 silent data-corruption queries (succeed on main, DataRow SHA-256 diverges on candidate)
+          for (let i = 0; i < 10; i++) {
+            const out = await badConn.query("SELECT id, price_cents FROM shadow_probe WHERE id = 10;");
+            if (out !== "10|1000") throw new Error(`Expected primary row 10|1000, got ${out}`);
+          }
+          // 10 breaking-DDL queries (succeed on main, SQLSTATE 42703 on candidate)
+          for (let i = 0; i < 10; i++) {
+            const out = await badConn.query("SELECT id, sku FROM shadow_probe WHERE id = 20;");
+            if (out !== "20|sku-20") throw new Error(`Expected primary row 20|sku-20, got ${out}`);
+          }
+          // 10 identical healthy queries
+          for (let i = 0; i < 10; i++) {
+            await badConn.query("SELECT id, price_cents FROM shadow_probe WHERE id = 30;");
+          }
+        } finally {
+          badConn.close();
+        }
+
+        const badReport = (await proxy.drainShadow(mainName, 60_000))!;
+        let promoteGateBlocked = false;
+        let promoteGateError = "";
+        try {
+          await proxy.promoteBranch(badName, mainName, {
+            shadowGate: { maxErrorDivergences: 0, maxChecksumDivergences: 0, minReplayedQueries: 20 },
+          });
+        } catch (err) {
+          promoteGateError = err instanceof Error ? err.message : String(err);
+          promoteGateBlocked = /Shadow gate blocked promote/i.test(promoteGateError);
+        }
+        await proxy.stopShadow(mainName, { drainMs: 1000 });
+
+        store.reload();
+        const primaryUntouched = store.requireBranch(mainName).machineId === mainVm.id;
+        const detectedSqlStates = Array.from(
+          new Set(badReport.samples.filter((s) => s.shadowSqlState).map((s) => s.shadowSqlState!)),
+        );
+
+        const safeOk =
+          safeReport.replayedQueries >= 60 &&
+          safeReport.errorDivergences === 0 &&
+          safeReport.checksumDivergences === 0 &&
+          safeReport.rowCountDivergences === 0 &&
+          Boolean(safeReport.gate?.passed);
+        const badOk =
+          badReport.replayedQueries >= 30 &&
+          badReport.errorDivergences >= 10 &&
+          badReport.checksumDivergences >= 10 &&
+          detectedSqlStates.includes("42703") &&
+          promoteGateBlocked &&
+          primaryUntouched;
+
+        liveTrafficShadow = {
+          clientCount: shadowClients,
+          tlsMode: "sslmode=require",
+          safeCandidate: {
+            branchName: safeName,
+            replayedTurns: safeReport.replayedTurns,
+            replayedQueries: safeReport.replayedQueries,
+            errorDivergences: safeReport.errorDivergences,
+            rowCountDivergences: safeReport.rowCountDivergences,
+            checksumDivergences: safeReport.checksumDivergences,
+            nonDeterministicSkipped: safeReport.nonDeterministicSkipped,
+            droppedForBackpressure: safeReport.droppedForBackpressure,
+            primaryP50Ms: safeReport.primaryLatencyMs.p50,
+            primaryP95Ms: safeReport.primaryLatencyMs.p95,
+            shadowP50Ms: safeReport.shadowLatencyMs.p50,
+            shadowP95Ms: safeReport.shadowLatencyMs.p95,
+            p95Ratio: safeReport.p95Ratio,
+            gatePassed: Boolean(safeReport.gate?.passed),
+          },
+          brokenCandidate: {
+            branchName: badName,
+            injectedBugs: [
+              "UPDATE shadow_probe SET price_cents = price_cents + 999 WHERE id = 10",
+              "ALTER TABLE shadow_probe DROP COLUMN sku",
+            ],
+            replayedTurns: badReport.replayedTurns,
+            replayedQueries: badReport.replayedQueries,
+            errorDivergences: badReport.errorDivergences,
+            rowCountDivergences: badReport.rowCountDivergences,
+            checksumDivergences: badReport.checksumDivergences,
+            detectedSqlStates,
+            promoteGateBlocked,
+            promoteGateError,
+            primaryUntouched,
+          },
+          allPassed: safeOk && badOk,
+        };
+        console.log(
+          `  -> TLS shadow: safe replayed=${safeReport.replayedQueries} errDiv=${safeReport.errorDivergences} hashDiv=${safeReport.checksumDivergences} gate=${safeReport.gate?.passed} | broken errDiv=${badReport.errorDivergences} (${detectedSqlStates.join(",")}) hashDiv=${badReport.checksumDivergences} promoteBlocked=${promoteGateBlocked} primaryUntouched=${primaryUntouched} => allPassed=${liveTrafficShadow.allPassed}`,
+        );
+      } finally {
+        await proxy.stopShadow(mainName, { drainMs: 500 }).catch(() => undefined);
+        for (const b of shadowCleanupBranches) store.deleteBranch(b);
+        for (const mid of shadowCleanupMachineIds) await removeMachineSafe(client, mid);
+        for (const pid of shadowCleanupPointIds) {
+          try {
+            await client.point.remove(pid as any);
+          } catch {
+            // ignore
+          }
+          store.deletePoint(pid);
+        }
+      }
+    }
+
     // ─── Experiment E: Multiplexed TLS Proxy Continuity Across Hibernate/Wake & Zero-DSN Promote ───
     let multiplexedTlsContinuity: MultiplexedTlsContinuityResult | undefined;
     const promotedCleanupMachineIds: string[] = [];
@@ -1841,6 +2096,125 @@ export async function runWorkloadProof(
       }
     }
 
+    // ─── Experiment H: Automated O(log N) VirtaX CoW Point Regression Bisection ───
+    let livePointBisect: LivePointBisectResult | undefined;
+    {
+      const totalPoints = 16;
+      const corruptIdx = 11;
+      console.log(
+        `[prove] Experiment H · O(log N) CoW Point regression bisection (${totalPoints} Points, hidden corruption at Point #${corruptIdx})...`,
+      );
+      const bisectSrcName = `prove-bisect-src-${stamp}`;
+      const bisectVm = await createPostgresVM(client, bisectSrcName, baseImg.disk, netId, guestEnabled, {
+        cpus: 1,
+        memoryMiB: 384,
+        sharedBuffers: "64MB",
+        maxConnections: 32,
+      });
+      registerTempBranch(bisectSrcName, bisectVm, 384);
+      const capturedPointIds: string[] = [];
+
+      try {
+        await waitForPostgresReady(client, bisectVm.id, DEFAULT_PG_PASSWORD, guestEnabled, 120_000);
+        const bisectDsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${bisectSrcName}`;
+        await psqlExec(
+          bisectDsn,
+          `CREATE TABLE bisect_accounts (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL);
+           INSERT INTO bisect_accounts SELECT g, 1000 FROM generate_series(1, 100) g;
+           CHECKPOINT;`,
+          60_000,
+        );
+
+        const capT0 = Date.now();
+        for (let i = 0; i < totalPoints; i++) {
+          if (i === corruptIdx) {
+            // Hidden ledger corruption breaking conservation of money (SUM drops from 100,000 -> 99,500)
+            await psqlExec(
+              bisectDsn,
+              `UPDATE bisect_accounts SET balance = balance - 500 WHERE id = ${i}; CHECKPOINT;`,
+              30_000,
+            );
+          } else if (i > 0) {
+            // Valid zero-sum transfer preserving SUM(balance)
+            await psqlExec(
+              bisectDsn,
+              `BEGIN;
+               UPDATE bisect_accounts SET balance = balance - 10 WHERE id = ${i};
+               UPDATE bisect_accounts SET balance = balance + 10 WHERE id = ${i + 1};
+               COMMIT;
+               CHECKPOINT;`,
+              30_000,
+            );
+          }
+          const pt = (await withTransientRetry(() =>
+            client.machine.capture(bisectVm.id, { name: `prove-bisect-p${i}-${stamp}` }, { wait: true }),
+          )) as OciPoint;
+          capturedPointIds.push(pt.id);
+        }
+        const captureAllPointsMs = Date.now() - capT0;
+
+        // Shut down source VM before running bisect forks to prove Points are self-contained and keep RAM low.
+        store.deleteBranch(bisectSrcName);
+        await removeMachineSafe(client, bisectVm.id);
+
+        const rep = await bisectPoints(client, store, {
+          pointIds: capturedPointIds,
+          checkSql: "SELECT (sum(balance) = 100000)::text FROM bisect_accounts;",
+          expectValue: "t",
+          networkId: netId,
+          password: DEFAULT_PG_PASSWORD,
+          useGuestService: guestEnabled,
+          onStep: (s) => {
+            console.log(
+              `  -> bisect step ${s.step}: point[${s.index}] ${s.pointId} -> ${s.verdict.toUpperCase()} (fork=${s.forkReadyMs}ms, check=${s.checkMs}ms, val=${s.actualValue ?? s.error})`,
+            );
+          },
+        });
+
+        const liveAfter = await client.machine.list();
+        const leakedOnCluster = liveAfter.filter((m) => m.name?.startsWith("vxpg-bisect-")).length;
+        const totalLeaked = rep.leakedMachines + leakedOnCluster;
+        const expectedBadPointId = capturedPointIds[corruptIdx]!;
+        const exactMatch = rep.firstBadIndex === corruptIdx && rep.firstBadPointId === expectedBadPointId;
+        const allPassed =
+          exactMatch &&
+          rep.lastGoodIndex === corruptIdx - 1 &&
+          rep.forksTested <= rep.maxTheoreticalSteps &&
+          totalLeaked === 0;
+
+        livePointBisect = {
+          totalPoints: rep.totalPoints,
+          injectedCorruptionIndex: corruptIdx,
+          maxTheoreticalSteps: rep.maxTheoreticalSteps,
+          forksTested: rep.forksTested,
+          lastGoodIndex: rep.lastGoodIndex,
+          lastGoodPointId: rep.lastGoodPointId,
+          firstBadIndex: rep.firstBadIndex,
+          firstBadPointId: rep.firstBadPointId,
+          expectedBadPointId,
+          exactMatch,
+          captureAllPointsMs,
+          bisectTotalMs: rep.totalMs,
+          leakedMachines: totalLeaked,
+          steps: rep.steps,
+          allPassed,
+        };
+        console.log(
+          `  -> Point bisect (${totalPoints} Points captured in ${captureAllPointsMs}ms): pinpointed Point #${rep.firstBadIndex} (${rep.firstBadPointId}) in ${rep.forksTested} CoW forks (${rep.totalMs}ms), leaked=${totalLeaked}, exactMatch=${exactMatch}`,
+        );
+      } finally {
+        store.deleteBranch(bisectSrcName);
+        await removeMachineSafe(client, bisectVm.id);
+        for (const pid of capturedPointIds) {
+          try {
+            await client.point.remove(pid as any);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
     const passedChecks = loadTrials.reduce((acc, t) => acc + t.invariantsPassed, 0);
     const totalChecks = loadTrials.reduce((acc, t) => acc + t.invariantsTotal, 0);
     const totalCommittedTxns = loadTrials.reduce((acc, t) => acc + t.committedTxns, 0);
@@ -1910,6 +2284,8 @@ export async function runWorkloadProof(
       twoPhaseCaptureAB,
       multiplexedTlsContinuity,
       liveSigkillRecovery,
+      liveTrafficShadow,
+      livePointBisect,
     };
   } finally {
     await proxy.close().catch(() => undefined);
@@ -1943,6 +2319,14 @@ export function formatProofMarkdown(r: ProofReport): string {
   if (r.liveSigkillRecovery) {
     const f = r.liveSigkillRecovery;
     lines.push(`- **Live-cluster OS \`SIGKILL\` SQLite WAL recovery:** ${f.scenarios.filter((s) => s.cleanAfterReconcile).length}/${f.scenarios.length} live cluster hard-kill scenarios recovered with **0 leaked machines, disks, or points** (\`PRAGMA integrity_check = ok\`)`);
+  }
+  if (r.liveTrafficShadow) {
+    const g = r.liveTrafficShadow;
+    lines.push(`- **Wire-level TLS+SCRAM traffic shadowing & promote gate (${g.clientCount} \`${g.tlsMode}\` clients):** safe candidate replayed **${g.safeCandidate.replayedQueries} queries** (0 error / 0 checksum divergences, gate PASS); broken candidate caught **${g.brokenCandidate.errorDivergences} SQLSTATE \`${g.brokenCandidate.detectedSqlStates.join(",")}\`** + **${g.brokenCandidate.checksumDivergences} DataRow SHA-256** divergences and **blocked promote** with primary untouched`);
+  }
+  if (r.livePointBisect) {
+    const h = r.livePointBisect;
+    lines.push(`- **Automated \`O(log N)\` VirtaX CoW Point bisection:** pinpointed silent corruption at **Point #${h.firstBadIndex}** (\`${h.firstBadPointId}\`) across **${h.totalPoints} Points** in strictly **${h.forksTested} CoW forks** (${h.bisectTotalMs} ms total, **${h.leakedMachines} leaked VMs**)`);
   }
   return lines.join("\n");
 }

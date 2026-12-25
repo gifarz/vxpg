@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { formatBenchmarkMarkdown, runBenchmarks } from "./bench.js";
+import { bisectPoints, formatBisectReport } from "./bisect.js";
 import { runDemo } from "./demo.js";
 import { diffBranches, formatDiffTable } from "./diff.js";
 import { runDoctor } from "./doctor.js";
@@ -66,7 +67,9 @@ Usage:
   vxpg sql <name> "<SQL>" [--db postgres]
   vxpg diff <branchA> <branchB>
   vxpg rollback <name> [pointId] [--no-safety-point]
-  vxpg promote <source> [target] [--no-safety-point] [--destroy-old]
+  vxpg promote <source> [target] [--no-safety-point] [--destroy-old] [--shadow-gate] [--ui-port 7543] [--max-p95-ratio 2.5] [--min-queries 1]
+  vxpg shadow <source> <candidate> [--port 5432] [--ui-port 7543] [--duration 60] [--max-queue 256] [--json]
+  vxpg bisect <branch> --check "<SQL>" [--good <pointId>] [--bad <pointId>] [--expect t] [--max-ms <N>] [--verify-endpoints] [--json]
   vxpg test-migration <parent> <sql-file-or-sql> [--verify "<SQL>"] [--db postgres] [--keep] [--json]
   vxpg hibernate <name>
   vxpg wake <name>
@@ -211,7 +214,29 @@ async function main(): Promise<void> {
       case "promote": {
         const source = positional[1];
         const target = positional[2] ?? "main";
-        if (!source) throw new Error("Usage: vxpg promote <source> [target] [--no-safety-point] [--destroy-old]");
+        if (!source) throw new Error("Usage: vxpg promote <source> [target] [--no-safety-point] [--destroy-old] [--shadow-gate]");
+        if (flags["shadow-gate"]) {
+          const uiPort = flags["ui-port"] ? Number(flags["ui-port"]) : 7543;
+          const shadowGate = {
+            maxErrorDivergences: flags["max-error-divergences"] ? Number(flags["max-error-divergences"]) : 0,
+            maxChecksumDivergences: flags["max-checksum-divergences"] ? Number(flags["max-checksum-divergences"]) : 0,
+            minReplayedQueries: flags["min-queries"] ? Number(flags["min-queries"]) : 1,
+            ...(flags["max-p95-ratio"] ? { maxP95Ratio: Number(flags["max-p95-ratio"]) } : {}),
+          };
+          const resp = await fetch(`http://127.0.0.1:${uiPort}/api/promote`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ source, target, shadowGate }),
+          });
+          const data = (await resp.json()) as { error?: string; promoteMs?: number; branch?: { machineId: string } };
+          if (!resp.ok) {
+            throw new Error(data.error ?? `Shadow-gated promote failed (HTTP ${resp.status})`);
+          }
+          console.log(
+            `Shadow-gated promote passed: "${source}" -> "${target}" (${data.branch?.machineId ?? ""}) in ${data.promoteMs ?? 0} ms`,
+          );
+          break;
+        }
         const res = await promoteBranch(client, store, source, target, {
           captureSafetyPoint: !flags["no-safety-point"],
           destroyOld: Boolean(flags["destroy-old"]),
@@ -222,6 +247,97 @@ async function main(): Promise<void> {
         console.log(
           `Promoted "${res.sourceName}" -> "${res.targetName}" (${res.branch.machineId}) in ${res.promoteMs} ms${extras.length ? ` | ${extras.join(", ")}` : ""}`,
         );
+        break;
+      }
+
+      case "shadow": {
+        const source = positional[1];
+        const candidate = positional[2];
+        if (!source || !candidate) {
+          throw new Error("Usage: vxpg shadow <source> <candidate> [--port 5432] [--ui-port 7543] [--duration 60] [--max-queue 256] [--json]");
+        }
+        const pgPort = flags.port ? Number(flags.port) : 5432;
+        const uiPort = flags["ui-port"] ? Number(flags["ui-port"]) : 7543;
+        const maxQueue = flags["max-queue"] ? Number(flags["max-queue"]) : 256;
+        const durationSec = flags.duration ? Number(flags.duration) : 0;
+        const tls = !Boolean(flags["no-tls"]);
+
+        // If a proxy is already running on uiPort, attach via HTTP API; otherwise launch proxy with shadow enabled.
+        let attachedToExisting = false;
+        try {
+          const probe = await fetch(`http://127.0.0.1:${uiPort}/api/shadow/start`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ source, candidate, maxQueue }),
+          });
+          if (probe.ok) {
+            attachedToExisting = true;
+            const started = await probe.json();
+            if (flags.json) {
+              console.log(JSON.stringify(started, null, 2));
+            } else {
+              console.log(`Attached TLS+SCRAM shadow ${source} -> ${candidate} on running proxy (http://127.0.0.1:${uiPort})`);
+            }
+          }
+        } catch {
+          // No running proxy on uiPort — start one directly.
+        }
+
+        if (!attachedToExisting) {
+          const running = await startProxy({ client, store, pgPort, uiPort, defaultBranch: source, tls, mode: "multiplex" });
+          await running.startShadow(source, candidate, { maxQueue });
+          if (!flags.json) {
+            console.log(`vxpg TLS+SCRAM shadow active: ${source} -> ${candidate} (PG :${running.pgPort}, UI :${running.uiPort})`);
+          }
+          if (durationSec > 0) {
+            await new Promise((r) => setTimeout(r, durationSec * 1000));
+            const rep = await running.stopShadow(source, { drainMs: 5000 });
+            console.log(JSON.stringify(rep, null, 2));
+            await running.close();
+          } else {
+            await new Promise<void>((resolve) => {
+              const stop = async () => {
+                const rep = await running.stopShadow(source, { drainMs: 2000 });
+                if (flags.json) console.log(JSON.stringify(rep, null, 2));
+                await running.close();
+                resolve();
+              };
+              process.once("SIGINT", stop);
+              process.once("SIGTERM", stop);
+            });
+          }
+        }
+        break;
+      }
+
+      case "bisect": {
+        const branchName = positional[1];
+        const checkSql = typeof flags.check === "string" ? flags.check : "";
+        if (!branchName || !checkSql) {
+          throw new Error('Usage: vxpg bisect <branch> --check "<SQL>" [--good <pointId>] [--bad <pointId>] [--expect t] [--max-ms <N>] [--verify-endpoints] [--json]');
+        }
+        const report = await bisectPoints(client, store, {
+          branchName,
+          goodPointId: typeof flags.good === "string" ? flags.good : undefined,
+          badPointId: typeof flags.bad === "string" ? flags.bad : undefined,
+          checkSql,
+          expectValue: typeof flags.expect === "string" ? flags.expect : "t",
+          maxQueryMs: flags["max-ms"] ? Number(flags["max-ms"]) : undefined,
+          database: typeof flags.db === "string" ? flags.db : "postgres",
+          verifyEndpoints: Boolean(flags["verify-endpoints"]),
+          onStep: flags.json
+            ? undefined
+            : (s) => {
+                console.log(
+                  `  step ${s.step}: point[${s.index}] ${s.pointId} -> ${s.verdict.toUpperCase()} (fork ${s.forkReadyMs}ms, check ${s.checkMs}ms, val=${s.actualValue ?? s.error ?? "-"})`,
+                );
+              },
+        });
+        if (flags.json) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log("\n" + formatBisectReport(report));
+        }
         break;
       }
 
@@ -265,7 +381,14 @@ async function main(): Promise<void> {
         writeFileSync(out, JSON.stringify(report, null, 2) + "\n", "utf8");
         console.log("\n" + formatProofMarkdown(report));
         console.log(`\nSaved workload proof JSON to ${out}`);
-        if (!report.concurrentWriterFork.allInvariantsPassed) {
+        if (
+          !report.concurrentWriterFork.allInvariantsPassed ||
+          (report.twoPhaseCaptureAB && !report.twoPhaseCaptureAB.allTwoPhaseWithinHookBudget) ||
+          (report.multiplexedTlsContinuity && !report.multiplexedTlsContinuity.allSessionsSurvived) ||
+          (report.liveSigkillRecovery && !report.liveSigkillRecovery.allPassed) ||
+          (report.liveTrafficShadow && !report.liveTrafficShadow.allPassed) ||
+          (report.livePointBisect && !report.livePointBisect.allPassed)
+        ) {
           process.exitCode = 1;
         }
         break;

@@ -1,11 +1,22 @@
 import { randomInt } from "node:crypto";
 import { createServer as createTcpServer, type Socket } from "node:net";
 import { createServer as createHttpServer, type ServerResponse } from "node:http";
+import { performance } from "node:perf_hooks";
 import { TLSSocket } from "node:tls";
 import type { Duplex as NodeDuplex } from "node:stream";
 import type { Client, MachineId } from "virtax";
 import { openBackendConnection, type PgBackendConnection } from "./pg-backend.js";
 import { createScramServerSession } from "./pg-scram.js";
+import {
+  DataRowHasher,
+  evaluateShadowReport,
+  extractErrorFields,
+  extractSqlFromFrame,
+  ShadowSession,
+  type ShadowGatePolicy,
+  type ShadowReport,
+  type ShadowStep,
+} from "./shadow.js";
 import {
   encodeAuthOk,
   encodeAuthSASL,
@@ -67,7 +78,20 @@ export interface RunningProxy {
   tlsEnabled: boolean;
   mode: "multiplex" | "passthrough";
   hibernateBranch(branchName: string): Promise<{ durationMs: number }>;
-  promoteBranch(source: string, target?: string): Promise<Awaited<ReturnType<typeof virtaxPromoteBranch>>>;
+  promoteBranch(
+    source: string,
+    target?: string,
+    options?: { shadowGate?: ShadowGatePolicy; captureSafetyPoint?: boolean; destroyOld?: boolean },
+  ): Promise<Awaited<ReturnType<typeof virtaxPromoteBranch>>>;
+  startShadow(
+    sourceBranch: string,
+    candidateBranch: string,
+    options?: { maxQueue?: number; ignoreNonDeterministic?: boolean },
+  ): Promise<ShadowReport>;
+  stopShadow(sourceBranch: string, options?: { drainMs?: number }): Promise<ShadowReport | null>;
+  drainShadow(sourceBranch: string, timeoutMs?: number): Promise<ShadowReport | null>;
+  getShadowReport(sourceBranch: string, policy?: ShadowGatePolicy): ShadowReport | null;
+  listShadowReports(): ShadowReport[];
   getMetrics(): {
     parkedConnections: Record<string, number>;
     activeTransactions: Record<string, number>;
@@ -77,6 +101,7 @@ export interface RunningProxy {
     totalCancelRequestsForwarded: number;
     totalHibernatesPreservingClients: number;
     totalPromotesPreservingClients: number;
+    activeShadows: number;
   };
   close(): Promise<void>;
 }
@@ -128,6 +153,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
   // Idle backend pool keyed by `${machineId}:${user}:${database}` -> PgBackendConnection[]
   const idlePool = new Map<string, PgBackendConnection[]>();
+
+  // Wire-level decrypted SQL shadow sessions keyed by sourceBranch
+  const shadowSessions = new Map<string, ShadowSession>();
+  const lastShadowReports = new Map<string, ShadowReport>();
 
   // Per-branch drain gate for hibernate / promote / rollback
   interface DrainGate {
@@ -382,7 +411,129 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     }
   };
 
-  const drainAndPromote = async (source: string, target = "main") => {
+  const startShadowSession = async (
+    sourceBranch: string,
+    candidateBranch: string,
+    shadowOpts?: { maxQueue?: number; ignoreNonDeterministic?: boolean },
+  ): Promise<ShadowReport> => {
+    if (sourceBranch === candidateBranch) {
+      throw new Error(`Cannot shadow branch "${sourceBranch}" onto itself`);
+    }
+    store.reload();
+    store.requireBranch(sourceBranch);
+    store.requireBranch(candidateBranch);
+
+    const existing = shadowSessions.get(sourceBranch);
+    if (existing) {
+      const prevReport = await existing.stop({ drainMs: 500 });
+      lastShadowReports.set(sourceBranch, prevReport);
+      shadowSessions.delete(sourceBranch);
+    }
+
+    // Wake candidate before shadowing so initial replay measures true query latency, not wake time.
+    await ensureAwake(candidateBranch);
+
+    const session = new ShadowSession({
+      client,
+      store,
+      sourceBranch,
+      candidateBranch,
+      ensureAwake,
+      maxQueue: shadowOpts?.maxQueue,
+      ignoreNonDeterministic: shadowOpts?.ignoreNonDeterministic,
+      onDivergence: (sample) => {
+        emit({
+          type: "shadow-divergence",
+          branch: sourceBranch,
+          detail: `Shadow ${sourceBranch} -> ${candidateBranch} [${sample.kind}] ${sample.shadowSqlState ?? sample.shadowHash ?? ""} on "${sample.sql.slice(0, 72)}"`,
+        });
+      },
+    });
+    shadowSessions.set(sourceBranch, session);
+    emit({
+      type: "shadow-start",
+      branch: sourceBranch,
+      detail: `Started TLS+SCRAM wire shadow: ${sourceBranch} -> ${candidateBranch} (maxQueue=${session.maxQueue})`,
+    });
+    return session.getReport();
+  };
+
+  const stopShadowSession = async (sourceBranch: string, drainMs = 2000): Promise<ShadowReport | null> => {
+    const sess = shadowSessions.get(sourceBranch);
+    if (!sess) return lastShadowReports.get(sourceBranch) ?? null;
+    shadowSessions.delete(sourceBranch);
+    const report = await sess.stop({ drainMs });
+    lastShadowReports.set(sourceBranch, report);
+    emit({
+      type: "shadow-stop",
+      branch: sourceBranch,
+      detail: `Stopped shadow ${sourceBranch} -> ${report.candidateBranch} (replayed=${report.replayedQueries}, errDiv=${report.errorDivergences}, hashDiv=${report.checksumDivergences}, p95Ratio=${report.p95Ratio}x)`,
+    });
+    return report;
+  };
+
+  const drainShadowSession = async (sourceBranch: string, timeoutMs = 30_000): Promise<ShadowReport | null> => {
+    const sess = shadowSessions.get(sourceBranch);
+    if (!sess) return lastShadowReports.get(sourceBranch) ?? null;
+    return sess.drain(timeoutMs);
+  };
+
+  const getShadowSessionReport = (sourceBranch: string, policy?: ShadowGatePolicy): ShadowReport | null => {
+    const sess = shadowSessions.get(sourceBranch);
+    if (sess) return sess.getReport(policy);
+    const prev = lastShadowReports.get(sourceBranch);
+    if (!prev) return null;
+    return policy ? { ...prev, gate: evaluateShadowReport(prev, policy) } : prev;
+  };
+
+  const listAllShadowReports = (): ShadowReport[] => {
+    const out: ShadowReport[] = [];
+    for (const sess of shadowSessions.values()) {
+      out.push(sess.getReport());
+    }
+    for (const [src, rep] of lastShadowReports.entries()) {
+      if (!shadowSessions.has(src)) out.push(rep);
+    }
+    return out;
+  };
+
+  const drainAndPromote = async (
+    source: string,
+    target = "main",
+    promoteOpts?: { shadowGate?: ShadowGatePolicy; captureSafetyPoint?: boolean; destroyOld?: boolean },
+  ) => {
+    if (promoteOpts?.shadowGate) {
+      const activeSess = shadowSessions.get(target);
+      let shadowReport: ShadowReport | null = null;
+      if (activeSess && activeSess.candidateBranch === source) {
+        shadowReport = await activeSess.drain(30_000);
+      } else {
+        const last = lastShadowReports.get(target);
+        if (last && last.candidateBranch === source) {
+          shadowReport = last;
+        }
+      }
+      if (!shadowReport) {
+        const msg = `Shadow gate blocked promote ${source} -> ${target}: no shadow session recorded for ${target} -> ${source}`;
+        emit({ type: "shadow-gate-blocked", branch: target, detail: msg });
+        throw new Error(msg);
+      }
+      const gate = evaluateShadowReport(shadowReport, promoteOpts.shadowGate);
+      if (!gate.passed) {
+        const msg = `Shadow gate blocked promote ${source} -> ${target}: ${gate.reasons.join("; ")}`;
+        emit({ type: "shadow-gate-blocked", branch: target, detail: msg });
+        throw new Error(msg);
+      }
+      if (activeSess && activeSess.candidateBranch === source) {
+        await stopShadowSession(target, 500);
+      }
+    } else {
+      // Stop any shadow targeting the branch being promoted/replaced so stale tunnels don't linger.
+      if (shadowSessions.has(target)) {
+        await stopShadowSession(target, 500);
+      }
+    }
+
     const release = await acquireDrain(target);
     try {
       store.reload();
@@ -391,7 +542,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         await closeIdleBackendsForMachine(oldTarget.machineId);
       }
       const parked = parkedConns.get(target) ?? 0;
-      const result = await virtaxPromoteBranch(client, store, source, target);
+      const result = await virtaxPromoteBranch(client, store, source, target, {
+        captureSafetyPoint: promoteOpts?.captureSafetyPoint,
+        destroyOld: promoteOpts?.destroyOld,
+      });
       if (parked > 0) totalPromotesPreservingClients++;
       emit({
         type: "promote",
@@ -614,6 +768,31 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     let txStatus: "I" | "T" | "E" = "I";
     let backendPumpPromise: Promise<void> | null = null;
 
+    // Transaction-scoped shadow capture state (active only when sourceBranch has an active ShadowSession)
+    let txShadowSession: ShadowSession | null = null;
+    let txShadowAborted = false;
+    let txShadowSteps: ShadowStep[] = [];
+    let curFrontendFrames: Buffer[] = [];
+    let curFrontendSqlParts: string[] = [];
+    let definedStmtsInTurn = new Set<string>();
+    let inFlightShadowSteps: Array<{ frames: Buffer[]; sqlText: string; startedAtHr: number; expectedZ: number }> = [];
+    let curPrimaryHasher = new DataRowHasher();
+    let curPrimarySqlState: string | null = null;
+    let curPrimaryErrorMessage: string | null = null;
+
+    const resetShadowCapture = (sess: ShadowSession | null) => {
+      txShadowSession = sess;
+      txShadowAborted = false;
+      txShadowSteps = [];
+      curFrontendFrames = [];
+      curFrontendSqlParts = [];
+      definedStmtsInTurn = new Set<string>();
+      inFlightShadowSteps = [];
+      curPrimaryHasher = new DataRowHasher();
+      curPrimarySqlState = null;
+      curPrimaryErrorMessage = null;
+    };
+
     // Serialized frontend frame processing queue
     const frameQueue: PgFrame[] = [];
     let processingFrames = false;
@@ -632,6 +811,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       pendingSyncs = 0;
       hasUnsyncedExtended = false;
       txStatus = "I";
+      resetShadowCapture(null);
       if (conn && boundBranch) {
         if (healthy) {
           returnIdleBackend(boundBranch, conn);
@@ -712,6 +892,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
               }
               pinned = fresh;
               conn = fresh;
+              curPrimaryHasher = new DataRowHasher();
+              curPrimarySqlState = null;
+              curPrimaryErrorMessage = null;
+              if (inFlightShadowSteps.length > 0) {
+                inFlightShadowSteps[0]!.startedAtHr = performance.now();
+              }
               for (const b of turnReplayBufs) {
                 await conn.write(b);
               }
@@ -726,6 +912,36 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
           forwardedAnyInTurn = true;
           lastActiveMs.set(branchName, Date.now());
+
+          if (txShadowSession && !txShadowAborted) {
+            if (frame.type === "G" || frame.type === "H" || frame.type === "W") {
+              txShadowAborted = true;
+            } else if (frame.type === "D") {
+              curPrimaryHasher.update(frame.payload);
+            } else if (frame.type === "E") {
+              const ef = extractErrorFields(frame.payload);
+              curPrimarySqlState = ef.sqlState;
+              curPrimaryErrorMessage = ef.message;
+            } else if (frame.type === "Z") {
+              const completed = inFlightShadowSteps.shift();
+              if (completed) {
+                txShadowSteps.push({
+                  frames: completed.frames,
+                  sqlText: completed.sqlText,
+                  expectedZ: completed.expectedZ,
+                  primaryMs: Number((performance.now() - completed.startedAtHr).toFixed(2)),
+                  primarySqlState: curPrimarySqlState,
+                  primaryErrorMessage: curPrimaryErrorMessage,
+                  primaryRowCount: curPrimaryHasher.rowCount,
+                  primaryDataHash: curPrimaryHasher.digest(),
+                });
+              }
+              curPrimaryHasher = new DataRowHasher();
+              curPrimarySqlState = null;
+              curPrimaryErrorMessage = null;
+            }
+          }
+
           await writeToStream(stream, frame.raw);
 
           if (frame.type === "Z") {
@@ -735,6 +951,17 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
             if (pendingSyncs === 0) hasUnsyncedExtended = false;
 
             if (pendingSyncs === 0 && !hasUnsyncedExtended && txStatus === "I") {
+              if (txShadowSession) {
+                if (txShadowAborted) {
+                  txShadowSession.recordSkippedTurn();
+                } else if (txShadowSteps.length > 0) {
+                  txShadowSession.enqueue({
+                    user,
+                    database: targetDb,
+                    steps: txShadowSteps,
+                  });
+                }
+              }
               // Transaction boundary reached — park client & return backend to pool!
               releasePinned(true);
               return;
@@ -794,6 +1021,9 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         pendingSyncs = 0;
         hasUnsyncedExtended = false;
         txStatus = "I";
+
+        const activeSess = shadowSessions.get(branchName);
+        resetShadowCapture(activeSess && activeSess.isActive() ? activeSess : null);
 
         backendPumpPromise = runBackendPump(conn, branchName);
         return conn;
@@ -901,6 +1131,46 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
           if (!forwardedAnyInTurn && turnReplayBufs.length < 32) {
             turnReplayBufs.push(Buffer.from(f.raw));
+          }
+
+          if (txShadowSession && !txShadowAborted) {
+            if (f.type === "d" || f.type === "c" || f.type === "f" || f.type === "F") {
+              txShadowAborted = true;
+            } else if (txShadowSteps.length + inFlightShadowSteps.length >= 64) {
+              txShadowAborted = true;
+            } else if (f.type === "Q" || f.type === "S") {
+              curFrontendFrames.push(Buffer.from(f.raw));
+              const sqlPart = extractSqlFromFrame(f);
+              if (sqlPart) curFrontendSqlParts.push(sqlPart);
+              inFlightShadowSteps.push({
+                frames: curFrontendFrames,
+                sqlText: curFrontendSqlParts.join("; "),
+                startedAtHr: performance.now(),
+                expectedZ: 1,
+              });
+              curFrontendFrames = [];
+              curFrontendSqlParts = [];
+            } else {
+              if (f.type === "P") {
+                const nul = f.payload.indexOf(0);
+                if (nul > 0) definedStmtsInTurn.add(f.payload.toString("utf8", 0, nul));
+              } else if (f.type === "B") {
+                const pNul = f.payload.indexOf(0);
+                const sNul = pNul !== -1 ? f.payload.indexOf(0, pNul + 1) : -1;
+                if (pNul !== -1 && sNul > pNul + 1) {
+                  const stmtName = f.payload.toString("utf8", pNul + 1, sNul);
+                  if (!definedStmtsInTurn.has(stmtName)) {
+                    // References a named prepared statement created outside this transaction turn.
+                    txShadowAborted = true;
+                  }
+                }
+              }
+              if (!txShadowAborted) {
+                curFrontendFrames.push(Buffer.from(f.raw));
+                const sqlPart = extractSqlFromFrame(f);
+                if (sqlPart) curFrontendSqlParts.push(sqlPart);
+              }
+            }
           }
 
           try {
@@ -1157,7 +1427,49 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           idleBackends: countIdleBackends(),
           tlsSessions,
           totalQueriesRouted,
+          shadows: listAllShadowReports(),
         });
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/shadow") {
+        const source = url.searchParams.get("source");
+        if (source) {
+          const rep = getShadowSessionReport(source);
+          if (!rep) {
+            json(res, 404, { error: `No shadow session for branch "${source}"` });
+            return;
+          }
+          json(res, 200, rep);
+          return;
+        }
+        json(res, 200, { shadows: listAllShadowReports() });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/shadow/start") {
+        const body = JSON.parse(await readBody(req)) as {
+          source: string;
+          candidate: string;
+          maxQueue?: number;
+          ignoreNonDeterministic?: boolean;
+        };
+        const rep = await startShadowSession(body.source, body.candidate, {
+          maxQueue: body.maxQueue,
+          ignoreNonDeterministic: body.ignoreNonDeterministic,
+        });
+        json(res, 200, rep);
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/shadow/stop") {
+        const body = JSON.parse(await readBody(req)) as { source: string; drainMs?: number };
+        const rep = await stopShadowSession(body.source, body.drainMs ?? 2000);
+        if (!rep) {
+          json(res, 404, { error: `No shadow session for branch "${body.source}"` });
+          return;
+        }
+        json(res, 200, rep);
         return;
       }
 
@@ -1231,8 +1543,14 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       }
 
       if (req.method === "POST" && url.pathname === "/api/promote") {
-        const body = JSON.parse(await readBody(req)) as { source: string; target?: string };
-        const result = await drainAndPromote(body.source, body.target ?? "main");
+        const body = JSON.parse(await readBody(req)) as {
+          source: string;
+          target?: string;
+          shadowGate?: ShadowGatePolicy;
+        };
+        const result = await drainAndPromote(body.source, body.target ?? "main", {
+          shadowGate: body.shadowGate,
+        });
         json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
         return;
       }
@@ -1272,8 +1590,31 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       const r = await drainAndHibernate(branchName, false);
       return { durationMs: r.durationMs };
     },
-    async promoteBranch(source: string, target = "main") {
-      return drainAndPromote(source, target);
+    async promoteBranch(
+      source: string,
+      target = "main",
+      promoteOpts?: { shadowGate?: ShadowGatePolicy; captureSafetyPoint?: boolean; destroyOld?: boolean },
+    ) {
+      return drainAndPromote(source, target, promoteOpts);
+    },
+    async startShadow(
+      sourceBranch: string,
+      candidateBranch: string,
+      shadowOpts?: { maxQueue?: number; ignoreNonDeterministic?: boolean },
+    ) {
+      return startShadowSession(sourceBranch, candidateBranch, shadowOpts);
+    },
+    async stopShadow(sourceBranch: string, stopOpts?: { drainMs?: number }) {
+      return stopShadowSession(sourceBranch, stopOpts?.drainMs ?? 2000);
+    },
+    async drainShadow(sourceBranch: string, timeoutMs = 30_000) {
+      return drainShadowSession(sourceBranch, timeoutMs);
+    },
+    getShadowReport(sourceBranch: string, policy?: ShadowGatePolicy) {
+      return getShadowSessionReport(sourceBranch, policy);
+    },
+    listShadowReports() {
+      return listAllShadowReports();
     },
     getMetrics() {
       return {
@@ -1285,10 +1626,14 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         totalCancelRequestsForwarded,
         totalHibernatesPreservingClients,
         totalPromotesPreservingClients,
+        activeShadows: shadowSessions.size,
       };
     },
     async close() {
       clearInterval(reaper);
+      for (const src of Array.from(shadowSessions.keys())) {
+        await stopShadowSession(src, 0).catch(() => undefined);
+      }
       for (const s of clientSockets) {
         try {
           s.destroy();

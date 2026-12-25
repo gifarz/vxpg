@@ -182,6 +182,17 @@ export function renderDashboardHtml(): string {
     </section>
     <section style="display:flex;flex-direction:column;gap:16px">
       <div class="card">
+        <h2>Live TLS+SCRAM Traffic Shadowing</h2>
+        <div class="row">
+          <select id="shadow-source"></select>
+          <span class="muted mono">-&gt;</span>
+          <select id="shadow-candidate"></select>
+          <button class="primary" onclick="startShadowUi()">Start</button>
+          <button onclick="stopShadowUi()">Stop</button>
+        </div>
+        <div id="shadow-status" class="muted mono">No active shadow session.</div>
+      </div>
+      <div class="card">
         <h2>Live Proxy &amp; Lifecycle Events</h2>
         <div class="timeline" id="events"></div>
       </div>
@@ -249,11 +260,47 @@ export function renderDashboardHtml(): string {
       const opts = s.branches.map((b) => \`<option value="\${esc(b.name)}">\${esc(b.name)}</option>\`).join("");
       const prevParent = $("fork-parent").value;
       const prevSql = $("sql-branch").value;
+      const prevShSrc = $("shadow-source").value;
+      const prevShCand = $("shadow-candidate").value;
       $("fork-parent").innerHTML = opts;
       $("sql-branch").innerHTML = opts;
+      $("shadow-source").innerHTML = opts;
+      $("shadow-candidate").innerHTML = opts;
       if (prevParent) $("fork-parent").value = prevParent;
       if (prevSql) $("sql-branch").value = prevSql;
+      if (prevShSrc) $("shadow-source").value = prevShSrc;
+      if (prevShCand) $("shadow-candidate").value = prevShCand;
+      renderShadows(s.shadows || []);
       renderDag(s.template, s.branches);
+    }
+    function renderShadows(shadows) {
+      const box = $("shadow-status");
+      if (!shadows.length) {
+        box.innerHTML = '<div class="muted">No shadow session recorded.</div>';
+        return;
+      }
+      box.innerHTML = shadows.map((sh) => \`<div style="border:1px solid var(--border);border-radius:8px;padding:10px;margin-top:6px;background:#0f131b">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <strong>\${esc(sh.sourceBranch)} -&gt; \${esc(sh.candidateBranch)}</strong>
+          <span class="pill \${sh.active ? "running" : "stopped"}">\${sh.active ? "SHADOWING" : "STOPPED"}</span>
+        </div>
+        <div class="muted mono" style="margin-top:4px">
+          replayed=\${esc(sh.replayedQueries)} · errDiv=\${esc(sh.errorDivergences)} · hashDiv=\${esc(sh.checksumDivergences)} · p95=\${esc(sh.primaryLatencyMs.p95)}ms/\${esc(sh.shadowLatencyMs.p95)}ms (\${esc(sh.p95Ratio)}x) · drop=\${esc(sh.droppedForBackpressure)}
+        </div>
+      </div>\`).join("");
+    }
+    async function startShadowUi() {
+      const source = $("shadow-source").value;
+      const candidate = $("shadow-candidate").value;
+      if (!source || !candidate || source === candidate) return;
+      await api("/api/shadow/start", { source, candidate });
+      refresh();
+    }
+    async function stopShadowUi() {
+      const source = $("shadow-source").value;
+      if (!source) return;
+      await api("/api/shadow/stop", { source });
+      refresh();
     }
     async function doFork() {
       const parent = $("fork-parent").value;
@@ -304,7 +351,7 @@ export function renderDashboardHtml(): string {
       row.className = "ev";
       row.innerHTML = \`<span>[\${esc(e.type)}] \${esc(e.detail)}</span><span class="muted">\${esc(new Date(e.at).toLocaleTimeString())}</span>\`;
       $("events").prepend(row);
-      if (["wake-done","auto-hibernate","branch","rollback","promote"].includes(e.type)) refresh();
+      if (["wake-done","auto-hibernate","branch","rollback","promote","shadow-start","shadow-stop","shadow-divergence","shadow-gate-blocked"].includes(e.type)) refresh();
     };
     refresh();
   </script>
