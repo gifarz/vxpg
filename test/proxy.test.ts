@@ -102,6 +102,7 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
   let hibernateCalls = 0;
   let pointCounter = 0;
   const receivedStartups: Array<{ machineId: string; params: Record<string, string> }> = [];
+  const receivedQueries: string[] = [];
   const activeTunnels = new Set<Duplex>();
 
   const client = {
@@ -178,6 +179,7 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
               }
             } else if (stage === "ready" && f.type === "Q") {
               const sql = f.payload.toString("utf8").replace(/\0+$/, "").trim();
+              receivedQueries.push(sql);
               if (/^BEGIN\b/i.test(sql)) {
                 inTx = true;
                 reply(Buffer.concat([encodeCommandComplete("BEGIN"), encodeReadyForQuery("T")]));
@@ -214,6 +216,7 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
     getWakeCalls: () => wakeCalls,
     getHibernateCalls: () => hibernateCalls,
     receivedStartups,
+    receivedQueries,
   };
 }
 
@@ -673,5 +676,55 @@ describe("Multiplexed TLS PostgreSQL v3 Proxy", () => {
     expect(body.proxyMode).toBe("multiplex");
     expect(body.tlsEnabled).toBe(true);
     expect(JSON.stringify(body)).not.toContain("super-secret");
+  });
+
+  it("runs DISCARD ALL when handing a pooled backend to a different multiplexed client", async () => {
+    const store = setupStore();
+    const now = new Date().toISOString();
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: "pnt_tpl",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+
+    const mock = makeMockClient({ mch_main: "running" });
+    const proxy = await startProxy({
+      client: mock.client,
+      store,
+      pgPort: 0,
+      uiPort: 0,
+      reaperIntervalMs: 60_000,
+    });
+    proxies.push(proxy);
+
+    const { client: c1 } = await openTlsPgClient(proxy.pgPort);
+    const { client: c2 } = await openTlsPgClient(proxy.pgPort);
+    try {
+      expect((await c1.startupAndAuth({ user: "postgres", database: "main" }, "vxpg")).ok).toBe(true);
+      expect((await c2.startupAndAuth({ user: "postgres", database: "main" }, "vxpg")).ok).toBe(true);
+
+      // Client 1 runs two queries consecutively -> same-client affinity, NO DISCARD ALL needed.
+      await c1.query("SELECT set_config('search_path', '', false)");
+      await c1.query("SELECT 1");
+      expect(mock.receivedQueries).not.toContain("DISCARD ALL;");
+
+      // Client 2 reuses the pooled backend -> proxy MUST execute DISCARD ALL first!
+      await c2.query("SELECT count(*) FROM accounts");
+      expect(mock.receivedQueries).toContain("DISCARD ALL;");
+      expect(mock.receivedStartups).toHaveLength(1); // Strictly 1 backend tunnel reused cleanly!
+    } finally {
+      c1.close();
+      c2.close();
+    }
   });
 });

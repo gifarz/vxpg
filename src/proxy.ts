@@ -229,10 +229,24 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     await Promise.all(toClose.map((b) => b.close().catch(() => undefined)));
   };
 
-  const checkoutIdleBackend = (machineId: string, user: string, database: string): PgBackendConnection | null => {
+  const checkoutIdleBackend = (
+    machineId: string,
+    user: string,
+    database: string,
+    preferredClientId: number,
+  ): PgBackendConnection | null => {
     const key = `${machineId}:${user}:${database}`;
     const list = idlePool.get(key);
     if (!list) return null;
+    // Prefer a backend last used by the same client so session GUCs stay warm with 0 reset cost.
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i]!.lastClientId === preferredClientId) {
+        const [conn] = list.splice(i, 1);
+        if (list.length === 0) idlePool.delete(key);
+        if (conn!.isAlive()) return conn!;
+        conn!.close().catch(() => undefined);
+      }
+    }
     while (list.length > 0) {
       const conn = list.pop()!;
       if (conn.isAlive()) {
@@ -694,14 +708,24 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         store.reload();
         const freshBranch = store.requireBranch(branchName);
 
-        let conn = checkoutIdleBackend(freshBranch.machineId, user, targetDb);
+        let conn = checkoutIdleBackend(freshBranch.machineId, user, targetDb, clientId);
         let fromPool = true;
+        if (conn && conn.lastClientId !== 0 && conn.lastClientId !== clientId) {
+          // Sanitize session-level GUC state (e.g. pg_restore's search_path='') before handing to a different client.
+          try {
+            await conn.discardAll();
+          } catch {
+            conn.close().catch(() => undefined);
+            conn = null;
+          }
+        }
         if (!conn) {
           fromPool = false;
           conn = await openBackendConnection(client, freshBranch.machineId, user, targetDb, freshBranch.password, {
             application_name: clientAppName,
           });
         }
+        conn.lastClientId = clientId;
         if (closed) {
           conn.close().catch(() => undefined);
           bumpActiveTxn(branchName, -1);

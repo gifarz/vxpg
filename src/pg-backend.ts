@@ -4,6 +4,7 @@ import {
   encodePasswordMessage,
   encodeSASLInitialResponse,
   encodeSASLResponse,
+  encodeSimpleQuery,
   encodeStartupMessage,
   encodeTerminate,
   extractPgMessages,
@@ -34,6 +35,7 @@ export class PgBackendConnection {
   readonly serverParams: Record<string, string> = {};
   backendPid = 0;
   backendSecret = 0;
+  lastClientId = 0;
 
   private tunnel: Duplex;
   private queue: Array<PgFrame | null> = [];
@@ -111,6 +113,20 @@ export class PgBackendConnection {
     const next = this.writeChain.then(() => this.tunnel.write(copy));
     this.writeChain = next.catch(() => undefined);
     return next;
+  }
+
+  /**
+   * Resets session-level GUC state (e.g., search_path set by pg_restore),
+   * temp tables, and prepared statements before handing a pooled backend
+   * to a different multiplexed client (PgBouncer server_reset_query).
+   */
+  async discardAll(): Promise<void> {
+    await this.write(encodeSimpleQuery("DISCARD ALL;"));
+    while (true) {
+      const frame = await this.readFrame();
+      if (!frame) throw new Error("Backend closed during DISCARD ALL");
+      if (frame.type === "Z") return;
+    }
   }
 
   async close(): Promise<void> {
