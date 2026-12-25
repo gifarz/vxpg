@@ -380,6 +380,34 @@ export class StateStore {
     });
   }
 
+  /**
+   * Executes a rollback route cutover (updating branch machineId/sourcePointId and
+   * advancing the pending_ops journal step to "route-swapped") inside ONE ACID
+   * SQLite WAL transaction so SIGKILL can never leave state and journal out of sync.
+   */
+  atomicRollbackSwap(params: { branch: BranchRecord; opId: string; nextStep: string }): void {
+    const { branch, opId, nextStep } = params;
+    this.withTx((db) => {
+      db.prepare("INSERT OR REPLACE INTO branches(name, created_at, data) VALUES (?, ?, ?)").run(
+        branch.name,
+        branch.createdAt,
+        JSON.stringify(branch),
+      );
+      this.state.branches[branch.name] = branch;
+
+      const existingOp = this.state.pendingOps?.[opId];
+      if (existingOp) {
+        const nextOp = { ...existingOp, step: nextStep };
+        this.state.pendingOps![opId] = nextOp;
+        db.prepare("INSERT OR REPLACE INTO pending_ops(id, started_at, data) VALUES (?, ?, ?)").run(
+          nextOp.id,
+          nextOp.startedAt,
+          JSON.stringify(nextOp),
+        );
+      }
+    });
+  }
+
   beginOp(op: PendingOp): void {
     if (!this.state.pendingOps) this.state.pendingOps = {};
     this.state.pendingOps[op.id] = op;

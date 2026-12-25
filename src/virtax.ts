@@ -621,13 +621,12 @@ export async function rollbackBranch(
     }
   }
 
-  // Update state first so the proxy routes new connections to the rolled-back machine.
+  // Atomically update route and advance pending_ops in ONE SQLite WAL transaction.
   branch.machineId = replacement.id;
   branch.lastPhase = "running";
   branch.lastActivityAt = new Date().toISOString();
   branch.sourcePointId = resolvedPointId;
-  store.upsertBranch(branch);
-  store.updateOp(opId, { step: "route-swapped" });
+  store.atomicRollbackSwap({ branch, opId, nextStep: "route-swapped" });
 
   // Stop & remove old machine best-effort.
   try {

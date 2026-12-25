@@ -95,6 +95,7 @@ async function main() {
   const store = new StateStore(dbPath);
   const origUpdate = store.updateOp.bind(store);
   const origAtomicPromote = store.atomicPromoteSwap.bind(store);
+  const origAtomicRollback = store.atomicRollbackSwap.bind(store);
   const origUpsertBranch = store.upsertBranch.bind(store);
   const origDeleteBranch = store.deleteBranch.bind(store);
   const origCompleteOp = store.completeOp.bind(store);
@@ -126,6 +127,15 @@ async function main() {
   store.atomicPromoteSwap = (params) => {
     if (hitCrash) return;
     origAtomicPromote(params);
+    if (!hitCrash && params.nextStep === crashAtStep) {
+      hitCrash = true;
+      void waitForeverAfterSignal(params.nextStep);
+    }
+  };
+
+  store.atomicRollbackSwap = (params) => {
+    if (hitCrash) return;
+    origAtomicRollback(params);
     if (!hitCrash && params.nextStep === crashAtStep) {
       hitCrash = true;
       void waitForeverAfterSignal(params.nextStep);

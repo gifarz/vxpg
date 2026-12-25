@@ -39,7 +39,7 @@ Multiplexed TLS + SCRAM-SHA-256 proxy · Two-phase `PrepareCapture` · `forkAudi
   </tr>
 </table>
 
-> **Demo video (2:55, 1080p narrated):** [Watch `vxpg-demo.mp4` on `vxpg.pages.dev`](https://vxpg.pages.dev/vxpg-demo.mp4) — live Virtax `0.1.20` walkthrough (`doctor` → CoW fork + `WhoIs` + `forkAudit` → two-phase `PrepareCapture` → `DROP TABLE`/`diff`/safety-Point `rollback` → zero-disconnect multiplexed TLS across `hibernate`/`wake` & `promote` → SQLite WAL `SIGKILL` crash recovery → Proof v3 & `verify:evidence`).  
+> **Demo video (2:55, 1080p narrated):** [Watch `vxpg-demo.mp4` on `vxpg.pages.dev`](https://vxpg.pages.dev/vxpg-demo.mp4) — live Virtax `0.1.20` walkthrough (`doctor` → CoW fork + `WhoIs` + `forkAudit` → two-phase `PrepareCapture` → `DROP TABLE`/`diff`/safety-Point `rollback` → zero-disconnect multiplexed TLS across `hibernate`/`wake` & `promote` → live OS `SIGKILL` SQLite WAL recovery → Proof v4 & `verify:evidence`).  
 > Built for the [Virtax Holiday Hackathon](https://virtax.dev/hackathon/) (21 Dec 2026 – 2 Jan 2027).
 
 ### ⚡ Verify in 60 Seconds (No Cluster Required)
@@ -275,8 +275,8 @@ node dist/cli.js tree
 | `vxpg host-probe <name>` | Exercise `virtax.cluster.Hosted/Call` (`vxpg-host` → `vxpg-guest`) |
 | `vxpg proxy [--port 5432] [--ui-port 7543] [--no-tls] [--passthrough]` | PgBouncer-style multiplexed TLS + SCRAM-SHA-256 proxy + Live Web Lineage UI |
 | `vxpg bench [--runs 3] [--out bench-results.json]` | Run reproducible micro-benchmarks |
-| `vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--worker-mem-cmd "..."]` | Run Proof v3 suite: Exp A (concurrent writers + logical sub + uncommitted txn), Exp B (warm buffers), Exp C (symmetric CoW density), Exp D (`PrepareCapture` A/B), Exp E (TLS continuity) — see [`docs/REPRODUCE.md`](docs/REPRODUCE.md) |
-| `npm run verify:evidence` | Offline verifier checking all 5 Proof v3 experiments, bench medians & byte-for-byte mirrors |
+| `vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--worker-mem-cmd "..."]` | Run Proof v4 suite: Exp A (concurrent writers + logical sub + uncommitted txn), Exp B (warm buffers), Exp C (symmetric CoW density), Exp D (`PrepareCapture` A/B), Exp E (TLS continuity + `CancelRequest`), Exp F (live OS `SIGKILL` recovery) — see [`docs/REPRODUCE.md`](docs/REPRODUCE.md) |
+| `npm run verify:evidence` | Offline verifier checking all 6 Proof v4 experiments, bench medians & byte-for-byte mirrors |
 | `vxpg destroy <name>` | Cleanly remove branch machine, disks, and points |
 
 ---
@@ -289,7 +289,7 @@ cluster/services.snippet.toml      cluster.toml snippet pinned to verified GHCR 
 proto/                             Protobuf definitions (virtax_init.proto, virtax_hosted.proto, vxpg_guest.proto)
 scripts/gen-proto.sh               Reproducible protoc Go gRPC stub generator
 scripts/verify-evidence.mjs        Offline evidence verifier (recomputes all Exp A–E & bench stats + mirror diff)
-docs/                              Raw Proof v3 & benchmark artifacts (Virtax 0.1.20, L3 nested KVM) + REPRODUCE.md
+docs/                              Raw Proof v4 & benchmark artifacts (Virtax 0.1.20, L3 nested KVM) + REPRODUCE.md
 services/
   guest/                           Static Go Virtax Guest Service (protoc stubs, PrepareCapture, forkAudit, Status/Query/Metrics)
   host/                            Static Go Virtax Host Service (protoc stubs, WhoIs, Hosted/Call, /events, /metrics)
@@ -303,7 +303,7 @@ src/
   virtax.ts                        Template, two-phase capture, fork, rollback, ACID promote, hibernate/wake orchestrator
   guest-rpc.ts                     Client helpers for client.machine.service("/vxpg.Guest/*")
   reconcile.ts                     Crash-safe orphan VM/Point & SQLite WAL pending-op reconciler
-  diff.ts / bench.ts / prove.ts    Diff engine, micro-benchmarks, and 5-experiment Proof v3 harness
+  diff.ts / bench.ts / prove.ts    Diff engine, micro-benchmarks, and 6-experiment Proof v4 harness
   doctor.ts / demo.ts / ui.ts      Pre-flight doctor, 7-stage live demo, Live Lineage DAG UI
   cli.ts                           vxpg CLI entrypoint
 test/                              Unit, multiplexed TLS proxy, fake Virtax control plane, and multi-process OS SIGKILL WAL tests
@@ -328,7 +328,7 @@ test/                              Unit, multiplexed TLS proxy, fake Virtax cont
 - `vxpg-guest` static Go Virtax Guest Service (`PrepareCapture`, `CHECKPOINT` + full `forkAudit` hooks, `WhoIs` identity refresh, `Status`/`Query`/`Metrics`) and `vxpg-host` (`Hosted/WhoIs`, `Hosted/Call`, Prometheus metrics)
 - PgBouncer-style multiplexed TLS + SCRAM-SHA-256 PostgreSQL v3 proxy (`src/proxy.ts`, `src/pg-backend.ts`, `src/pg-scram.ts`, `src/tls-cert.ts`) keeping open TLS sessions alive across Hibernate/Wake and Promote
 - Crash-atomic `node:sqlite` WAL intent ledger (`src/store.ts`), `vxpg reconcile`, and multi-process OS `SIGKILL` crash-injection test suite (`test/crash-wal.test.ts`)
-- 5-experiment live Proof v3 harness (`src/prove.ts`), micro-benchmarks (`src/bench.ts`), strict offline verifier (`scripts/verify-evidence.mjs`), Live Lineage UI, docs/tutorial site (`vxpg.pages.dev`), and CI + GHCR publishing
+- 6-experiment live Proof v4 harness (`src/prove.ts`), micro-benchmarks (`src/bench.ts`), strict offline verifier (`scripts/verify-evidence.mjs`), Live Lineage UI, docs/tutorial site (`vxpg.pages.dev`), and CI + GHCR publishing
 
 Third-party dependencies (`virtax`, `vitest`, `typescript`, `tsx`, `google.golang.org/grpc`, `google.golang.org/protobuf`, `github.com/jackc/pgx/v5`, `postgres:17-alpine`) are used under their respective open-source licenses.
 

@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import { createServer as createTcpServer, type Socket } from "node:net";
 import { createServer as createHttpServer, type ServerResponse } from "node:http";
 import { TLSSocket } from "node:tls";
@@ -921,7 +922,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     const completeClientReady = async () => {
       clearTimeout(startupTimer);
       stage = "ready";
-      const secret = Math.floor(Math.random() * 0x7fffffff) || 1;
+      const secret = randomInt(1, 0x7fffffff);
       sessionKey = `${clientId}:${secret}`;
       clientSessions.set(sessionKey, {
         branchName: boundBranch!,
