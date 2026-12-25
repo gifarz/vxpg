@@ -247,6 +247,7 @@ function verifyProof(path) {
   }
 
   // 7. Wire-level TLS+SCRAM traffic shadowing & promote gate (Experiment G)
+  assert(Boolean(data.liveTrafficShadow), `${path}: missing liveTrafficShadow (Experiment G)`);
   if (data.liveTrafficShadow) {
     const g = data.liveTrafficShadow;
     assert(g.allPassed === true, `${path}: liveTrafficShadow.allPassed must be true`);
@@ -270,6 +271,7 @@ function verifyProof(path) {
   }
 
   // 8. Automated O(log N) VirtaX CoW Point regression bisection (Experiment H)
+  assert(Boolean(data.livePointBisect), `${path}: missing livePointBisect (Experiment H)`);
   if (data.livePointBisect) {
     const h = data.livePointBisect;
     assert(h.allPassed === true, `${path}: livePointBisect.allPassed must be true`);

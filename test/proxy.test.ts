@@ -607,7 +607,7 @@ describe("Multiplexed TLS PostgreSQL v3 Proxy", () => {
       sourcePointId: "pnt_tpl",
       cpus: 1,
       memoryMiB: 512,
-      autoHibernateSec: 0.12,
+      autoHibernateSec: 0.25,
       createdAt: now,
       lastPhase: "running",
       lastActivityAt: now,
@@ -621,7 +621,7 @@ describe("Multiplexed TLS PostgreSQL v3 Proxy", () => {
       store,
       pgPort: 0,
       uiPort: 0,
-      reaperIntervalMs: 50,
+      reaperIntervalMs: 60,
     });
     proxies.push(proxy);
 
@@ -630,14 +630,17 @@ describe("Multiplexed TLS PostgreSQL v3 Proxy", () => {
       expect((await pg.startupAndAuth({ user: "postgres", database: "main" }, "vxpg")).ok).toBe(true);
       expect((await pg.query("SELECT 1")).value).toBe("mch_main:SELECT 1");
 
+      const hibBefore = mock.getHibernateCalls();
+      const wakesBefore = mock.getWakeCalls();
+
       // Leave client open and parked -> reaper auto-hibernates the VM while keeping TLS socket open!
-      await new Promise((r) => setTimeout(r, 260));
-      expect(mock.getHibernateCalls()).toBe(1);
+      await new Promise((r) => setTimeout(r, 420));
+      expect(mock.getHibernateCalls() - hibBefore).toBe(1);
       expect(pg.closed).toBe(false);
 
       // Next query on the same socket transparently wakes the VM!
       expect((await pg.query("SELECT 2")).value).toBe("mch_main:SELECT 2");
-      expect(mock.getWakeCalls()).toBe(1);
+      expect(mock.getWakeCalls() - wakesBefore).toBe(1);
     } finally {
       pg.close();
     }

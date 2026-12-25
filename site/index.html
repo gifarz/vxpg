@@ -56,11 +56,11 @@
       <h1 class="heading-1 hero-title">Branch PostgreSQL like Git.<br/>Hibernate to zero.</h1>
       <p class="body-3 hero-sub">Copy on write PostgreSQL 17 databases built natively on Virtax microVMs, Guest lifecycle hooks, Host WhoIs identity verification, and a Wake on Connect wire proxy.</p>
       <div class="hero-actions">
-        <a class="btn btn-primary button-md" href="#demo-video">Watch 2:54 demo</a>
+        <a class="btn btn-primary button-md" href="#demo-video">Watch 2:53 demo</a>
         <a class="btn btn-ghost button-md" href="/tutorial">Start the tutorial</a>
         <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
-      <p class="caption-4 hero-proof">76 of 76 live invariants · 2.83× / 2.79× faster warm first query · 86.3% idle / 47.4% post query RAM saved · 31 of 31 CI unit tests</p>
+      <p class="caption-4 hero-proof">8 live Virtax 0.1.20 proofs · 76 of 76 invariants · TLS shadow gate · O(log N) Point bisect in 4 forks · 50 of 50 CI tests</p>
 
       <div class="showcase" role="region" aria-label="Live Virtax execution preview">
         <div class="showcase-grid">
@@ -167,32 +167,32 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
     <section class="container metric-section reveal" aria-label="Verified benchmark highlights">
       <div class="grid-4">
         <div class="card card-hover">
-          <div class="heading-4 metric-val metric-accent">0 Drops · 4/4</div>
-          <p class="caption-2 metric-label">Open TLS psql sessions survive Hibernate to Wake and Promote plus live CancelRequest in 96 ms</p>
+          <div class="heading-4 metric-val metric-accent">0 Drops · Shadow</div>
+          <p class="caption-2 metric-label">4 of 4 open TLS sessions survive Hibernate, Wake, and Promote (104 ms cancel) plus live TLS wire shadowing</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">9.58×</div>
-          <p class="caption-2 metric-label">Lower median inside hook capture time (366 ms vs 3,505 ms) via two phase PrepareCapture on 150k dirty rows</p>
+          <div class="heading-4 metric-val">4 Forks · #11/16</div>
+          <p class="caption-2 metric-label">Automated O(log N) CoW Point bisection pinpointed silent corruption at Point 11 of 16 in 8.0 s with 0 leaks</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">76 / 76 · 4.21×</div>
-          <p class="caption-2 metric-label">Under load invariants passed (0 failed txns) and 4.21× faster warm first query (0 vs 6,240 disk reads)</p>
+          <div class="heading-4 metric-val">76 / 76 · 3.51×</div>
+          <p class="caption-2 metric-label">Under load invariants passed (0 failed txns), 3.51× faster warm first query (0 reads), and 85% idle RAM saved</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">43 / 43 · 2/2</div>
-          <p class="caption-2 metric-label">CI tests (33 TS, 10 Go) plus 2/2 live VirtaX OS SIGKILL SQLite WAL recoveries with 0 leaked resources</p>
+          <div class="heading-4 metric-val">50 / 50 · 2/2</div>
+          <p class="caption-2 metric-label">CI tests (40 TS, 10 Go) plus 2 of 2 live VirtaX OS SIGKILL SQLite WAL recoveries with 0 leaked resources</p>
         </div>
       </div>
     </section>
 
     <section class="container section section-sep reveal" id="demo-video">
       <div class="section-head">
-        <span class="caption-3 badge badge-accent">Live walkthrough · 2:55</span>
+        <span class="caption-3 badge badge-accent">Live walkthrough · 2:53</span>
         <h2 class="heading-2">Watch vxpg live on Virtax 0.1.20</h2>
         <p class="body-3 section-sub">Narrated 1080p engineering demo covering cluster doctor, copy on write fork with WhoIs and forkAudit cleanup, destructive diff and safety Point rollback, zero DSN promote, Wake on Connect, and offline evidence verification.</p>
       </div>
       <div class="card" style="padding:12px">
-        <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg 2 minute 55 second live Virtax 0.1.20 engineering demo">
+        <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg 2 minute 53 second live Virtax 0.1.20 engineering demo">
           <source src="vxpg-demo.mp4" type="video/mp4" />
           Your browser does not support embedded MP4 playback. <a class="doc-link" href="vxpg-demo.mp4">Download vxpg-demo.mp4</a>.
         </video>
@@ -247,8 +247,8 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
               <path d="M84 124l-36 36 36 36"/>
             </svg>
           </span>
-          <h3 class="title-1" style="margin-bottom:8px">Multiplexed TLS wire proxy</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">PgBouncer style PostgreSQL v3 proxy terminates real TLS (<code class="ic">SSLRequest</code> to <code class="ic">'S'</code>), authenticates via SCRAM SHA 256, parks idle clients at <code class="ic">ReadyForQuery 'I'</code>, and drain gates Hibernate, Wake, and Promote with zero dropped TCP sessions.</p>
+          <h3 class="title-1" style="margin-bottom:8px">Multiplexed TLS proxy, shadow gate &amp; bisect</h3>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Terminates TLS (<code class="ic">SSLRequest</code> to <code class="ic">'S'</code>) and SCRAM SHA 256, keeps sessions alive across Hibernate and Promote, shadows live decrypted SQL onto CoW forks (<code class="ic">--shadow-gate</code>), and bisects regressions across Points in O(log N) forks.</p>
         </article>
       </div>
     </section>
@@ -312,35 +312,47 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
         <div class="grid-3">
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">8 concurrent writers · 212.7 MiB</div>
-            <div class="title-1" style="margin-bottom:8px">76/76 pass · 3.43× faster</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">906 committed double entry transfers with 0 failures (max gap 2,016 ms) plus live proven backend termination, slot drop, logical subscription disable, and uncommitted txn isolation. Median fork 10,601 ms vs 30,056 ms for <code class="ic">pg_dump</code> and <code class="ic">pg_restore</code> (3.43× median per trial, 2.84× ratio of medians, range 1.46× to 6.77×).</p>
+            <div class="title-1" style="margin-bottom:8px">76/76 pass · 2.26× faster</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">1,245 committed transfers with 0 failures (max gap 1,983 ms) plus live proven backend termination, slot drop, logical subscription disable, and uncommitted txn isolation. Median fork 13,904 ms vs 27,799 ms for <code class="ic">pg_dump</code> and <code class="ic">pg_restore</code> (2.26× median per trial, 2.00× ratio of medians, range 0.97× to 2.44×).</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Warm shared buffers</div>
-            <div class="title-1" style="margin-bottom:8px">0 vs 6,240 disk reads · 4.21×</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Across 6 alternating pairs, warm forks answered first queries in 1,932.76 ms vs 8,000.83 ms cold (4.21× median per pair, 4.14× ratio of medians, 20,010 cache hits). Repeat queries converge once cached (37.15 ms warm vs 45.90 ms cold); the gain is first query only.</p>
+            <div class="title-1" style="margin-bottom:8px">0 vs 6,239 disk reads · 3.51×</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Across 6 alternating pairs, warm forks answered first queries in 1,851.72 ms vs 6,241.53 ms cold (3.51× median per pair, 3.37× ratio of medians, 20,016 cache hits). Repeat queries converge once cached (32.95 ms warm vs 30.92 ms cold); the gain is first query only.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">12 branches · symmetric scan</div>
-            <div class="title-1" style="margin-bottom:8px">82.0% idle · 42.9% post query</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Idle CoW forks added 304.73 MiB vs 1,691.19 MiB. After all 12 branches on both sides ran the identical full table scan, CoW added 1,342.11 MiB vs 2,348.49 MiB (42.9% lower RAM).</p>
+            <div class="title-1" style="margin-bottom:8px">85.0% idle · 45.6% post query</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Idle CoW forks added 282.21 MiB vs 1,877.48 MiB. After all 12 branches on both sides ran the identical full table scan, CoW added 1,357.95 MiB vs 2,496.20 MiB (45.6% lower RAM).</p>
           </div>
         </div>
         <div class="grid-3" style="margin-top:16px">
           <div class="card-inner">
-            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Two phase PrepareCapture A/B · 150k rows</div>
-            <div class="title-1" style="margin-bottom:8px">366 ms vs 3,505 ms hook (9.58×)</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Single phase saturated the 3,500 ms hook budget on every trial (3,504 to 3,525 ms). Pre flushing dirty buffers via <code class="ic">/vxpg.Guest/PrepareCapture</code> outside the 5s cap slashed median <code class="ic">HOOK_BEFORE_CAPTURE</code> by 89.6%.</p>
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Two phase PrepareCapture · 150k rows</div>
+            <div class="title-1" style="margin-bottom:8px">106 ms best · 2,395 ms median</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Single phase saturated the 3,500 ms hook budget on every trial (3,502 to 3,523 ms). Pre flushing dirty buffers via <code class="ic">/vxpg.Guest/PrepareCapture</code> dropped inside hook time to 106 ms on pair 2 (33.09× lower; 2,395 ms vs 3,507 ms median under L3 I/O contention).</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Multiplexed TLS + CancelRequest</div>
-            <div class="title-1" style="margin-bottom:8px">4/4 survived · 96 ms cancel</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Four persistent <code class="ic">sslmode=require</code> sessions stayed open across Hibernate (5,680 ms) to Wake (6,063 ms) and zero DSN Promote (163 ms query on new primary) with 0 drops, plus live Ctrl+C <code class="ic">CancelRequest</code> in 96 ms.</p>
+            <div class="title-1" style="margin-bottom:8px">4/4 survived · 104 ms cancel</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Four persistent <code class="ic">sslmode=require</code> sessions stayed open across Hibernate (10,969 ms) to Wake (3,221 ms) and zero DSN Promote (184 ms query on new primary) with 0 drops, plus live Ctrl+C <code class="ic">CancelRequest</code> in 104 ms.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Live cluster OS SIGKILL recovery</div>
             <div class="title-1" style="margin-bottom:8px">2/2 clean · 0 leaked resources</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Real <code class="ic">kill -9</code> mid fork after <code class="ic">disk.copy</code> (47 ms reconcile) and after <code class="ic">machine.create</code> (321 ms reconcile) on live VirtaX 0.1.20: SQLite WAL integrity ok and every orphaned machine, disk, and point deleted.</p>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Real <code class="ic">kill -9</code> mid fork after <code class="ic">disk.copy</code> (50 ms reconcile) and after <code class="ic">machine.create</code> (251 ms reconcile) on live VirtaX 0.1.20: SQLite WAL integrity ok and every orphaned machine, disk, and point deleted.</p>
+          </div>
+        </div>
+        <div class="grid-2" style="margin-top:16px">
+          <div class="card-inner">
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp G · Live TLS + SCRAM wire shadowing &amp; gate</div>
+            <div class="title-1" style="margin-bottom:8px">64 queries safe · broken migration blocked</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Four concurrent <code class="ic">sslmode=require</code> clients replayed 64 decrypted SQL queries onto a safe indexed candidate (0 error or checksum divergences, gate PASS), then caught 10 <code class="ic">SQLSTATE 42703</code> errors and 10 silent <code class="ic">DataRow</code> SHA 256 divergences on a broken candidate, automatically blocking promote with primary untouched.</p>
+          </div>
+          <div class="card-inner">
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp H · Automated O(log N) CoW Point bisection</div>
+            <div class="title-1" style="margin-bottom:8px">Point #11 of 16 in strictly 4 CoW forks</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Binary search over 16 chronological VirtaX Points tested indices 7, 11, 9, and 10 in 8,011 ms total (1.68 to 1.87 s per ephemeral fork), pinpointing hidden ledger corruption at Point 11 (<code class="ic">pnt_8f65ccef</code>) with 0 leaked VMs.</p>
           </div>
         </div>
       </div>
@@ -415,7 +427,7 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
         </details>
         <details class="faq-item">
           <summary class="title-2">What happens if CHECKPOINT exceeds the 5 second hook timeout?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">By default vxpg runs a two phase capture: it calls <code class="ic">/vxpg.Guest/PrepareCapture</code> over <code class="ic">client.machine.service</code> outside Virtax's 5s hook cap to flush bulk dirty pages first, then <code class="ic">HOOK_BEFORE_CAPTURE</code> only flushes tiny delta WAL (225 ms vs 3,506 ms on 150k dirty rows, 15.58× lower). Single phase remains as fallback.</p>
+          <p class="faq-body body-6">By default vxpg runs a two phase capture: it calls <code class="ic">/vxpg.Guest/PrepareCapture</code> over <code class="ic">client.machine.service</code> outside Virtax's 5s hook cap to flush bulk dirty pages first, then <code class="ic">HOOK_BEFORE_CAPTURE</code> only flushes tiny delta WAL (106 ms best and 2,395 ms median vs 3,507 ms single phase on 150k dirty rows; all trials within the 5s cap). Single phase remains as fallback.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">Does vxpg work on a single server Virtax cluster?<span class="faq-plus">+</span></summary>
