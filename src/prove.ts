@@ -190,7 +190,7 @@ async function psqlQueryExplainBuffers(
 }
 
 interface WriterPool {
-  stop(): Promise<{ committed: number; failed: number; maxCommitMs: number }>;
+  stop(): Promise<{ committed: number; failed: number; maxCommitMs: number; sampleErrors: string[] }>;
   waitForProgress(minCommitted: number, timeoutMs?: number): Promise<void>;
 }
 
@@ -199,59 +199,129 @@ function startConcurrentWriters(dsn: string, writerCount: number, maxId: number)
   let committed = 0;
   let failed = 0;
   let maxCommitMs = 0;
+  const sampleErrors: string[] = [];
   const procs: ChildProcess[] = [];
 
-  const scriptFor = (wid: number): string => {
-    const safeDsn = dsn.replace(/'/g, "'\\''");
-    return `
-      i=0
-      while [ ! -f /tmp/vxpg-stop-writers-${process.pid} ]; do
-        i=$((i + 1))
-        a=$(( ((i * 7919 + ${wid} * 104729) % ${maxId}) + 1 ))
-        b=$(( ((i * 1299709 + ${wid} * 31337) % ${maxId}) + 1 ))
-        if [ "$a" -eq "$b" ]; then b=$(( (b % ${maxId}) + 1 )); fi
-        if [ "$a" -gt "$b" ]; then t="$a"; a="$b"; b="$t"; fi
-        t0=$(date +%s%3N)
-        if psql '${safeDsn}' -v ON_ERROR_STOP=1 -q -c "BEGIN; SELECT id FROM accounts WHERE id IN ($a, $b) ORDER BY id FOR UPDATE; UPDATE accounts SET balance = balance - 1 WHERE id = $a; UPDATE accounts SET balance = balance + 1 WHERE id = $b; INSERT INTO transfers (from_id, to_id, amount, writer_id) VALUES ($a, $b, 1, ${wid}) RETURNING id; INSERT INTO transfer_audit (transfer_id, amount) SELECT currval(pg_get_serial_sequence('transfers','id')), 1; COMMIT;" >/dev/null 2>&1; then
-          t1=$(date +%s%3N)
-          echo "OK:$((t1 - t0))"
-        else
-          if [ -f /tmp/vxpg-stop-writers-${process.pid} ]; then break; fi
-          echo "ERR"
-        fi
-      done
-    `;
-  };
-
-  const stopFile = `/tmp/vxpg-stop-writers-${process.pid}`;
-  void execFileAsync("rm", ["-f", stopFile]).catch(() => undefined);
-
-  const donePromises = Array.from({ length: writerCount }, (_, idx) => {
-    return new Promise<void>((resolve) => {
-      const child = spawn("bash", ["-lc", scriptFor(idx + 1)], { stdio: ["ignore", "pipe", "ignore"] });
-      procs.push(child);
-      let rem = "";
-      child.stdout.on("data", (buf: Buffer) => {
-        rem += buf.toString("utf8");
-        const lines = rem.split("\n");
-        rem = lines.pop() ?? "";
-        for (const line of lines) {
-          if (line.startsWith("OK:")) {
-            committed++;
-            const ms = Number(line.slice(3));
-            if (Number.isFinite(ms) && ms > maxCommitMs) maxCommitMs = ms;
-          } else if (line.trim() === "ERR" && !stopRequested) {
-            failed++;
-          }
-        }
-      });
-      child.on("close", () => resolve());
-      child.on("error", () => resolve());
+  const writerTasks = Array.from({ length: writerCount }, (_, idx) => {
+    const wid = idx + 1;
+    const child = spawn("psql", [dsn, "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=0"], {
+      stdio: ["pipe", "pipe", "pipe"],
     });
+    procs.push(child);
+
+    let outBuf = "";
+    let errBuf = "";
+    let waitingResolve: (() => void) | null = null;
+    let processClosed = false;
+
+    const notifyWaiter = () => {
+      if (waitingResolve) {
+        const fn = waitingResolve;
+        waitingResolve = null;
+        fn();
+      }
+    };
+
+    child.stdout.on("data", (buf: Buffer) => {
+      outBuf += buf.toString("utf8");
+      if (outBuf.includes("VXPG_TX_DONE")) {
+        outBuf = "";
+        notifyWaiter();
+      }
+    });
+    child.stderr.on("data", (buf: Buffer) => {
+      errBuf += buf.toString("utf8");
+    });
+    child.on("close", () => {
+      processClosed = true;
+      notifyWaiter();
+    });
+    child.on("error", (err) => {
+      errBuf += err.message;
+      processClosed = true;
+      notifyWaiter();
+    });
+
+    return (async () => {
+      let i = 0;
+      while (!stopRequested && !processClosed) {
+        i++;
+        let a = ((i * 7919 + wid * 104729) % maxId) + 1;
+        let b = ((i * 1299709 + wid * 31337) % maxId) + 1;
+        if (a === b) b = (b % maxId) + 1;
+        if (a > b) {
+          const t = a;
+          a = b;
+          b = t;
+        }
+        outBuf = "";
+        errBuf = "";
+        const t0 = Date.now();
+        const done = new Promise<void>((resolve) => {
+          waitingResolve = resolve;
+        });
+        const sql =
+          `BEGIN;\n` +
+          `SELECT id FROM accounts WHERE id IN (${a}, ${b}) ORDER BY id FOR UPDATE;\n` +
+          `UPDATE accounts SET balance = balance - 1 WHERE id = ${a};\n` +
+          `UPDATE accounts SET balance = balance + 1 WHERE id = ${b};\n` +
+          `INSERT INTO transfers (from_id, to_id, amount, writer_id) VALUES (${a}, ${b}, 1, ${wid});\n` +
+          `INSERT INTO transfer_audit (transfer_id, amount) SELECT currval(pg_get_serial_sequence('transfers','id')), 1;\n` +
+          `COMMIT;\n` +
+          `SELECT 'VXPG_TX_DONE';\n`;
+        try {
+          child.stdin.write(sql);
+        } catch (err) {
+          if (!stopRequested) {
+            failed++;
+            if (sampleErrors.length < 5) sampleErrors.push(err instanceof Error ? err.message : String(err));
+          }
+          break;
+        }
+
+        const timedOut = await Promise.race([
+          done.then(() => false),
+          new Promise<boolean>((r) => setTimeout(() => r(true), 25_000)),
+        ]);
+
+        const dt = Date.now() - t0;
+        const cleanErr = errBuf.trim().replace(/\s+/g, " ").slice(0, 160);
+        if (timedOut || processClosed || /ERROR:|FATAL:/i.test(cleanErr)) {
+          if (!stopRequested) {
+            failed++;
+            if (sampleErrors.length < 5) {
+              sampleErrors.push(timedOut ? `timeout after ${dt}ms` : cleanErr || "psql connection closed");
+            }
+          }
+          if (!processClosed) {
+            try {
+              child.stdin.write("ROLLBACK;\n");
+            } catch {
+              break;
+            }
+          }
+          if (timedOut || processClosed) break;
+        } else {
+          committed++;
+          if (dt > maxCommitMs) maxCommitMs = dt;
+        }
+        if (!stopRequested) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+      }
+      if (!processClosed) {
+        try {
+          child.stdin.write("\\q\n");
+          child.stdin.end();
+        } catch {
+          // ignore
+        }
+      }
+    })();
   });
 
   return {
-    async waitForProgress(minCommitted: number, timeoutMs = 15_000) {
+    async waitForProgress(minCommitted: number, timeoutMs = 20_000) {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         if (committed >= minCommitted) return;
@@ -261,16 +331,14 @@ function startConcurrentWriters(dsn: string, writerCount: number, maxId: number)
     },
     async stop() {
       stopRequested = true;
-      await execFileAsync("touch", [stopFile]).catch(() => undefined);
       await Promise.race([
-        Promise.all(donePromises),
-        new Promise<void>((r) => setTimeout(r, 4_000)),
+        Promise.all(writerTasks),
+        new Promise<void>((r) => setTimeout(r, 3_000)),
       ]);
       for (const p of procs) {
         if (!p.killed) p.kill("SIGTERM");
       }
-      await execFileAsync("rm", ["-f", stopFile]).catch(() => undefined);
-      return { committed, failed, maxCommitMs };
+      return { committed, failed, maxCommitMs, sampleErrors };
     },
   };
 }
@@ -345,19 +413,19 @@ export async function runWorkloadProof(
   const restoreName = `prove-restore-${stamp}`;
 
   const mainVm = await createPostgresVM(client, mainName, baseImg.disk, netId, guestEnabled, {
-    cpus: 1,
+    cpus: 2,
     memoryMiB: 1024,
     sharedBuffers: "256MB",
     maxConnections: 64,
   });
   const restoreVm = await createPostgresVM(client, restoreName, baseImg.disk, netId, guestEnabled, {
-    cpus: 1,
+    cpus: 2,
     memoryMiB: 1024,
     sharedBuffers: "256MB",
     maxConnections: 64,
   });
 
-  const registerTempBranch = (name: string, m: OciMachine, memoryMiB: number) => {
+  const registerTempBranch = (name: string, m: OciMachine, memoryMiB: number, cpus = 1) => {
     const now = new Date().toISOString();
     const rec: BranchRecord = {
       name,
@@ -365,7 +433,7 @@ export async function runWorkloadProof(
       networkId: netId,
       parentBranch: null,
       sourcePointId: null,
-      cpus: 1,
+      cpus,
       memoryMiB,
       autoHibernateSec: 0,
       createdAt: now,
@@ -377,8 +445,8 @@ export async function runWorkloadProof(
     store.upsertBranch(rec);
   };
 
-  registerTempBranch(mainName, mainVm, 1024);
-  registerTempBranch(restoreName, restoreVm, 1024);
+  registerTempBranch(mainName, mainVm, 1024, 2);
+  registerTempBranch(restoreName, restoreVm, 1024, 2);
 
   const proxy = await startProxy({
     client,
@@ -464,7 +532,7 @@ export async function runWorkloadProof(
       let postStart = "";
       let forkStart = "";
       let forkAudit: ForkAudit | null | undefined;
-      let writerStats = { committed: 0, failed: 0, maxCommitMs: 0 };
+      let writerStats = { committed: 0, failed: 0, maxCommitMs: 0, sampleErrors: [] as string[] };
 
       try {
         const tf0 = Date.now();
@@ -579,6 +647,9 @@ export async function runWorkloadProof(
 
         const invariantsPassed = invariants.filter((inv) => inv.ok).length;
         const speedupVsDumpRestore = round(dumpRestoreMs / Math.max(1, totalForkReadyMs), 2);
+        if (writerStats.sampleErrors.length > 0) {
+          console.log(`     sample writer errors: ${writerStats.sampleErrors.join(" | ")}`);
+        }
         console.log(
           `  -> trial ${t}: fork=${totalForkReadyMs}ms (cap=${captureMs}ms), pg_dump/restore=${dumpRestoreMs}ms (${speedupVsDumpRestore}x), invariants=${invariantsPassed}/${invariants.length}, txns=${writerStats.committed} (fail=${writerStats.failed})`,
         );

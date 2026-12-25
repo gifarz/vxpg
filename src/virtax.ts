@@ -122,7 +122,7 @@ export async function waitForPostgresReady(
     } catch (err) {
       lastErr = err instanceof Error ? err.message : String(err);
     }
-    await new Promise((r) => setTimeout(r, 600));
+    await new Promise((r) => setTimeout(r, 250));
   }
   throw new Error(`Timed out waiting for Postgres on ${machineId}: ${lastErr}`);
 }

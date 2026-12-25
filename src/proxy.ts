@@ -19,6 +19,7 @@ import {
   runBranchSQL,
   syncBranchPhase,
   wakeBranch,
+  withTransientRetry,
 } from "./virtax.js";
 import { renderDashboardHtml } from "./ui.js";
 import type { ProxyEvent } from "./types.js";
@@ -212,7 +213,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         });
 
         try {
-          const tunnel = await client.machine.tunnel(freshBranch.machineId as MachineId, 5432);
+          const tunnel = await withTransientRetry(
+            () => client.machine.tunnel(freshBranch.machineId as MachineId, 5432),
+            { attempts: 4, baseDelayMs: 200 },
+          );
           tunnelRef = tunnel;
 
           const rewrittenParams = { ...inspected.params, database: route.database };
