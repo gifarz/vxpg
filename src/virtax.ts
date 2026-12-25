@@ -689,6 +689,7 @@ export async function promoteBranch(
   const promoted: BranchRecord = {
     ...source,
     name: targetName,
+    parentBranch: source.parentBranch === targetName ? (archivedOldAs ?? null) : source.parentBranch,
     promotedFrom: sourceName,
     previousMachineId: oldTarget?.machineId,
     lastPhase: "running",

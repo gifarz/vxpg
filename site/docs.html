@@ -172,18 +172,18 @@
 
         <section class="doc-section" id="benchmarks" data-doc-section>
           <h2 class="heading-4">Benchmarks &amp; raw artifact</h2>
-          <p class="body-3">All published metrics come from <a class="doc-link" href="bench-results.json"><code class="ic">bench-results-virtax-0.1.20-l3.json</code></a> and <a class="doc-link" href="proof-results.json"><code class="ic">proof-virtax-0.1.20.json</code></a> on Virtax <code class="ic">0.1.20</code> (build <code class="ic">d9ad17fef3331ffd</code>, rules <code class="ic">9</code>, commit <code class="ic">27ef190</code>, GHCR tag <code class="ic">82df208</code>), single node Ubuntu 24.04.5 LTS running kernel <code class="ic">6.17.0-42-generic</code> inside third level nested KVM (<code class="ic">n=3</code> on every micro benchmark, cached OCI image boot excluding registry pull). Run <code class="ic">npm run verify:evidence</code> to verify both artifacts offline.</p>
+          <p class="body-3">All published metrics come directly from runtime recorded artifacts <a class="doc-link" href="bench-results.json"><code class="ic">bench-results-virtax-0.1.20-l3.json</code></a> and <a class="doc-link" href="proof-results.json"><code class="ic">proof-virtax-0.1.20.json</code></a> on Virtax <code class="ic">0.1.20</code> (build <code class="ic">d9ad17fef3331ffd</code>, rules <code class="ic">9</code>, commit <code class="ic">6355a6c</code>, GHCR tag <code class="ic">7e4e53d</code>), single node Ubuntu 24.04.5 LTS running kernel <code class="ic">6.17.0-42-generic</code> inside third level nested KVM (<code class="ic">n=3</code> on every micro benchmark, cached OCI image boot excluding registry pull). Run <code class="ic">npm run verify:evidence</code> to recompute every aggregate and assert byte for byte mirror equality offline.</p>
           <ul>
-            <li>Cold OCI Postgres boot: <strong>12,576 ms</strong> median</li>
-            <li>Warm pinned template boot: <strong>1,765 ms</strong> median (7.1× speedup)</li>
-            <li>Point capture with <code class="ic">CHECKPOINT</code>: <strong>427 ms</strong> median</li>
-            <li>Live branch fork to ready: <strong>2,005 ms</strong> median</li>
-            <li>Hibernate with <code class="ic">CHECKPOINT</code>: <strong>897 ms</strong> median</li>
-            <li>API Wake to running: <strong>1,410 ms</strong> median</li>
-            <li>End to end Wake on Connect (<code class="ic">psql SELECT 1</code>): <strong>1,631 ms</strong> median</li>
-            <li>Under load fork proof (144.5 MiB DB, 8 pooled writers, 4 trials): <strong>48 / 48 invariants</strong>, 3,383 committed, 0 failed, 11,819 ms vs 16,985 ms <code class="ic">pg_dump</code> restore (1.52×)</li>
-            <li>Warm <code class="ic">shared_buffers</code> (6 alternating pairs): <strong>2,153.79 ms</strong> (0 reads, 20,014 hits) vs 5,939.18 ms (5,825 reads) — 2.78× faster first query</li>
-            <li>12 branch CoW RAM density: <strong>+282.42 MiB</strong> (23.54 MiB each) vs +2,620.60 MiB independent (<strong>89.2% lower RAM</strong>)</li>
+            <li>Cold OCI Postgres boot: <strong>11,200 ms</strong> median</li>
+            <li>Warm pinned template boot: <strong>1,479 ms</strong> median (7.6× speedup)</li>
+            <li>Point capture with <code class="ic">CHECKPOINT</code>: <strong>1,057 ms</strong> median</li>
+            <li>Idle template branch fork to ready: <strong>1,333 ms</strong> median</li>
+            <li>Hibernate with <code class="ic">CHECKPOINT</code>: <strong>1,347 ms</strong> median</li>
+            <li>API Wake to running: <strong>1,186 ms</strong> median</li>
+            <li>End to end Wake on Connect (<code class="ic">psql SELECT 1</code>): <strong>1,215 ms</strong> median</li>
+            <li>Under load fork proof (212.8 MiB DB, 450k accounts, 8 pooled writers, 4 trials): <strong>56 / 56 invariants</strong>, 3,930 committed, 0 failed, proven <code class="ic">terminatedBackends: 1</code> and <code class="ic">droppedReplicationSlots: 1</code> every trial, 13,429 ms vs 23,516 ms <code class="ic">pg_dump</code> restore (1.64× median per trial, 1.75× ratio of medians, range 0.91× to 2.05×)</li>
+            <li>Warm <code class="ic">shared_buffers</code> (6 alternating pairs): <strong>2,930.65 ms</strong> (0 reads, 20,048 hits) vs 6,545.47 ms (6,257 reads) — 2.17× faster first query</li>
+            <li>12 branch CoW RAM density (symmetric full table scan, 12/12 verified both sides): idle <strong>+247.98 vs +1,909.92 MiB (87.0% lower RAM)</strong>; post query <strong>+1,342.96 vs +2,516.46 MiB (46.6% lower RAM)</strong></li>
           </ul>
         </section>
 

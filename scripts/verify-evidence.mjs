@@ -12,6 +12,11 @@ function median(values) {
   return s.length % 2 === 0 ? (s[mid - 1] + s[mid]) / 2 : s[mid];
 }
 
+function round(v, digits = 2) {
+  const f = 10 ** digits;
+  return Math.round(v * f) / f;
+}
+
 function assert(cond, msg) {
   if (!cond) {
     console.error(`[FAIL] ${msg}`);
@@ -21,9 +26,14 @@ function assert(cond, msg) {
 
 function verifyBench(path) {
   assert(existsSync(path), `${path}: required benchmark artifact is missing`);
-  if (!existsSync(path)) return;
+  if (!existsSync(path)) return "";
   const raw = readFileSync(path, "utf8");
   const data = JSON.parse(raw);
+  assert(typeof data.commit === "string" && data.commit.length >= 7, `${path}: missing runtime commit provenance`);
+  assert(
+    typeof data.serviceImagesTag === "string" && data.serviceImagesTag.length >= 7,
+    `${path}: missing runtime serviceImagesTag provenance`,
+  );
   assert(Array.isArray(data.metrics) && data.metrics.length >= 6, `${path}: expected >= 6 metrics`);
   for (const m of data.metrics) {
     assert(Array.isArray(m.runsMs) && m.runsMs.length >= 3, `${path} [${m.label}]: expected n>=3, got ${m.runsMs?.length}`);
@@ -34,54 +44,143 @@ function verifyBench(path) {
     assert(m.minMs === expectedMin, `${path} [${m.label}]: min ${m.minMs} != ${expectedMin}`);
     assert(m.maxMs === expectedMax, `${path} [${m.label}]: max ${m.maxMs} != ${expectedMax}`);
   }
-  console.log(`[OK]   ${path} (${data.metrics.length} metrics, n>=3 verified, sha256=${sha256(raw)})`);
+  console.log(`[OK]   ${path} (${data.metrics.length} metrics, n>=3, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`);
+  return raw;
 }
 
 function verifyProof(path) {
   assert(existsSync(path), `${path}: required proof artifact is missing`);
-  if (!existsSync(path)) return;
+  if (!existsSync(path)) return "";
   const raw = readFileSync(path, "utf8");
   const data = JSON.parse(raw);
 
-  // 1. Concurrent writer fork invariants
+  assert(typeof data.commit === "string" && data.commit.length >= 7, `${path}: missing runtime commit provenance`);
+  assert(
+    typeof data.serviceImagesTag === "string" && data.serviceImagesTag.length >= 7,
+    `${path}: missing runtime serviceImagesTag provenance`,
+  );
+
+  // 1. Concurrent writer fork invariants & recomputed aggregates
   const cwf = data.concurrentWriterFork;
   assert(cwf && Array.isArray(cwf.trials) && cwf.trials.length >= 1, `${path}: missing concurrentWriterFork.trials`);
   let totalPassed = 0;
   let totalChecks = 0;
+  let totalCommitted = 0;
+  let totalFailed = 0;
   for (const t of cwf.trials) {
     assert(t.failedTxns === 0, `${path} trial ${t.trial}: failedTxns=${t.failedTxns}`);
     assert(t.committedTxns > 0, `${path} trial ${t.trial}: committedTxns must be > 0`);
     assert(t.parentPostmasterStart === t.forkPostmasterStart, `${path} trial ${t.trial}: postmaster start mismatch`);
     assert(t.parentMachineId !== t.forkMachineId, `${path} trial ${t.trial}: fork machineId matches parent`);
+    assert(
+      t.forkAudit && t.forkAudit.whoIsVerified && !t.forkAudit.inRecovery && t.forkAudit.writeProbeOk,
+      `${path} trial ${t.trial}: forkAudit unhealthy`,
+    );
+    assert(
+      t.forkAudit && t.forkAudit.terminatedBackends >= 1,
+      `${path} trial ${t.trial}: expected terminatedBackends >= 1, got ${t.forkAudit?.terminatedBackends}`,
+    );
+    assert(
+      t.forkAudit && t.forkAudit.droppedReplicationSlots >= 1,
+      `${path} trial ${t.trial}: expected droppedReplicationSlots >= 1, got ${t.forkAudit?.droppedReplicationSlots}`,
+    );
+    assert(
+      !t.forkAudit?.auditErrors || t.forkAudit.auditErrors.length === 0,
+      `${path} trial ${t.trial}: unexpected forkAudit errors: ${JSON.stringify(t.forkAudit?.auditErrors)}`,
+    );
+    const expectedTrialSpeedup = round(t.dumpRestoreMs / Math.max(1, t.totalForkReadyMs), 2);
+    assert(
+      t.speedupVsDumpRestore === expectedTrialSpeedup,
+      `${path} trial ${t.trial}: speedup ${t.speedupVsDumpRestore} != ${expectedTrialSpeedup}`,
+    );
     const p = t.invariants.filter((i) => i.ok).length;
     assert(p === t.invariants.length, `${path} trial ${t.trial}: ${p}/${t.invariants.length} invariants passed`);
     totalPassed += p;
     totalChecks += t.invariants.length;
+    totalCommitted += t.committedTxns;
+    totalFailed += t.failedTxns;
   }
   assert(cwf.passedChecks === totalPassed && cwf.totalChecks === totalChecks, `${path}: aggregate invariant count mismatch`);
-  const expectedForkMed = Math.round(median(cwf.trials.map((t) => t.totalForkReadyMs)));
-  assert(cwf.medianForkReadyMs === expectedForkMed, `${path}: medianForkReadyMs mismatch`);
+  assert(cwf.totalCommittedTxns === totalCommitted, `${path}: totalCommittedTxns mismatch`);
+  assert(cwf.totalFailedTxns === totalFailed, `${path}: totalFailedTxns mismatch`);
 
-  // 2. Warm shared_buffers continuity
+  const expectedForkMed = Math.round(median(cwf.trials.map((t) => t.totalForkReadyMs)));
+  const expectedDumpMed = Math.round(median(cwf.trials.map((t) => t.dumpRestoreMs)));
+  const speedups = cwf.trials.map((t) => t.speedupVsDumpRestore);
+  const expectedMedSpeedup = round(median(speedups), 2);
+  const expectedRatioOfMedians = round(expectedDumpMed / Math.max(1, expectedForkMed), 2);
+  const expectedMinSpeedup = round(Math.min(...speedups), 2);
+  const expectedMaxSpeedup = round(Math.max(...speedups), 2);
+  const expectedMaxCommit = Math.max(...cwf.trials.map((t) => t.maxWriterCommitMs));
+
+  assert(cwf.medianForkReadyMs === expectedForkMed, `${path}: medianForkReadyMs ${cwf.medianForkReadyMs} != ${expectedForkMed}`);
+  assert(cwf.medianDumpRestoreMs === expectedDumpMed, `${path}: medianDumpRestoreMs ${cwf.medianDumpRestoreMs} != ${expectedDumpMed}`);
+  assert(cwf.medianSpeedupVsDumpRestore === expectedMedSpeedup, `${path}: medianSpeedupVsDumpRestore mismatch`);
+  assert(cwf.ratioOfMedians === expectedRatioOfMedians, `${path}: ratioOfMedians ${cwf.ratioOfMedians} != ${expectedRatioOfMedians}`);
+  assert(cwf.minSpeedupVsDumpRestore === expectedMinSpeedup, `${path}: minSpeedupVsDumpRestore mismatch`);
+  assert(cwf.maxSpeedupVsDumpRestore === expectedMaxSpeedup, `${path}: maxSpeedupVsDumpRestore mismatch`);
+  assert(cwf.maxWriterCommitMs === expectedMaxCommit, `${path}: maxWriterCommitMs mismatch`);
+
+  // 2. Warm shared_buffers continuity (recomputed medians)
   const wsb = data.warmSharedBuffers;
   assert(wsb && Array.isArray(wsb.pairs) && wsb.pairs.length >= 2, `${path}: missing warmSharedBuffers.pairs`);
+  const expectedWarmMed = round(median(wsb.pairs.map((p) => p.warmFirstQueryMs)), 2);
+  const expectedColdMed = round(median(wsb.pairs.map((p) => p.coldFirstQueryMs)), 2);
+  const expectedWsbSpeedup = round(median(wsb.pairs.map((p) => p.firstQuerySpeedup)), 2);
+  const expectedWarmReads = Math.round(median(wsb.pairs.map((p) => p.warmSharedReadBlocks)));
+  const expectedColdReads = Math.round(median(wsb.pairs.map((p) => p.coldSharedReadBlocks)));
+  assert(wsb.medianWarmFirstMs === expectedWarmMed, `${path}: medianWarmFirstMs mismatch`);
+  assert(wsb.medianColdFirstMs === expectedColdMed, `${path}: medianColdFirstMs mismatch`);
+  assert(wsb.medianFirstQuerySpeedup === expectedWsbSpeedup, `${path}: medianFirstQuerySpeedup mismatch`);
+  assert(wsb.medianWarmSharedReadBlocks === expectedWarmReads, `${path}: medianWarmSharedReadBlocks mismatch`);
+  assert(wsb.medianColdSharedReadBlocks === expectedColdReads, `${path}: medianColdSharedReadBlocks mismatch`);
   assert(wsb.medianWarmSharedReadBlocks < wsb.medianColdSharedReadBlocks, `${path}: expected fewer warm shared reads`);
   assert(wsb.medianFirstQuerySpeedup > 1, `${path}: expected warm first-query speedup > 1`);
 
-  // 3. CoW memory density
+  // 3. CoW memory density (symmetric idle + post-query verification)
+  assert(Boolean(data.cowMemoryDensity), `${path}: missing cowMemoryDensity`);
   if (data.cowMemoryDensity) {
     const d = data.cowMemoryDensity;
-    assert(d.cowAddedMiB < d.independentAddedMiB, `${path}: CoW memory must be lower than independent`);
-    assert(d.memorySavingsPct > 50, `${path}: expected >50% memory savings, got ${d.memorySavingsPct}%`);
+    assert(
+      d.queryVerifiedBranches?.cow === d.branchCount && d.queryVerifiedBranches?.independent === d.branchCount,
+      `${path}: symmetric query verification mismatch (${JSON.stringify(d.queryVerifiedBranches)})`,
+    );
+    const expectedIdleCow = round(Math.max(0.1, d.cowAfterIdleMiB - d.cowBaselineMiB), 2);
+    const expectedIdleInd = round(Math.max(0.1, d.independentAfterIdleMiB - d.independentBaselineMiB), 2);
+    const expectedIdlePct = round((1 - expectedIdleCow / expectedIdleInd) * 100, 1);
+    const expectedQueryCow = round(Math.max(0.1, d.cowAfterMiB - d.cowBaselineMiB), 2);
+    const expectedQueryInd = round(Math.max(0.1, d.independentAfterMiB - d.independentBaselineMiB), 2);
+    const expectedQueryPct = round((1 - expectedQueryCow / expectedQueryInd) * 100, 1);
+    assert(d.cowIdleAddedMiB === expectedIdleCow, `${path}: cowIdleAddedMiB mismatch`);
+    assert(d.independentIdleAddedMiB === expectedIdleInd, `${path}: independentIdleAddedMiB mismatch`);
+    assert(d.idleMemorySavingsPct === expectedIdlePct, `${path}: idleMemorySavingsPct mismatch`);
+    assert(d.cowAddedMiB === expectedQueryCow, `${path}: cowAddedMiB mismatch`);
+    assert(d.independentAddedMiB === expectedQueryInd, `${path}: independentAddedMiB mismatch`);
+    assert(d.memorySavingsPct === expectedQueryPct, `${path}: memorySavingsPct mismatch`);
+    assert(d.cowAddedMiB < d.independentAddedMiB, `${path}: CoW post-query memory must be lower than independent`);
   }
 
   console.log(
-    `[OK]   ${path} (${totalPassed}/${totalChecks} invariants, ${cwf.medianSpeedupVsDumpRestore}x vs pg_dump/restore, ${wsb.medianFirstQuerySpeedup}x warm query, ${data.cowMemoryDensity ? `${data.cowMemoryDensity.memorySavingsPct}% RAM saved, ` : ""}sha256=${sha256(raw)})`,
+    `[OK]   ${path} (${totalPassed}/${totalChecks} invariants, ${cwf.medianSpeedupVsDumpRestore}x median / ${cwf.ratioOfMedians}x ratio-of-medians vs pg_dump/restore, ${wsb.medianFirstQuerySpeedup}x warm query, ${data.cowMemoryDensity.idleMemorySavingsPct}% idle / ${data.cowMemoryDensity.memorySavingsPct}% post-query RAM saved, sha256=${sha256(raw)})`,
   );
+  return raw;
 }
 
-verifyBench(resolve("docs/bench-results-virtax-0.1.20-l3.json"));
-verifyProof(resolve("docs/proof-virtax-0.1.20.json"));
+function verifyMirror(docsPath, sitePath, docsRaw) {
+  assert(existsSync(sitePath), `${sitePath}: missing site mirror of ${docsPath}`);
+  if (!existsSync(sitePath) || !docsRaw) return;
+  const siteRaw = readFileSync(sitePath, "utf8");
+  assert(siteRaw === docsRaw, `${sitePath} does not match ${docsPath} byte-for-byte`);
+  console.log(`[OK]   mirror ${sitePath} === ${docsPath} (byte-for-byte)`);
+}
+
+const benchDocs = resolve("docs/bench-results-virtax-0.1.20-l3.json");
+const proofDocs = resolve("docs/proof-virtax-0.1.20.json");
+const benchRaw = verifyBench(benchDocs);
+const proofRaw = verifyProof(proofDocs);
+verifyMirror(benchDocs, resolve("site/bench-results.json"), benchRaw);
+verifyMirror(proofDocs, resolve("site/proof-results.json"), proofRaw);
+
 if (process.exitCode && process.exitCode !== 0) {
   process.exit(process.exitCode);
 }

@@ -190,6 +190,8 @@ describe("virtax fake control plane integration", () => {
 
       const res = await promoteBranch(client, store, "release", "main");
       expect(res.branch.name).toBe("main");
+      expect(res.branch.parentBranch).toBe(res.archivedOldAs);
+      expect(store.buildTree().some((n) => n.branch.name === "main")).toBe(true);
       expect(res.branch.machineId).toBe(candidate.machineId);
       expect(res.branch.promotedFrom).toBe("release");
       expect(res.branch.previousMachineId).toBe(oldMain.machineId);

@@ -7,6 +7,7 @@
 Copy-on-write database forks · Checkpoint-coordinated Points · Reversible rollbacks · Wake-on-Connect `psql` proxy · Native Guest & Host services
 
 [![CI & GHCR Publish](https://github.com/gifarz/vxpg/actions/workflows/ci-publish.yml/badge.svg)](https://github.com/gifarz/vxpg/actions/workflows/ci-publish.yml)
+[![Demo Video (2:55)](https://img.shields.io/badge/Demo_Video-2%3A55_MP4-10b981)](https://vxpg.pages.dev/vxpg-demo.mp4)
 [![Website & Docs](https://img.shields.io/badge/Docs-vxpg.pages.dev-10b981)](https://vxpg.pages.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Virtax 0.1.20](https://img.shields.io/badge/Virtax-0.1.20-10b981)
@@ -14,6 +15,7 @@ Copy-on-write database forks · Checkpoint-coordinated Points · Reversible roll
 ![Node 22+](https://img.shields.io/badge/Node-22%2B-339933)
 ![Go 1.24](https://img.shields.io/badge/Go-1.24-00ADD8)
 
+[**Watch 2:55 Live Demo Video**](https://vxpg.pages.dev/vxpg-demo.mp4) ·
 [Live Site](https://vxpg.pages.dev) ·
 [Tutorial](https://vxpg.pages.dev/tutorial) ·
 [Architecture](#-architecture) ·
@@ -29,13 +31,14 @@ Copy-on-write database forks · Checkpoint-coordinated Points · Reversible roll
 
 <table>
   <tr>
-    <td align="center" width="25%"><b>48 / 48</b><br/><sub>under-load invariants passed<br/>(3,383 txns · 0 failed)</sub></td>
-    <td align="center" width="25%"><b>89.2%</b><br/><sub>lower worker RAM<br/>(12 CoW forks vs independent)</sub></td>
-    <td align="center" width="25%"><b>2.78×</b><br/><sub>faster warm first query<br/>(0 vs 5,825 shared reads)</sub></td>
-    <td align="center" width="25%"><b>29 / 29</b><br/><sub>tests passing in CI<br/>(18 TS · 11 Go + <code>verify:evidence</code>)</sub></td>
+    <td align="center" width="25%"><b>56 / 56</b><br/><sub>under-load invariants passed<br/>(3,930 txns · 0 failed · slot+backend cleanup)</sub></td>
+    <td align="center" width="25%"><b>2.17×</b><br/><sub>faster warm first query<br/>(0 vs 6,257 shared disk reads)</sub></td>
+    <td align="center" width="25%"><b>87% / 46.6%</b><br/><sub>lower worker RAM (12 branches)<br/>(idle / post-identical-scan)</sub></td>
+    <td align="center" width="25%"><b>29 / 29</b><br/><sub>unit tests passing in CI<br/>(18 TS · 11 Go) + <code>verify:evidence</code></sub></td>
   </tr>
 </table>
 
+> **Demo video (2:55, 1080p narrated):** [Watch `vxpg-demo.mp4` on `vxpg.pages.dev`](https://vxpg.pages.dev/vxpg-demo.mp4) — live Virtax `0.1.20` walkthrough (`doctor` → CoW fork + `WhoIs` + `forkAudit` → `DROP TABLE`/`diff`/safety-Point `rollback` → `test-migration` + zero-DSN `promote` → `hibernate`/`psql` Wake-on-Connect + Live Lineage Dashboard → `prove` & `verify:evidence`).  
 > Built for the [Virtax Holiday Hackathon](https://virtax.dev/hackathon/) (21 Dec 2026 – 2 Jan 2027).
 
 ---
@@ -49,11 +52,10 @@ Instead of treating Virtax like a plain VM wrapper, `vxpg` wires PostgreSQL dire
 | **Guest Service (`vxpg-guest`)** | Runs inside every Postgres microVM (`[[cluster.guest_services]]`). Executes `CHECKPOINT` on `before-capture`; runs a full post-fork **`forkAudit`** on `after-start-from-point` (`WhoIs` identity refresh with retries, stale backend termination, inactive replication slot drop, enabled subscription disable, `pg_is_in_recovery()` + `pg_postmaster_start_time()` check, atomic write-and-rollback probe, and `_vxpg_lineage` stamp); logs readiness on `after-wake`. |
 | **Custom Guest gRPC RPCs** | Exposes `/vxpg.Guest/Status`, `/vxpg.Guest/Query`, and `/vxpg.Guest/Metrics` over Virtax's Unix socket via `client.machine.service` — zero extra open ports inside the VM. |
 | **Host Service (`vxpg-host`)** | Runs on every worker at `169.254.169.254` (`[[cluster.host_services]]`). Authenticates lifecycle events with unspoofable `virtax.cluster.Hosted/WhoIs`, exposes Prometheus `/metrics`, and probes guest services directly via `virtax.cluster.Hosted/Call` (`GET /probe?machine=<id>`). |
-| **Pinned Warm Points** | `vxpg init` initializes PostgreSQL 17 once, captures a Point, and pins it (`client.point.pin`) so new branches boot **7.1× faster** than cold OCI boot. |
+| **Pinned Warm Points** | `vxpg init` initializes PostgreSQL 17 once, captures a Point, and pins it (`client.point.pin`) so new branches boot **7.6× faster** than cold OCI boot. |
 | **Hibernate / Wake + Tunnel** | Pure-TS PostgreSQL v3 wire proxy routes `psql .../branch` over `client.machine.tunnel(id, 5432)`, handles `GSSENCRequest` & `SSLRequest`, coalesces concurrent wakes (single-flight), and auto-hibernates idle branches. |
 | **Wire-Level `promote` & `test-migration`** | Because `vxpg` owns a single-port `:5432/branch` proxy, `vxpg promote <branch>` switches `main` with zero DSN change (preflight check + safety Point + archived fallback) and `vxpg test-migration` forks, runs SQL, diffs, and cleans up in one command. |
-
-| **Live Lineage Dashboard** | Self-contained web UI (`http://127.0.0.1:7543`) with SSE live events, SVG lineage DAG, one-click fork/hibernate/wake/promote/rollback, SQL runner, and verified `WhoIs` + `forkAudit` timeline. |
+| **Live Lineage Dashboard** | Self-contained web UI (`http://127.0.0.1:7543`) with SSE live events, SVG lineage DAG, one-click fork/hibernate/wake/promote (with confirmation)/rollback, SQL runner, and verified `WhoIs` + `forkAudit` timeline. |
 
 ### The CoW Memory-Fork Identity Fix & `forkAudit`
 
@@ -80,8 +82,8 @@ flowchart LR
 
 ## 🧪 Workload, Correctness & Density Proof
 
-Measured with **`vxpg prove`** on **Virtax `0.1.20`** (build `d9ad17fef3331ffd`, rules `9`, commit `27ef190`, pinned GHCR services `82df208`) inside **L3 nested KVM** (`6 vCPU / 22 GiB` QEMU/KVM Ubuntu 24.04 guest on an `8 vCPU / 32 GiB` boxd machine).  
-Raw artifact committed at [`docs/proof-virtax-0.1.20.json`](docs/proof-virtax-0.1.20.json) — verify offline with zero cluster required:
+Measured with **`vxpg prove`** on **Virtax `0.1.20`** (build `d9ad17fef3331ffd`, rules `9`, runtime-recorded commit `6355a6c`, live-queried pinned GHCR services `7e4e53d`) inside **L3 nested KVM** (`6 vCPU / 22 GiB` QEMU/KVM Ubuntu 24.04 guest on an `8 vCPU / 32 GiB` boxd machine).  
+Raw unedited artifact emitted directly by `vxpg prove` at [`docs/proof-virtax-0.1.20.json`](docs/proof-virtax-0.1.20.json) — verify all invariants, recomputed medians/ratios, and byte-for-byte `site/` mirrors offline:
 
 ```bash
 npm run verify:evidence
@@ -89,65 +91,65 @@ npm run verify:evidence
 
 | Experiment | Metric | Result | Notes |
 |---|---|---:|---|
-| **A. Live Under-Load Fork** (`144.5 MiB`, 300k accounts, **8 persistent pooled writers**, 4 trials) | Correctness invariants | **48 / 48 PASS** | 12/12 per trial: `pg_postmaster_start_time()` continuity, distinct `WhoIs` ID, `forkAudit` healthy, double-entry ledger `SUM = 300,000,000`, 1:1 `transfers`↔`transfer_audit`, pre/post witness markers, write isolation |
-| **A. Live Under-Load Fork** | Writer transactions | **3,383 committed · 0 failed** | deadlock-free `ORDER BY id FOR UPDATE` ledger transfers across capture/fork |
-| **A. Live Under-Load Fork** | Fork ready vs `pg_dump -Fc` + `pg_restore -j 2` | **11,819 ms vs 16,985 ms (1.52×)** | up to **2.38×** (trial 1); includes full `CHECKPOINT` hook + `forkAudit` on busy L3 host |
-| **B. Warm `shared_buffers`** (6 alternating pairs, 5,000-key lookup) | First query execution time | **2,153.79 ms vs 5,939.18 ms (2.78×)** | warm-first & cold-first alternated (2.04×–3.30×) |
-| **B. Warm `shared_buffers`** | PostgreSQL shared block reads | **0 vs 5,825 reads** | warm fork served all 20,014 blocks from inherited RAM cache (`hit=20,014, read=0`) |
-| **B. Warm `shared_buffers`** | Repeat query (honest note) | 37.7 ms vs 32.8 ms (cold slightly faster) | matches expected CoW page-table fault overhead after cache is warmed |
-| **C. CoW RAM Density** (**12 concurrent running branches**, 384 MiB RAM each) | Worker `MemTotal − MemAvailable` delta | **+282.42 MiB vs +2,620.60 MiB** | **23.54 MiB/branch** vs 218.38 MiB/branch — **89.2% lower RAM** |
+| **A. Live Under-Load Fork** (`212.8 MiB`, 450k accounts, **8 persistent pooled writers**, 4 trials) | Correctness invariants | **56 / 56 PASS** | 14/14 per trial: `pg_postmaster_start_time()` continuity, distinct `WhoIs` ID, `forkAudit` zero errors, **`terminatedBackends: 1`** (inherited local session killed), **`droppedReplicationSlots: 1`** (`vxpg_probe` dropped in fork, kept on parent), double-entry ledger `SUM = 450,000,000`, 1:1 `transfers`↔`transfer_audit`, pre/post witness markers, write isolation |
+| **A. Live Under-Load Fork** | Writer transactions | **3,930 committed · 0 failed** | deadlock-free `ORDER BY id FOR UPDATE` transfers across capture/fork; max writer commit latency **5,852 ms** on L3 host |
+| **A. Live Under-Load Fork** | Fork ready vs `pg_dump -Fc` + `pg_restore -j 2` | **13,429 ms vs 23,516 ms** | median of per-trial ratios **1.64×**, ratio of medians **1.75×**, per-trial range **0.91×–2.05×** (trial 4 dump/restore hit page cache); includes `CHECKPOINT` hook + full `forkAudit` on L3 host |
+| **B. Warm `shared_buffers`** (6 alternating pairs, 5,000-key lookup) | First query execution time | **2,930.65 ms vs 6,545.47 ms (2.17×)** | warm-first & cold-first alternated (range `2.01×–2.37×`) |
+| **B. Warm `shared_buffers`** | PostgreSQL shared block reads | **0 vs 6,257 reads** | warm fork served all `20,048` blocks from inherited RAM cache (`hit=20,048, read=0`) |
+| **B. Warm `shared_buffers`** | Repeat query (honest note) | ~35 ms on both | once cold cache warms, repeat query speed converges |
+| **C. CoW RAM Density** (**12 running branches**, 384 MiB RAM each, **symmetric full-table scan**) | Idle (post-boot) worker RAM delta | **+247.98 MiB vs +1,909.92 MiB** | `20.67 MiB/branch` vs `159.16 MiB/branch` — **87.0% lower RAM** |
+| **C. CoW RAM Density** (identical `SELECT count(*), sum(length(payload)) FROM d_rows;` on all 12/12 both sides) | Post-query worker RAM delta | **+1,342.96 MiB vs +2,516.46 MiB** | `111.91 MiB/branch` vs `209.71 MiB/branch` — **46.6% lower RAM** (12/12 verified on both groups) |
 
 ---
 
 ## ⚡ Benchmarks
 
-Measured with `vxpg bench --runs 3` (`n=3` on every metric) on **Virtax `0.1.20`** (build `d9ad17fef3331ffd`, rules `9`, commit `27ef190`, GHCR tag `82df208`), `docker.io/library/postgres:17-alpine` (1 vCPU, 512 MiB RAM).  
-Raw output committed at [`docs/bench-results-virtax-0.1.20-l3.json`](docs/bench-results-virtax-0.1.20-l3.json).
+Measured with `vxpg bench --runs 3` (`n=3` on every metric) on **Virtax `0.1.20`** (build `d9ad17fef3331ffd`, rules `9`, runtime-recorded commit `6355a6c`, pinned GHCR tag `7e4e53d`), `docker.io/library/postgres:17-alpine` (1 vCPU, 512 MiB RAM).  
+Raw unedited output committed at [`docs/bench-results-virtax-0.1.20-l3.json`](docs/bench-results-virtax-0.1.20-l3.json).
 
-> **Environment & methodology note:** Recorded on a single-node cluster running inside **3rd-level nested KVM (L3)** (`6 vCPU / 22 GiB` nested Ubuntu 24.04 QEMU/KVM VM on an `8 vCPU / 32 GiB` boxd machine) — bare-metal hosts will be substantially faster. `client.image.oci(...)` is prefetched before timing, so cold boot measures a **cached OCI image boot** (`initdb` + WAL startup, excluding registry pull).
+> **Environment & methodology note:** Recorded on a single-node cluster running inside **3rd-level nested KVM (L3)** (`6 vCPU / 22 GiB` nested Ubuntu 24.04 QEMU/KVM VM on an `8 vCPU / 32 GiB` boxd machine) — bare-metal hosts will be substantially faster. `client.image.oci(...)` is prefetched before timing, so cold boot measures a **cached OCI image boot** (`initdb` + WAL startup, excluding registry pull). Note that the `1,333 ms` micro-benchmark fork below measures an **idle template branch**; under-load fork latencies on a `212.8 MiB` database with 8 writers are reported separately in Experiment A above.
 
 | Operation | Median | Min | Max | Notes |
 |---|---:|---:|---:|---|
-| Cold OCI Postgres boot → ready | **12,576 ms** | 11,984 ms | 13,296 ms | cached OCI image + `initdb` + WAL startup |
-| Warm pinned template → ready | **1,765 ms** | 1,707 ms | 1,878 ms | **7.1× faster** — CoW disk copy + memory resume |
-| Live Point capture (`CHECKPOINT` hook) | **427 ms** | 423 ms | 600 ms | includes `HOOK_BEFORE_CAPTURE` |
-| Instant live branch fork → ready | **2,005 ms** | 1,713 ms | 2,368 ms | CoW fork + `HOOK_AFTER_START_FROM_POINT` + `forkAudit` |
-| Hibernate (`CHECKPOINT` hook) | **897 ms** | 863 ms | 968 ms | includes `HOOK_BEFORE_CAPTURE` |
-| Wake (API → running) | **1,410 ms** | 1,191 ms | 1,620 ms | includes `HOOK_AFTER_WAKE` |
-| Wake-on-Connect (`psql SELECT 1`) | **1,631 ms** | 1,390 ms | 2,036 ms | hibernated → TCP proxy → query result |
+| Cold OCI Postgres boot → ready | **11,200 ms** | 11,080 ms | 12,383 ms | cached OCI image + `initdb` + WAL startup |
+| Warm pinned template → ready | **1,479 ms** | 1,459 ms | 2,211 ms | **7.6× faster** — CoW disk copy + memory resume |
+| Live Point capture (`CHECKPOINT` hook) | **1,057 ms** | 740 ms | 1,323 ms | includes `HOOK_BEFORE_CAPTURE` |
+| Idle template branch fork → ready | **1,333 ms** | 1,324 ms | 1,334 ms | idle CoW fork + `HOOK_AFTER_START_FROM_POINT` + `forkAudit` |
+| Hibernate (`CHECKPOINT` hook) | **1,347 ms** | 1,088 ms | 1,538 ms | includes `HOOK_BEFORE_CAPTURE` |
+| Wake (API → running) | **1,186 ms** | 1,100 ms | 1,235 ms | includes `HOOK_AFTER_WAKE` |
+| Wake-on-Connect (`psql SELECT 1`) | **1,215 ms** | 1,188 ms | 1,260 ms | hibernated → TCP proxy → query result |
 
 <details>
-<summary><b>Verified live <code>vxpg-host</code> <code>WhoIs</code>, <code>forkAudit</code>, <code>test-migration</code> & <code>promote</code> output</b></summary>
+<summary><b>Verified live <code>vxpg-host</code> <code>WhoIs</code>, <code>forkAudit</code>, <code>test-migration</code> &amp; <code>promote</code> output</b></summary>
 
-From `vxpg demo` + smoke tests on Virtax `0.1.20` (`82df208` services):
+From the live Virtax `0.1.20` capture (`7e4e53d` services, featured in the 2:55 demo video):
 
 ```text
-━━━ 3/7 · Instant Copy-on-Write Fork: "demo-main-pww7" -> "demo-fork-pww7" ━━━
-Captured Point pnt_f7a84d73a940f6c2ec53 in 544 ms (CHECKPOINT hook) -> Forked "demo-fork-pww7" (mch_5adf7c7fae259aa6ff6e) in 1186 ms
-Post-fork guest identity verified via WhoIs: guest.machineId=mch_5adf7c7fae259aa6ff6e (distinct from parent mch_eb2028cdf1c2b8ba846c)
-forkAudit: whoIsVerified=true, terminated=0, slotsDropped=0, subsDisabled=0, inRecovery=false, writeProbeOk=true, postmasterStart=2026-12-25 01:12:22.950842+00
-Latest _vxpg_lineage rows inside fork:
-  #5 machine=mch_5adf7c7fae259aa6ff6e event=forked-from-point lsn=0/1564F90
-  #3 machine=mch_eb2028cdf1c2b8ba846c event=forked-from-point lsn=0/153A968
-  #1 machine=mch_0d89f6a50a61072765c6 event=template-initialized lsn=0/153A5E0
+[OK]   virtax-api      Connected (build d9ad17fef3331ffd, rules 9)
+[OK]   workers         1/1 worker(s) alive
+[OK]   host-service    vxpg-host registered at 169.254.169.254 (ghcr.io/gifarz/vxpg/host:7e4e53d4f781ccc6097d3ccf4c2b29280ebfc6a4)
+[OK]   guest-service   vxpg-guest registered (ghcr.io/gifarz/vxpg/guest:7e4e53d4f781ccc6097d3ccf4c2b29280ebfc6a4) hooks=[before-capture, after-start-from-point, after-wake]
+[OK]   template        Template pnt_77c70ddf3f98891fb7a8 ready=true pinned=true (docker.io/library/postgres:17-alpine)
+[OK]   psql-client     psql (PostgreSQL) 17.12 (Ubuntu 17.12-1.pgdg24.04+1)
 
-━━━ 5/7 · Instant Point-in-Time Rollback of "demo-fork-pww7" ━━━
-Rolled back "demo-fork-pww7" to pnt_f7a84d73a940f6c2ec53 in 1455 ms -> restored_customers=3
+Created branch "main" (mch_daf7ad3873fbc4699832) in 1697 ms | LSN 0/153ACB8
+Forked "dev" (mch_b1822d794ef8814c6c44) from "main" via pnt_ae3489f43cc8b8198cc8 | capture 967 ms, fork 1968 ms | LSN 0/1567308
+  lastForkAudit: { whoIsVerified: true, terminatedBackends: 1, droppedReplicationSlots: 1, disabledSubscriptions: 0, inRecovery: false, writeProbeOk: true, lsn: "0/1564F88" }
+  _vxpg_lineage: #5 mch_b1822d794ef8814c6c44 (forked-from-point) · #3 mch_daf7ad3873fbc4699832 (forked-from-point) · #1 mch_6b09c5683c86faac4e84 (template-initialized)
 
-━━━ 6/7 · Scale-to-Zero Hibernate & Transparent Wake-on-Connect ━━━
-Hibernated "demo-main-pww7" in 611 ms (0 worker CPU/RAM held)
-psql Wake-on-Connect succeeded in 1447 ms -> count=3 (zero dropped connections)
+DROP TABLE orders; -> diff: public.orders (main=3, dev=-, only-a)
+Rolled back "dev" to point pnt_ae3489f43cc8b8198cc8 in 1559 ms (old mch_b1822d794ef8814c6c44 -> new mch_80704875a55c466e3827) | safety point pnt_6de452fe4402b46fe8f8
+restored_orders = 3
 
-━━━ 7/7 · Host Service Verification (WhoIs Events + Hosted/Call Guest Probe) ━━━
-Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c) -> pgReady=true, machineId=mch_eb2028cdf1c2b8ba846c, lsn=0/15672F8
-  [WhoIs] vxpg-demo-fork-pww7 (mch_5adf7c7fae259aa6ff6e) · after-start-from-point · 499.3 ms · LSN 0/1564F90
-  [WhoIs] vxpg-demo-fork-pww7 (mch_5adf7c7fae259aa6ff6e) · before-capture · 133.7 ms · LSN 0/156FE90
-  [WhoIs] vxpg-demo-fork-pww7-rb-my2aq1xa (mch_2d4117919fc946a4da03) · after-start-from-point · 678.2 ms · LSN 0/1564F90
-  [WhoIs] vxpg-demo-main-pww7 (mch_eb2028cdf1c2b8ba846c) · before-capture · 183.9 ms · LSN 0/1566FD8
-  [WhoIs] vxpg-demo-main-pww7 (mch_eb2028cdf1c2b8ba846c) · after-wake · 500.1 ms · LSN 0/1566FD8
+[PASS] migration on ephemeral branch "mig-ekt23" (forked from "main" in 608ms capture + 1378ms fork, sql 44ms, kept=false)
+Promoted "release" -> "main" (mch_89ae74aff4cb87de4ea1) in 1808 ms | safety point pnt_23e4e12e94cd52ba76b7, archived old main as "main-prev-l08k"
+Hibernated "main" in 741 ms -> psql Wake-on-Connect in 1344 ms (woken_orders = 4)
 
-[PASS] migration on ephemeral branch "mig-aqate" (forked from "smk-main" in 549ms capture + 1365ms fork, sql 111ms, kept=false)
-Promoted "smk-release" -> "smk-main" (mch_21e71976d3f69ffbda89) in 1244 ms | safety point pnt_f4cf50ef99f443fa2d05
+[WhoIs] #107 vxpg-main    (mch_daf7ad3873fbc4699832) · before-capture          · 193.6ms · LSN 0/1564F88
+[WhoIs] #108 vxpg-dev     (mch_b1822d794ef8814c6c44) · after-start-from-point  · 779.2ms · WhoIs=mch_b1822d79..., terminated=1, slotsDropped=1
+[WhoIs] #110 vxpg-dev-rb  (mch_80704875a55c466e3827) · after-start-from-point  · 532.4ms · WhoIs=mch_80704875..., terminated=1, slotsDropped=1
+[WhoIs] #114 vxpg-release (mch_89ae74aff4cb87de4ea1) · after-start-from-point  · 556.6ms · WhoIs=mch_89ae74af..., slotsDropped=1
+[WhoIs] #118 vxpg-release (mch_89ae74aff4cb87de4ea1) · after-wake              · 389.5ms · LSN 0/15701F0
 ```
 
 </details>
@@ -166,8 +168,8 @@ Promoted "smk-release" -> "smk-main" (mch_21e71976d3f69ffbda89) in 1244 ms | saf
 
 Pre-built static `FROM scratch` **`linux/amd64`** images (pinned with `go.sum`) are published automatically by [CI](.github/workflows/ci-publish.yml) to GitHub Container Registry under immutable commit tags and `:latest`:
 
-- `ghcr.io/gifarz/vxpg/host:82df2083014b957d062dd177b6637ceed83059b1`
-- `ghcr.io/gifarz/vxpg/guest:82df2083014b957d062dd177b6637ceed83059b1`
+- `ghcr.io/gifarz/vxpg/host:7e4e53d4f781ccc6097d3ccf4c2b29280ebfc6a4`
+- `ghcr.io/gifarz/vxpg/guest:7e4e53d4f781ccc6097d3ccf4c2b29280ebfc6a4`
 
 Copy [`cluster/services.snippet.toml`](cluster/services.snippet.toml) into your `cluster.toml`, then apply and verify:
 
@@ -268,9 +270,10 @@ node dist/cli.js tree
 ## 📁 Repository Structure
 
 ```text
-.github/workflows/ci-publish.yml   CI (npm test, go vet, go test) + GHCR image publishing
+.github/workflows/ci-publish.yml   CI (npm test, go vet, go test, verify:evidence) + GHCR publish
 cluster/services.snippet.toml      cluster.toml snippet pinned to verified GHCR SHA tags
-docs/                              Raw benchmark artifact (Virtax 0.1.17, L3 nested KVM)
+docs/                              Raw benchmark & workload proof artifacts (Virtax 0.1.20, L3 nested KVM)
+scripts/verify-evidence.mjs        Offline evidence verifier (recomputes medians/ratios + mirror diff)
 scripts/build-services.sh          Local Docker build & push helper for custom tags
 services/
   guest/                           Static Go Virtax Guest Service (Configure, Hook, Status, Query, Metrics)
@@ -296,7 +299,7 @@ test/                              Unit, TCP wake-proxy, and virtax/testing fake
 
 - **Checkpoint-coordinated snapshots & the 5s hook window:** `HOOK_BEFORE_CAPTURE` runs `CHECKPOINT` inside a **3.5s context budget** so it finishes within Virtax init's **5s per-hook timeout** (10s worker cap). On write-heavy workloads with large dirty `shared_buffers`, `CHECKPOINT` can exceed 3.5s; Virtax still proceeds with the capture. Because a Virtax Point snapshots *both* VM RAM and disks at the same instant, a machine resumed or forked from that Point continues with its buffer pool intact, while a cold boot from disk alone relies on standard PostgreSQL WAL crash recovery.
 - **Rollback semantics:** `vxpg rollback` replaces the branch's machine with a fresh copy booted from the target Point, discarding writes made on that branch *after* the target Point. By default, `rollbackBranch()` captures a pre-rollback **safety Point** before tearing down the old VM (`--no-safety-point` disables this) so an unintended rollback can itself be undone.
-- **Host telemetry ring & image architecture:** `vxpg-host` keeps the last 500 `/events` entries and Prometheus `/metrics` counters in memory (cleared if the host service restarts — live telemetry, not durable audit storage). Published GHCR service images are built for **`linux/amd64`**; arm64 clusters should rebuild from `services/guest` and `services/host`.
+- **Host telemetry ring, image architecture & subscriptions:** `vxpg-host` keeps the last 500 `/events` entries and Prometheus `/metrics` counters in memory (cleared if the host service restarts — live telemetry, not durable audit storage). Published GHCR service images are built for **`linux/amd64`**; arm64 clusters should rebuild from `services/guest` and `services/host`. In `forkAudit`, inherited client backend termination and inactive physical replication slot cleanup are live-proven on every Experiment A trial; logical subscription disabling (`ALTER SUBSCRIPTION ... DISABLE`) is implemented and error-surfaced in `services/guest/pg.go` but code-only in the single-node suite because testing it requires a separate upstream publisher.
 - **Manual protobuf wire codec in Go services:** Virtax currently ships official SDKs for TypeScript and Rust (`virtax`), not Go. To keep `vxpg-guest` and `vxpg-host` as tiny zero-dependency `FROM scratch` binaries without requiring `protoc`, they use a focused protobuf wire codec (`services/guest/proto_wire.go`, `services/host/main.go`, covered by `go test` in CI) matching `guest.proto`, `init.proto`, `hosted.proto`, and `cluster.proto` in Virtax `0.1.17`. Breaking changes to those internal protos in future Virtax releases would require updating the wire helpers.
 - **Prototype security boundaries:** Built for single-tenant developer/hackathon evaluation — branches default to password `vxpg`, the local wire proxy (`127.0.0.1:5432`) declines `GSSENCRequest`/`SSLRequest` with `'N'` (plaintext on localhost), the local dashboard (`127.0.0.1:7543`, including `/api/sql`) is unauthenticated (API responses omit branch passwords and escape rendered HTML), and `vxpg-host` (`169.254.169.254`) authenticates `POST /event` callers via `Hosted/WhoIs` while allowing cluster-local VMs to read `/events` and `/probe`. Production deployments should terminate TLS at the proxy, inject per-branch passwords via Virtax Secret Stores (`client.secret`), authenticate dashboard APIs, and restrict machine network egress.
 
