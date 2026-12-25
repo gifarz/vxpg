@@ -162,6 +162,7 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
             if (parsed.kind === "cancel-request") {
               acc = acc.subarray(parsed.consumed);
               receivedCancels.push({ machineId, pid: parsed.pid, secretKey: parsed.secretKey });
+              void duplex.close();
               return;
             }
             if (parsed.kind !== "startup") return;

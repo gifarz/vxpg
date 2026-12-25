@@ -352,6 +352,8 @@ describe("SQLite WAL Crash-Atomic Recovery under real OS SIGKILL", () => {
     expect(report.summary.orphanDisks).toBe(1);
     expect(report.summary.pendingOps).toBe(1);
     expect(cluster.state.disks.size).toBe(0); // Orphaned VirtaX Disk removed!
+    expect(cluster.state.points.size).toBe(0); // Orphaned fork Point also removed!
+    expect(store.listPoints()).toHaveLength(0);
     expect(store.listPendingOps()).toHaveLength(0);
 
     const verify = await reconcileCluster(cluster.client, store, { apply: false });

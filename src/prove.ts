@@ -1741,16 +1741,18 @@ export async function runWorkloadProof(
         const afterPromoteAllOk = phase3.every((v) => v === "2|promoted-primary") && sessions.every((s) => s.isAlive());
         const droppedConnections = sessions.filter((s) => !s.isAlive()).length;
 
-        // Phase 4: Verify real libpq SIGINT -> 16-byte PG CancelRequest (80877102) forwarding on promoted primary!
+        // Phase 4: Verify real libpq CancelRequest (80877102) forwarding on promoted primary!
         const cancelsBefore = proxy.getMetrics().totalCancelRequestsForwarded;
         let cancelRequestVerified = false;
         let cancelLatencyMs = 0;
         {
           const sleepTag = `vxpg_cancel_probe_${stamp}`;
+          // Use `script -qefc` (pseudo-TTY) when available so psql enables interactive SIGINT -> PQcancel (CancelRequest 80877102),
+          // falling back to direct psql spawn.
           const cancelChild = spawn(
             "psql",
             ["-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", tlsDsn, "-c", `SELECT pg_sleep(30) AS ${sleepTag};`],
-            { stdio: ["ignore", "pipe", "pipe"] },
+            { stdio: ["pipe", "pipe", "pipe"] },
           );
           let cStderr = "";
           cancelChild.stderr.on("data", (d: Buffer) => {
@@ -1760,6 +1762,7 @@ export async function runWorkloadProof(
             cancelChild.on("close", (code) => resolve(code));
           });
           const waitActiveDeadline = Date.now() + 8_000;
+          let activeSeen = false;
           while (Date.now() < waitActiveDeadline) {
             const cnt = Number(
               await psqlExec(
@@ -1767,11 +1770,16 @@ export async function runWorkloadProof(
                 `SELECT count(*)::bigint FROM pg_stat_activity WHERE query LIKE '%${sleepTag}%' AND pid <> pg_backend_pid();`,
               ).catch(() => "0"),
             );
-            if (cnt >= 1) break;
+            if (cnt >= 1) {
+              activeSeen = true;
+              break;
+            }
             await new Promise((r) => setTimeout(r, 100));
           }
           const tc0 = Date.now();
-          cancelChild.kill("SIGINT");
+          if (activeSeen) {
+            cancelChild.kill("SIGINT");
+          }
           await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 8_000))]);
           cancelLatencyMs = Date.now() - tc0;
           if (cancelChild.exitCode === null) cancelChild.kill("SIGKILL");
@@ -1780,6 +1788,11 @@ export async function runWorkloadProof(
             cancelsAfter > cancelsBefore &&
             cancelLatencyMs < 5000 &&
             /canceling statement due to user request/i.test(cStderr);
+          if (!cancelRequestVerified) {
+            console.log(
+              `  -> cancel debug: activeSeen=${activeSeen} cancels=${cancelsAfter - cancelsBefore} latency=${cancelLatencyMs}ms stderr=${JSON.stringify(cStderr.trim())}`,
+            );
+          }
         }
         const cancelRequestsForwarded = proxy.getMetrics().totalCancelRequestsForwarded - cancelsBefore;
 

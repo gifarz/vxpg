@@ -156,6 +156,19 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       try {
         await cancelTunnel.write(encodeCancelRequest(backend.backendPid, backend.backendSecret));
         await cancelTunnel.end().catch(() => undefined);
+        // Wait briefly for PostgreSQL inside the microVM to read the 16-byte CancelRequest and close the tunnel.
+        await Promise.race([
+          (async () => {
+            try {
+              for await (const _chunk of cancelTunnel.output) {
+                // drain until backend closes
+              }
+            } catch {
+              // ignore
+            }
+          })(),
+          new Promise<void>((r) => setTimeout(r, 1500)),
+        ]);
         totalCancelRequestsForwarded++;
         emit({
           type: "cancel",

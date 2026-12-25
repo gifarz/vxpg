@@ -198,13 +198,17 @@ export async function reconcileCluster(
           }
         }
       }
+      const shouldPurgeOpPoints =
+        (op.kind === "fork" && !store.getBranch(op.branch)) ||
+        ((op.kind === "promote" || op.kind === "rollback") && op.step !== "route-swapped");
       for (const pid of op.createdPointIds) {
-        if (!knownPointIds.has(pid)) {
+        if (shouldPurgeOpPoints || !knownPointIds.has(pid)) {
           try {
             await client.point.remove(pid as PointId);
           } catch {
             // already cleaned above or missing
           }
+          store.deletePoint(pid);
         }
       }
       store.completeOp(op.id);
