@@ -427,14 +427,29 @@ export async function forkBranch(
     throw new Error(`Branch "${childName}" already exists`);
   }
   const parent = store.requireBranch(parentName);
+  const opId = `fork-${childName}-${Date.now().toString(36)}`;
+  store.beginOp({
+    id: opId,
+    kind: "fork",
+    startedAt: new Date().toISOString(),
+    branch: childName,
+    source: parentName,
+    target: childName,
+    step: "capturing-parent",
+    createdMachineIds: [],
+    createdDiskIds: [],
+    createdPointIds: [],
+  });
 
   // Capturing invokes vxpg-guest's HOOK_BEFORE_CAPTURE (CHECKPOINT + LSN).
   const { point, record } = await captureBranchPoint(client, store, parentName, `fork -> ${childName}`);
+  store.updateOp(opId, { step: "copying-disk", createdPointIds: [point.id] });
 
   const t0 = Date.now();
   const bootDisk = await withTransientRetry(() =>
     client.disk.copy(record.bootDiskId as DiskId, { name: `vxpg-${childName}-boot` }, { wait: true }),
   );
+  store.updateOp(opId, { step: "creating-machine", createdDiskIds: [bootDisk.id] });
   const fromImg = await withTransientRetry(() => client.image.point(point, { disk: bootDisk.id }));
   const arrival = await client.machine.create(
     {
@@ -447,6 +462,7 @@ export async function forkBranch(
     { wait: true },
   );
   const childMachine = extractArrived(arrival) as OciMachine;
+  store.updateOp(opId, { step: "waiting-ready", createdMachineIds: [childMachine.id] });
   const forkMs = Date.now() - t0;
 
   if (parent.guestServiceEnabled) {
@@ -488,6 +504,7 @@ export async function forkBranch(
     guestServiceEnabled: parent.guestServiceEnabled,
   };
   store.upsertBranch(branch);
+  store.completeOp(opId);
   return { branch, point: record };
 }
 
@@ -637,11 +654,34 @@ export async function promoteBranch(
   let safetyPointId: string | undefined;
   let archivedOldAs: string | undefined;
   const oldTarget = store.getBranch(targetName);
+  const opId = `promote-${sourceName}-to-${targetName}-${Date.now().toString(36)}`;
+  store.beginOp({
+    id: opId,
+    kind: "promote",
+    startedAt: new Date().toISOString(),
+    branch: targetName,
+    source: sourceName,
+    target: targetName,
+    step: "preflight-passed",
+    createdMachineIds: [],
+    createdDiskIds: [],
+    createdPointIds: [],
+  });
+
   if (oldTarget) {
     if (options.captureSafetyPoint !== false) {
+      let oldPhase: string | undefined;
       try {
         const m = await client.machine.get(oldTarget.machineId as MachineId);
-        if (m.phase === "running" || m.phase === "hibernated" || m.phase === "paused") {
+        oldPhase = m.phase;
+      } catch (err) {
+        store.completeOp(opId);
+        throw new Error(
+          `Promote aborted: could not inspect existing "${targetName}" (${oldTarget.machineId}) before safety Point capture (pass --no-safety-point to override): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (oldPhase === "running" || oldPhase === "hibernated" || oldPhase === "paused") {
+        try {
           const { record } = await captureBranchPoint(
             client,
             store,
@@ -649,9 +689,13 @@ export async function promoteBranch(
             `pre-promote safety point before promoting ${sourceName}`,
           );
           safetyPointId = record.id;
+          store.updateOp(opId, { step: "safety-point-captured", createdPointIds: [record.id] });
+        } catch (err) {
+          store.completeOp(opId);
+          throw new Error(
+            `Promote aborted: pre-promote safety Point capture failed on "${targetName}" (pass --no-safety-point to override): ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
-      } catch {
-        // Best-effort safety point if old target is unreachable.
       }
     }
 
@@ -667,6 +711,7 @@ export async function promoteBranch(
         // ignore
       }
       store.deleteBranch(targetName);
+      store.updateOp(opId, { step: "old-target-destroyed" });
     } else {
       archivedOldAs = options.archiveName ?? `${targetName}-prev-${Date.now().toString(36).slice(-4)}`;
       store.deleteBranch(targetName);
@@ -675,6 +720,7 @@ export async function promoteBranch(
         name: archivedOldAs,
         lastActivityAt: new Date().toISOString(),
       });
+      store.updateOp(opId, { step: "old-target-archived" });
       try {
         await hibernateBranch(client, store, archivedOldAs);
       } catch {
@@ -697,6 +743,7 @@ export async function promoteBranch(
     lastLsn: promoteLsn,
   };
   store.upsertBranch(promoted);
+  store.updateOp(opId, { step: "route-swapped" });
 
   // Re-parent any child branches that pointed to sourceName.
   for (const b of store.listBranches()) {
@@ -732,6 +779,7 @@ export async function promoteBranch(
     // non-fatal lineage stamp
   }
 
+  store.completeOp(opId);
   const promoteMs = Date.now() - t0;
   return { branch: promoted, targetName, sourceName, safetyPointId, archivedOldAs, promoteMs };
 }

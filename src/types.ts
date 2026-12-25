@@ -52,11 +52,25 @@ export interface TemplateRecord {
   captureMs: number;
 }
 
+export interface PendingOp {
+  id: string;
+  kind: "fork" | "promote" | "rollback";
+  startedAt: string;
+  branch: string;
+  source?: string;
+  target?: string;
+  step: string;
+  createdMachineIds: string[];
+  createdDiskIds: string[];
+  createdPointIds: string[];
+}
+
 export interface ClusterState {
   version: 1;
   template: TemplateRecord | null;
   branches: Record<string, BranchRecord>;
   points: Record<string, PointRecord>;
+  pendingOps?: Record<string, PendingOp>;
 }
 
 export interface ForkAudit {

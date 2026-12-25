@@ -30,6 +30,9 @@ export interface ProofOptions {
   cachePairs?: number;
   densityCount?: number;
   workerMemCmd?: string;
+  mainMemoryMiB?: number;
+  sharedBuffers?: string;
+  skipSubscription?: boolean;
 }
 
 export interface InvariantCheck {
@@ -45,6 +48,7 @@ export interface LoadForkTrial {
   committedTxns: number;
   failedTxns: number;
   maxWriterCommitMs: number;
+  maxWriterGapMs: number;
   captureMs: number;
   forkMs: number;
   totalForkReadyMs: number;
@@ -109,6 +113,18 @@ export interface ProofReport {
     host?: string;
   };
   environment: string;
+  config?: {
+    rows: number;
+    writers: number;
+    trials: number;
+    cachePairs: number;
+    densityCount: number;
+    mainCpus: number;
+    mainMemoryMiB: number;
+    sharedBuffers: string;
+    workerMemCmd: string;
+    logicalSubscriptionEnabled: boolean;
+  };
   clusterBuild: string;
   clusterRules: number;
   image: string;
@@ -127,6 +143,7 @@ export interface ProofReport {
     minSpeedupVsDumpRestore: number;
     maxSpeedupVsDumpRestore: number;
     maxWriterCommitMs: number;
+    maxWriterGapMs: number;
     totalCommittedTxns: number;
     totalFailedTxns: number;
   };
@@ -134,9 +151,12 @@ export interface ProofReport {
     pairs: WarmCachePair[];
     medianWarmFirstMs: number;
     medianColdFirstMs: number;
+    ratioOfMedians: number;
     medianFirstQuerySpeedup: number;
     medianWarmSharedReadBlocks: number;
     medianColdSharedReadBlocks: number;
+    medianWarmRepeatMs: number;
+    medianColdRepeatMs: number;
   };
   cowMemoryDensity?: DensityResult;
 }
@@ -214,7 +234,7 @@ async function psqlQueryExplainBuffers(
 }
 
 interface WriterPool {
-  stop(): Promise<{ committed: number; failed: number; maxCommitMs: number; sampleErrors: string[] }>;
+  stop(): Promise<{ committed: number; failed: number; maxCommitMs: number; maxGapMs: number; sampleErrors: string[] }>;
   waitForProgress(minCommitted: number, timeoutMs?: number): Promise<void>;
 }
 
@@ -223,6 +243,7 @@ function startConcurrentWriters(dsn: string, writerCount: number, maxId: number)
   let committed = 0;
   let failed = 0;
   let maxCommitMs = 0;
+  let maxGapMs = 0;
   const sampleErrors: string[] = [];
   const procs: ChildProcess[] = [];
 
@@ -268,6 +289,7 @@ function startConcurrentWriters(dsn: string, writerCount: number, maxId: number)
 
     return (async () => {
       let i = 0;
+      let lastCommitAt = 0;
       while (!stopRequested && !processClosed) {
         i++;
         let a = ((i * 7919 + wid * 104729) % maxId) + 1;
@@ -328,6 +350,12 @@ function startConcurrentWriters(dsn: string, writerCount: number, maxId: number)
         } else {
           committed++;
           if (dt > maxCommitMs) maxCommitMs = dt;
+          const now = Date.now();
+          if (lastCommitAt > 0) {
+            const gap = now - lastCommitAt;
+            if (gap > maxGapMs) maxGapMs = gap;
+          }
+          lastCommitAt = now;
         }
         if (!stopRequested) {
           await new Promise((r) => setTimeout(r, 5));
@@ -362,7 +390,82 @@ function startConcurrentWriters(dsn: string, writerCount: number, maxId: number)
       for (const p of procs) {
         if (!p.killed) p.kill("SIGTERM");
       }
-      return { committed, failed, maxCommitMs, sampleErrors };
+      return { committed, failed, maxCommitMs, maxGapMs, sampleErrors };
+    },
+  };
+}
+
+interface UncommittedTxnHandle {
+  commit(): Promise<boolean>;
+  close(): void;
+}
+
+async function openUncommittedUpdate(dsn: string, nextVal: number): Promise<UncommittedTxnHandle> {
+  const child = spawn("psql", [dsn, "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1"], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let outBuf = "";
+  let errBuf = "";
+  let waiter: { marker: string; resolve: (ok: boolean) => void } | null = null;
+
+  const checkMarker = () => {
+    if (waiter && outBuf.includes(waiter.marker)) {
+      const fn = waiter.resolve;
+      waiter = null;
+      outBuf = "";
+      fn(true);
+    }
+  };
+  child.stdout.on("data", (buf: Buffer) => {
+    outBuf += buf.toString("utf8");
+    checkMarker();
+  });
+  child.stderr.on("data", (buf: Buffer) => {
+    errBuf += buf.toString("utf8");
+  });
+  child.on("close", () => {
+    if (waiter) {
+      const fn = waiter.resolve;
+      waiter = null;
+      fn(false);
+    }
+  });
+
+  const waitForMarker = (marker: string, timeoutMs = 15_000): Promise<boolean> =>
+    new Promise((resolve) => {
+      waiter = { marker, resolve };
+      checkMarker();
+      setTimeout(() => {
+        if (waiter && waiter.marker === marker) {
+          waiter = null;
+          resolve(false);
+        }
+      }, timeoutMs);
+    });
+
+  child.stdin.write(
+    `BEGIN;\nUPDATE uncommitted_probe SET val = ${nextVal} WHERE id = 1;\nSELECT 'VXPG_UNCOMMITTED_HELD';\n`,
+  );
+  const held = await waitForMarker("VXPG_UNCOMMITTED_HELD");
+  if (!held) {
+    child.kill("SIGTERM");
+    throw new Error(`Failed to hold uncommitted parent txn: ${errBuf.trim()}`);
+  }
+
+  return {
+    async commit() {
+      child.stdin.write(`COMMIT;\nSELECT 'VXPG_UNCOMMITTED_COMMITTED';\n`);
+      const ok = await waitForMarker("VXPG_UNCOMMITTED_COMMITTED");
+      try {
+        child.stdin.write("\\q\n");
+        child.stdin.end();
+      } catch {
+        // ignore
+      }
+      return ok;
+    },
+    close() {
+      if (!child.killed) child.kill("SIGTERM");
     },
   };
 }
@@ -373,7 +476,7 @@ async function createPostgresVM(
   baseDiskId: DiskId,
   networkId: NetworkId,
   guestEnabled: boolean,
-  opts: { cpus: number; memoryMiB: number; sharedBuffers: string; maxConnections?: number },
+  opts: { cpus: number; memoryMiB: number; sharedBuffers: string; maxConnections?: number; extraArgs?: string[] },
 ): Promise<OciMachine> {
   const dsk = await withTransientRetry(() =>
     client.disk.copy(baseDiskId, { name: `${name}-boot` }, { wait: true }),
@@ -393,6 +496,7 @@ async function createPostgresVM(
         "-c", "listen_addresses=*",
         "-c", `shared_buffers=${opts.sharedBuffers}`,
         "-c", `max_connections=${opts.maxConnections ?? 64}`,
+        ...(opts.extraArgs ?? []),
       ],
       services: guestEnabled
         ? [{ service: GUEST_SERVICE_NAME, config: { password: DEFAULT_PG_PASSWORD, hostServiceUrl: HOST_SERVICE_URL, branchName: name } }]
@@ -426,6 +530,9 @@ export async function runWorkloadProof(
   const trials = opts.trials ?? 4;
   const cachePairs = opts.cachePairs ?? 6;
   const densityCount = opts.densityCount ?? 12;
+  const mainMemoryMiB = opts.mainMemoryMiB ?? 1024;
+  const sharedBuffers = opts.sharedBuffers ?? "320MB";
+  const logicalSubEnabled = !opts.skipSubscription;
 
   const ver = await client.cluster.version();
   const provenance = await collectProvenance(client);
@@ -436,19 +543,29 @@ export async function runWorkloadProof(
 
   const mainName = `prove-main-${stamp}`;
   const restoreName = `prove-restore-${stamp}`;
+  const pubName = `prove-pub-${stamp}`;
 
   const mainVm = await createPostgresVM(client, mainName, baseImg.disk, netId, guestEnabled, {
     cpus: 2,
-    memoryMiB: 1024,
-    sharedBuffers: "320MB",
+    memoryMiB: mainMemoryMiB,
+    sharedBuffers,
     maxConnections: 64,
   });
   const restoreVm = await createPostgresVM(client, restoreName, baseImg.disk, netId, guestEnabled, {
     cpus: 2,
-    memoryMiB: 1024,
-    sharedBuffers: "320MB",
+    memoryMiB: mainMemoryMiB,
+    sharedBuffers,
     maxConnections: 64,
   });
+  const pubVm = logicalSubEnabled
+    ? await createPostgresVM(client, pubName, baseImg.disk, netId, false, {
+        cpus: 1,
+        memoryMiB: 384,
+        sharedBuffers: "64MB",
+        maxConnections: 32,
+        extraArgs: ["-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10"],
+      })
+    : undefined;
 
   const registerTempBranch = (name: string, m: OciMachine, memoryMiB: number, cpus = 1) => {
     const now = new Date().toISOString();
@@ -470,8 +587,9 @@ export async function runWorkloadProof(
     store.upsertBranch(rec);
   };
 
-  registerTempBranch(mainName, mainVm, 1024, 2);
-  registerTempBranch(restoreName, restoreVm, 1024, 2);
+  registerTempBranch(mainName, mainVm, mainMemoryMiB, 2);
+  registerTempBranch(restoreName, restoreVm, mainMemoryMiB, 2);
+  if (pubVm) registerTempBranch(pubName, pubVm, 384, 1);
 
   const proxy = await startProxy({
     client,
@@ -484,10 +602,14 @@ export async function runWorkloadProof(
 
   const mainDsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${mainName}`;
   const restoreDsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${restoreName}`;
+  const pubDsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${pubName}`;
 
   try {
     await waitForPostgresReady(client, mainVm.id, DEFAULT_PG_PASSWORD, guestEnabled, 120_000);
     await waitForPostgresReady(client, restoreVm.id, DEFAULT_PG_PASSWORD, guestEnabled, 120_000);
+    if (pubVm) {
+      await waitForPostgresReady(client, pubVm.id, DEFAULT_PG_PASSWORD, false, 120_000);
+    }
 
     console.log(`[prove] Seeding ${rows.toLocaleString()} ledger rows into ${mainName}...`);
     const schemaSql = `
@@ -522,6 +644,15 @@ export async function runWorkloadProof(
         marker TEXT PRIMARY KEY,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
       );
+      CREATE TABLE uncommitted_probe (
+        id INTEGER PRIMARY KEY,
+        val INTEGER NOT NULL
+      );
+      INSERT INTO uncommitted_probe (id, val) VALUES (1, 100);
+      CREATE TABLE sub_events (
+        id SERIAL PRIMARY KEY,
+        tag TEXT NOT NULL
+      );
       INSERT INTO accounts (id, balance, payload)
       SELECT g, 1000, repeat(md5(g::text), 12)
       FROM generate_series(1, ${rows}) AS g;
@@ -537,6 +668,38 @@ export async function runWorkloadProof(
     const parentStartBaseline = await psqlExec(mainDsn, "SELECT pg_postmaster_start_time()::text;");
     console.log(`[prove] Seeded DB size: ${dbSizeMiB} MiB (${rows} accounts, expected ledger sum=${expectedLedgerSum})`);
 
+    // Configure live logical publication -> subscription between pubVm and mainVm if enabled
+    if (pubVm) {
+      const ipRes = await client.machine.exec(pubVm.id, ["sh", "-c", "ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1"], { timeout: 10 });
+      const pubIp = new TextDecoder().decode(ipRes.output).trim().split(/\s+/)[0]!;
+      if (!pubIp) throw new Error("Could not resolve eth0 IPv4 of logical publisher VM");
+      await psqlExec(
+        pubDsn,
+        `CREATE TABLE sub_events (id SERIAL PRIMARY KEY, tag TEXT NOT NULL);
+         INSERT INTO sub_events (tag) VALUES ('pub_seed_initial');
+         CREATE PUBLICATION vxpg_pub FOR TABLE sub_events;`,
+      );
+      await psqlExec(
+        mainDsn,
+        `CREATE SUBSCRIPTION vxpg_sub
+           CONNECTION 'host=${pubIp} port=5432 user=postgres password=${DEFAULT_PG_PASSWORD} dbname=postgres'
+           PUBLICATION vxpg_pub
+           WITH (copy_data = true, create_slot = true, enabled = true);`,
+      );
+      const subDeadline = Date.now() + 20_000;
+      let synced = false;
+      while (Date.now() < subDeadline) {
+        const cnt = Number(await psqlExec(mainDsn, "SELECT count(*)::bigint FROM sub_events WHERE tag = 'pub_seed_initial';"));
+        if (cnt >= 1) {
+          synced = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (!synced) throw new Error(`Logical subscription vxpg_sub did not replicate initial row from ${pubIp}`);
+      console.log(`[prove] Live logical replication active (${pubName} @ ${pubIp} -> ${mainName} via vxpg_sub)`);
+    }
+
     // ─── Experiment A: Concurrent-Writer Fork Correctness & pg_dump Baseline ───
     const loadTrials: LoadForkTrial[] = [];
     for (let t = 1; t <= trials; t++) {
@@ -545,6 +708,8 @@ export async function runWorkloadProof(
       const postMarker = `post_capture_t${t}`;
       const forkName = `prove-fork-t${t}-${stamp}`;
       const forkDsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${forkName}`;
+      const preUncommittedVal = 100 + (t - 1) * 1000;
+      const postUncommittedVal = 100 + t * 1000;
 
       await psqlExec(mainDsn, `INSERT INTO witness (marker) VALUES ('${preMarker}');`);
       // Ensure an inactive physical replication slot exists on parent so forkAudit must drop it in the fork.
@@ -554,6 +719,10 @@ export async function runWorkloadProof(
       );
       const pool = startConcurrentWriters(mainDsn, writers, rows);
       await pool.waitForProgress(Math.max(writers, 8), 20_000);
+
+      // Hold an open uncommitted parent transaction across capture/fork so we can verify
+      // the fork sees only pre-transaction committed values and holds no inherited row locks.
+      const uncommittedHandle = await openUncommittedUpdate(mainDsn, postUncommittedVal);
 
       // Hold an in-guest local psql backend across capture so both socket ends live inside guest RAM
       // and wake up in the CoW fork, exercising vxpg-guest's pg_terminate_backend() cleanup.
@@ -585,7 +754,7 @@ export async function runWorkloadProof(
       let postStart = "";
       let forkStart = "";
       let forkAudit: ForkAudit | null | undefined;
-      let writerStats = { committed: 0, failed: 0, maxCommitMs: 0, sampleErrors: [] as string[] };
+      let writerStats = { committed: 0, failed: 0, maxCommitMs: 0, maxGapMs: 0, sampleErrors: [] as string[] };
 
       try {
         const tf0 = Date.now();
@@ -596,6 +765,7 @@ export async function runWorkloadProof(
         pointId = forked.point.id;
         forkMachineId = forked.branch.machineId;
 
+        const parentUncommittedCommitted = await uncommittedHandle.commit();
         await psqlExec(mainDsn, `INSERT INTO witness (marker) VALUES ('${postMarker}');`);
         writerStats = await pool.stop();
         // Clean up the parent probe backend immediately so we don't wait out pg_sleep(20).
@@ -619,6 +789,57 @@ export async function runWorkloadProof(
         const forkSleepBackends = Number(
           await psqlExec(forkDsn, `SELECT count(*)::bigint FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND query LIKE '%${sleepTag}%';`),
         );
+
+        // Verify uncommitted parent txn isolation & zero inherited locks on fork
+        const forkUncommittedVal = Number(await psqlExec(forkDsn, "SELECT val FROM uncommitted_probe WHERE id = 1;"));
+        const parentUncommittedVal = Number(await psqlExec(mainDsn, "SELECT val FROM uncommitted_probe WHERE id = 1;"));
+        const forkIdleInTxn = Number(
+          await psqlExec(forkDsn, "SELECT count(*)::bigint FROM pg_stat_activity WHERE state = 'idle in transaction';"),
+        );
+        let forkNowaitOk = false;
+        try {
+          await psqlExec(forkDsn, "BEGIN; SELECT val FROM uncommitted_probe WHERE id = 1 FOR UPDATE NOWAIT; ROLLBACK;");
+          forkNowaitOk = true;
+        } catch {
+          forkNowaitOk = false;
+        }
+
+        // Verify logical subscription disabled on fork while parent still receives upstream writes
+        let forkSubEnabled = 0;
+        let forkApplyWorkers = 0;
+        let parentSubEnabled = 0;
+        let parentReceivedPub = 0;
+        let forkReceivedPub = 0;
+        if (pubVm) {
+          const pubTag = `post_fork_pub_t${t}`;
+          forkSubEnabled = Number(
+            await psqlExec(forkDsn, "SELECT count(*)::bigint FROM pg_subscription WHERE subname = 'vxpg_sub' AND subenabled;"),
+          );
+          parentSubEnabled = Number(
+            await psqlExec(mainDsn, "SELECT count(*)::bigint FROM pg_subscription WHERE subname = 'vxpg_sub' AND subenabled;"),
+          );
+          const applyDeadline = Date.now() + 2_500;
+          while (Date.now() < applyDeadline) {
+            forkApplyWorkers = Number(
+              await psqlExec(forkDsn, "SELECT count(*)::bigint FROM pg_stat_activity WHERE backend_type = 'logical replication apply worker';"),
+            );
+            if (forkApplyWorkers === 0) break;
+            await new Promise((r) => setTimeout(r, 150));
+          }
+          await psqlExec(pubDsn, `INSERT INTO sub_events (tag) VALUES ('${pubTag}');`);
+          const repDeadline = Date.now() + 10_000;
+          while (Date.now() < repDeadline) {
+            parentReceivedPub = Number(
+              await psqlExec(mainDsn, `SELECT count(*)::bigint FROM sub_events WHERE tag = '${pubTag}';`),
+            );
+            if (parentReceivedPub >= 1) break;
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          await new Promise((r) => setTimeout(r, 500));
+          forkReceivedPub = Number(
+            await psqlExec(forkDsn, `SELECT count(*)::bigint FROM sub_events WHERE tag = '${pubTag}';`),
+          );
+        }
 
         const prePresent = await psqlExec(forkDsn, `SELECT count(*) FROM witness WHERE marker = '${preMarker}';`);
         const postAbsent = await psqlExec(forkDsn, `SELECT count(*) FROM witness WHERE marker = '${postMarker}';`);
@@ -672,6 +893,35 @@ export async function runWorkloadProof(
             name: "inherited_replication_slot_dropped",
             ok: Boolean(forkAudit && forkAudit.droppedReplicationSlots >= 1 && forkProbeSlots === 0 && parentProbeSlots === 1),
             detail: `dropped=${forkAudit?.droppedReplicationSlots ?? 0} forkSlots=${forkProbeSlots} parentSlots=${parentProbeSlots}`,
+          },
+          ...(pubVm
+            ? [
+                {
+                  name: "inherited_subscription_disabled",
+                  ok: Boolean(forkAudit && forkAudit.disabledSubscriptions >= 1 && forkSubEnabled === 0 && forkApplyWorkers === 0),
+                  detail: `disabled=${forkAudit?.disabledSubscriptions ?? 0} forkSubEnabled=${forkSubEnabled} applyWorkers=${forkApplyWorkers}`,
+                },
+                {
+                  name: "parent_subscription_still_active",
+                  ok: parentSubEnabled === 1 && parentReceivedPub >= 1,
+                  detail: `parentSubEnabled=${parentSubEnabled} parentReceived=${parentReceivedPub}`,
+                },
+                {
+                  name: "fork_does_not_pull_upstream",
+                  ok: forkReceivedPub === 0,
+                  detail: `forkReceived=${forkReceivedPub}`,
+                },
+              ]
+            : []),
+          {
+            name: "fork_excludes_uncommitted_parent_txn",
+            ok: parentUncommittedCommitted && forkUncommittedVal === preUncommittedVal && parentUncommittedVal === postUncommittedVal,
+            detail: `forkVal=${forkUncommittedVal} (expected ${preUncommittedVal}) parentVal=${parentUncommittedVal} (expected ${postUncommittedVal})`,
+          },
+          {
+            name: "fork_has_no_inherited_txn_locks",
+            ok: forkIdleInTxn === 0 && forkNowaitOk,
+            detail: `idleInTxn=${forkIdleInTxn} nowaitOk=${forkNowaitOk}`,
           },
           {
             name: "zero_failed_writer_txns",
@@ -731,7 +981,7 @@ export async function runWorkloadProof(
           console.log(`     sample writer errors: ${writerStats.sampleErrors.join(" | ")}`);
         }
         console.log(
-          `  -> trial ${t}: fork=${totalForkReadyMs}ms (cap=${captureMs}ms), pg_dump/restore=${dumpRestoreMs}ms (${speedupVsDumpRestore}x), invariants=${invariantsPassed}/${invariants.length}, txns=${writerStats.committed} (fail=${writerStats.failed})`,
+          `  -> trial ${t}: fork=${totalForkReadyMs}ms (cap=${captureMs}ms), pg_dump/restore=${dumpRestoreMs}ms (${speedupVsDumpRestore}x), invariants=${invariantsPassed}/${invariants.length}, txns=${writerStats.committed} (fail=${writerStats.failed}, maxGap=${writerStats.maxGapMs}ms)`,
         );
 
         loadTrials.push({
@@ -741,6 +991,7 @@ export async function runWorkloadProof(
           committedTxns: writerStats.committed,
           failedTxns: writerStats.failed,
           maxWriterCommitMs: writerStats.maxCommitMs,
+          maxWriterGapMs: writerStats.maxGapMs,
           captureMs,
           forkMs,
           totalForkReadyMs,
@@ -756,6 +1007,7 @@ export async function runWorkloadProof(
           invariants,
         });
       } finally {
+        uncommittedHandle.close();
         await pool.stop().catch(() => undefined);
         await destroyBranch(client, store, forkName).catch(() => undefined);
         if (pointId) {
@@ -770,11 +1022,16 @@ export async function runWorkloadProof(
     }
 
     // ─── Experiment B: Warm shared_buffers Continuity (paired alternating trials) ───
-    // Drop the Experiment A probe slot on main before Experiment B so warm forks start clean.
+    // Drop the Experiment A probe slot and subscription on main before Experiment B so warm forks start clean.
     await psqlExec(
       mainDsn,
       "SELECT pg_drop_replication_slot('vxpg_probe') FROM pg_replication_slots WHERE slot_name = 'vxpg_probe';",
     ).catch(() => undefined);
+    if (pubVm) {
+      await psqlExec(mainDsn, "ALTER SUBSCRIPTION vxpg_sub DISABLE; ALTER SUBSCRIPTION vxpg_sub SET (slot_name = NONE); DROP SUBSCRIPTION vxpg_sub;").catch(
+        () => undefined,
+      );
+    }
     console.log(`[prove] Experiment B · ${cachePairs} alternating warm-vs-cold shared_buffers pairs...`);
     await psqlExec(mainDsn, "SELECT count(*), sum(balance), sum(length(payload)) FROM accounts; CHECKPOINT;", 60_000);
     const cachePoint = (await withTransientRetry(() =>
@@ -797,7 +1054,7 @@ export async function runWorkloadProof(
             { wait: true },
           );
           const m = extractArrived(arr) as OciMachine;
-          registerTempBranch(warmName, m, 1024);
+          registerTempBranch(warmName, m, mainMemoryMiB, 2);
           try {
             await waitForPostgresReady(client, m.id, DEFAULT_PG_PASSWORD, guestEnabled, 30_000);
             const dsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${warmName}`;
@@ -814,11 +1071,11 @@ export async function runWorkloadProof(
           // Cold disk-copy boot: clone disk via OCI image so Postgres restarts with empty shared_buffers.
           const m = await createPostgresVM(client, coldName, cacheBootDisk, netId, guestEnabled, {
             cpus: 2,
-            memoryMiB: 1024,
-            sharedBuffers: "320MB",
+            memoryMiB: mainMemoryMiB,
+            sharedBuffers,
             maxConnections: 64,
           });
-          registerTempBranch(coldName, m, 1024);
+          registerTempBranch(coldName, m, mainMemoryMiB, 2);
           try {
             await waitForPostgresReady(client, m.id, DEFAULT_PG_PASSWORD, guestEnabled, 120_000);
             const dsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${coldName}`;
@@ -1021,6 +1278,11 @@ export async function runWorkloadProof(
     const medianDumpRestoreMs = Math.round(median(loadTrials.map((t) => t.dumpRestoreMs)));
     const speedups = loadTrials.map((t) => t.speedupVsDumpRestore);
     const maxWriterCommitMs = Math.max(0, ...loadTrials.map((t) => t.maxWriterCommitMs));
+    const maxWriterGapMs = Math.max(0, ...loadTrials.map((t) => t.maxWriterGapMs));
+    const medianWarmFirstMs = round(median(warmPairs.map((p) => p.warmFirstQueryMs)), 2);
+    const medianColdFirstMs = round(median(warmPairs.map((p) => p.coldFirstQueryMs)), 2);
+    const medianWarmRepeatMs = round(median(warmPairs.map((p) => p.warmRepeatQueryMs)), 2);
+    const medianColdRepeatMs = round(median(warmPairs.map((p) => p.coldRepeatQueryMs)), 2);
 
     return {
       timestamp: new Date().toISOString(),
@@ -1028,6 +1290,18 @@ export async function runWorkloadProof(
       serviceImagesTag: provenance.serviceImagesTag,
       serviceImages: provenance.serviceImages,
       environment: provenance.environment,
+      config: {
+        rows,
+        writers,
+        trials,
+        cachePairs,
+        densityCount,
+        mainCpus: 2,
+        mainMemoryMiB,
+        sharedBuffers,
+        workerMemCmd: opts.workerMemCmd ?? "cat /proc/meminfo",
+        logicalSubscriptionEnabled: Boolean(pubVm),
+      },
       clusterBuild: ver.build,
       clusterRules: ver.rules,
       image: DEFAULT_PG_IMAGE,
@@ -1046,16 +1320,20 @@ export async function runWorkloadProof(
         minSpeedupVsDumpRestore: round(Math.min(...speedups), 2),
         maxSpeedupVsDumpRestore: round(Math.max(...speedups), 2),
         maxWriterCommitMs,
+        maxWriterGapMs,
         totalCommittedTxns,
         totalFailedTxns,
       },
       warmSharedBuffers: {
         pairs: warmPairs,
-        medianWarmFirstMs: round(median(warmPairs.map((p) => p.warmFirstQueryMs)), 2),
-        medianColdFirstMs: round(median(warmPairs.map((p) => p.coldFirstQueryMs)), 2),
+        medianWarmFirstMs,
+        medianColdFirstMs,
+        ratioOfMedians: round(medianColdFirstMs / Math.max(0.001, medianWarmFirstMs), 2),
         medianFirstQuerySpeedup: round(median(warmPairs.map((p) => p.firstQuerySpeedup)), 2),
         medianWarmSharedReadBlocks: Math.round(median(warmPairs.map((p) => p.warmSharedReadBlocks))),
         medianColdSharedReadBlocks: Math.round(median(warmPairs.map((p) => p.coldSharedReadBlocks))),
+        medianWarmRepeatMs,
+        medianColdRepeatMs,
       },
       cowMemoryDensity: densityResult,
     };
@@ -1063,17 +1341,19 @@ export async function runWorkloadProof(
     await proxy.close().catch(() => undefined);
     store.deleteBranch(mainName);
     store.deleteBranch(restoreName);
+    if (pubVm) store.deleteBranch(pubName);
     await removeMachineSafe(client, mainVm.id);
     await removeMachineSafe(client, restoreVm.id);
+    if (pubVm) await removeMachineSafe(client, pubVm.id);
   }
 }
 
 export function formatProofMarkdown(r: ProofReport): string {
   const lines: string[] = [];
   lines.push(`### Workload Proof Summary (${r.dbSizeMiB} MiB DB, ${r.dbRows.toLocaleString()} accounts)`);
-  lines.push(`- **Concurrent-writer fork correctness:** ${r.concurrentWriterFork.passedChecks}/${r.concurrentWriterFork.totalChecks} invariants passed | ${r.concurrentWriterFork.totalCommittedTxns} txns committed, ${r.concurrentWriterFork.totalFailedTxns} failed`);
-  lines.push(`- **Fork vs pg_dump/pg_restore:** **${r.concurrentWriterFork.medianForkReadyMs} ms** vs ${r.concurrentWriterFork.medianDumpRestoreMs} ms (median per-trial **${r.concurrentWriterFork.medianSpeedupVsDumpRestore}×**, ratio of medians **${r.concurrentWriterFork.ratioOfMedians}×**, range ${r.concurrentWriterFork.minSpeedupVsDumpRestore}×–${r.concurrentWriterFork.maxSpeedupVsDumpRestore}×, max commit ${r.concurrentWriterFork.maxWriterCommitMs} ms)`);
-  lines.push(`- **Warm shared_buffers first query:** **${r.warmSharedBuffers.medianWarmFirstMs} ms** (${r.warmSharedBuffers.medianWarmSharedReadBlocks} reads) vs ${r.warmSharedBuffers.medianColdFirstMs} ms (${r.warmSharedBuffers.medianColdSharedReadBlocks} reads) (**${r.warmSharedBuffers.medianFirstQuerySpeedup}×** faster)`);
+  lines.push(`- **Concurrent-writer fork correctness:** ${r.concurrentWriterFork.passedChecks}/${r.concurrentWriterFork.totalChecks} invariants passed | ${r.concurrentWriterFork.totalCommittedTxns} txns committed, ${r.concurrentWriterFork.totalFailedTxns} failed (max commit ${r.concurrentWriterFork.maxWriterCommitMs} ms, max writer gap ${r.concurrentWriterFork.maxWriterGapMs} ms)`);
+  lines.push(`- **Fork vs pg_dump/pg_restore:** **${r.concurrentWriterFork.medianForkReadyMs} ms** vs ${r.concurrentWriterFork.medianDumpRestoreMs} ms (median per-trial **${r.concurrentWriterFork.medianSpeedupVsDumpRestore}×**, ratio of medians **${r.concurrentWriterFork.ratioOfMedians}×**, range ${r.concurrentWriterFork.minSpeedupVsDumpRestore}×–${r.concurrentWriterFork.maxSpeedupVsDumpRestore}×)`);
+  lines.push(`- **Warm shared_buffers first query:** **${r.warmSharedBuffers.medianWarmFirstMs} ms** (${r.warmSharedBuffers.medianWarmSharedReadBlocks} reads) vs ${r.warmSharedBuffers.medianColdFirstMs} ms (${r.warmSharedBuffers.medianColdSharedReadBlocks} reads) (**${r.warmSharedBuffers.medianFirstQuerySpeedup}×** median / **${r.warmSharedBuffers.ratioOfMedians}×** ratio; repeats: ${r.warmSharedBuffers.medianWarmRepeatMs} ms warm vs ${r.warmSharedBuffers.medianColdRepeatMs} ms cold)`);
   if (r.cowMemoryDensity) {
     const d = r.cowMemoryDensity;
     lines.push(`- **${d.branchCount}-branch CoW RAM density (symmetric scan):** idle +${d.cowIdleAddedMiB} vs +${d.independentIdleAddedMiB} MiB (${d.idleMemorySavingsPct}%); post-query +${d.cowAddedMiB} vs +${d.independentAddedMiB} MiB (**${d.memorySavingsPct}% lower RAM**)`);

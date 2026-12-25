@@ -7,6 +7,7 @@ import { runDoctor } from "./doctor.js";
 import { testMigrationOnBranch } from "./migrate.js";
 import { formatProofMarkdown, runWorkloadProof } from "./prove.js";
 import { startProxy } from "./proxy.js";
+import { formatReconcileReport, reconcileCluster } from "./reconcile.js";
 import { StateStore } from "./store.js";
 import {
   captureBranchPoint,
@@ -72,10 +73,11 @@ Usage:
   vxpg host-events [name]
   vxpg host-probe <name>
   vxpg doctor [--json]
+  vxpg reconcile [--apply] [--json]
   vxpg destroy <name>
   vxpg proxy [--port 5432] [--ui-port 7543] [--default main]
   vxpg bench [--runs 3] [--out bench-results.json]
-  vxpg prove [--rows 300000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.20.json]
+  vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.20.json]
   vxpg demo [--keep]
 `);
 }
@@ -256,12 +258,25 @@ async function main(): Promise<void> {
           cachePairs: flags["cache-pairs"] ? Number(flags["cache-pairs"]) : undefined,
           densityCount: flags["density-count"] !== undefined ? Number(flags["density-count"]) : undefined,
           workerMemCmd: typeof flags["worker-mem-cmd"] === "string" ? flags["worker-mem-cmd"] : undefined,
+          mainMemoryMiB: flags.memory ? Number(flags.memory) : undefined,
+          sharedBuffers: typeof flags["shared-buffers"] === "string" ? flags["shared-buffers"] : undefined,
+          skipSubscription: Boolean(flags["skip-subscription"]),
         });
         writeFileSync(out, JSON.stringify(report, null, 2) + "\n", "utf8");
         console.log("\n" + formatProofMarkdown(report));
         console.log(`\nSaved workload proof JSON to ${out}`);
         if (!report.concurrentWriterFork.allInvariantsPassed) {
           process.exitCode = 1;
+        }
+        break;
+      }
+
+      case "reconcile": {
+        const report = await reconcileCluster(client, store, { apply: Boolean(flags.apply) });
+        if (flags.json) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(formatReconcileReport(report));
         }
         break;
       }

@@ -1,0 +1,105 @@
+# Reproducing `vxpg` Benchmarks & Workload Proofs
+
+This guide documents the exact commands, environment variables, and verification steps needed to reproduce all committed evidence in `docs/` — both offline (no cluster required) and live on any Virtax `0.1.20+` cluster.
+
+## 1. Offline Verification (60 seconds, zero cluster required)
+
+```bash
+npm ci
+npm run build
+npm test
+npm run verify:evidence
+```
+
+`scripts/verify-evidence.mjs` validates:
+- All micro-benchmark `n >= 3` runs, recomputed medians/min/max, and runtime-captured `commit` + `serviceImagesTag`.
+- Every Experiment A trial: `0` failed writer transactions, postmaster start continuity, distinct `WhoIs` machine ID, `forkAudit` health (`terminatedBackends >= 1`, `droppedReplicationSlots >= 1`, `disabledSubscriptions >= 1` when logical subscription proof is enabled, zero `auditErrors`), recomputed medians/ratios/min/max/maxCommit/maxGap.
+- Every Experiment B pair: recomputed warm/cold first-query medians, ratio of medians, median per-pair speedup, zero/lower warm shared disk reads, and recomputed repeat-query medians.
+- Experiment C symmetry: `queryVerifiedBranches.cow === branchCount` and `queryVerifiedBranches.independent === branchCount`, recomputed idle and post-query worker RAM deltas and savings percentages.
+- Byte-for-byte mirror equality between `docs/bench-results-virtax-0.1.20-l3.json` ↔ `site/bench-results.json` and `docs/proof-virtax-0.1.20.json` ↔ `site/proof-results.json`.
+
+## 2. Live Cluster Setup
+
+1. Install Virtax `0.1.20+` on an Ubuntu 24.04 host with KVM (`linux-image-generic-hwe-24.04` / kernel `6.17+` for `virtax-host-dkms`).
+2. Append [`cluster/services.snippet.toml`](../cluster/services.snippet.toml) (pinned to immutable GHCR commit tags) to your `cluster.toml`, then run:
+
+```bash
+./virtax-install up cluster.toml
+vx host-service list
+vx guest-service list
+```
+
+3. Install PostgreSQL 17 client tools (`psql`, `pg_dump`, `pg_restore` matching server major version 17):
+
+```bash
+export PATH="/usr/lib/postgresql/17/bin:$PATH"
+export VIRTAX_API="127.0.0.1"
+export VIRTAX_API_KEY="$(cat /path/to/.virtax-state/api-key)"
+export VXPG_ENVIRONMENT="<host description>"
+```
+
+4. Run cluster preflight and template initialization:
+
+```bash
+npm ci && npm run build
+node dist/cli.js init --force
+node dist/cli.js doctor
+```
+
+## 3. Running Micro-Benchmarks (`n = 3`)
+
+```bash
+node dist/cli.js bench --runs 3 --out docs/bench-results-virtax-0.1.20-l3.json
+```
+
+`bench.ts` automatically records `commit` (`git rev-parse HEAD`), live registered `serviceImages` / `serviceImagesTag` (queried from `client.guestService.list()` & `client.hostService.list()`), and `environment`.
+
+## 4. Running the Workload, Safety & Density Proof Suite (`vxpg prove`)
+
+### Standard run (~213 MiB, 450k accounts, 8 concurrent writers)
+```bash
+node dist/cli.js prove \
+  --rows 450000 \
+  --writers 8 \
+  --trials 4 \
+  --cache-pairs 6 \
+  --density-count 12 \
+  --memory 1024 \
+  --shared-buffers 320MB \
+  --worker-mem-cmd "cat /proc/meminfo" \
+  --out docs/proof-virtax-0.1.20.json
+```
+
+When running the CLI outside the Virtax worker node (for example, from an outer host against a nested KVM worker reachable via SSH), pass `--worker-mem-cmd`:
+
+```bash
+--worker-mem-cmd "ssh -n -o BatchMode=yes virtax-node cat /proc/meminfo"
+```
+
+### Large-DB run on a 32 GiB non-nested host (~475 MiB, 1M accounts)
+```bash
+node dist/cli.js prove \
+  --rows 1000000 \
+  --writers 8 \
+  --trials 4 \
+  --cache-pairs 6 \
+  --density-count 12 \
+  --memory 2048 \
+  --shared-buffers 1GB \
+  --worker-mem-cmd "cat /proc/meminfo" \
+  --out docs/proof-virtax-0.1.20.json
+```
+
+Experiment A automatically exercises:
+- 8 persistent pooled `psql` writers executing deadlock-free double-entry ledger transfers (`ORDER BY id FOR UPDATE`)
+- An in-guest local `psql` backend (`pg_sleep`) verifying `forkAudit.terminatedBackends >= 1`
+- An inactive physical replication slot (`vxpg_probe`) verifying `forkAudit.droppedReplicationSlots >= 1`
+- A live logical replication publisher VM (`prove-pub`, `wal_level=logical`) + `CREATE SUBSCRIPTION vxpg_sub` verifying `forkAudit.disabledSubscriptions >= 1`, `pg_subscription.subenabled = false`, and upstream write isolation (`--skip-subscription` disables if needed)
+- An open uncommitted parent transaction (`BEGIN; UPDATE uncommitted_probe ...`) held across capture and committed post-fork, verifying uncommitted rows are invisible in the fork and `SELECT ... FOR UPDATE NOWAIT` succeeds with zero inherited locks
+
+## 5. Crash-Safe Reconciliation Check
+
+```bash
+node dist/cli.js reconcile          # dry-run: lists orphan VMs/Points, stale records, pending ops
+node dist/cli.js reconcile --apply  # safely removes orphans and resolves interrupted journals
+```

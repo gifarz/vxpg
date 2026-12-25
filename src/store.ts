@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { BranchRecord, ClusterState, PointRecord, TemplateRecord } from "./types.js";
+import type { BranchRecord, ClusterState, PendingOp, PointRecord, TemplateRecord } from "./types.js";
 
 export function defaultStatePath(): string {
   const dir = process.env.VXPG_STATE_DIR || join(homedir(), ".vxpg");
@@ -14,6 +14,7 @@ function emptyState(): ClusterState {
     template: null,
     branches: {},
     points: {},
+    pendingOps: {},
   };
 }
 
@@ -37,6 +38,7 @@ export class StateStore {
       template: parsed.template ?? null,
       branches: parsed.branches ?? {},
       points: parsed.points ?? {},
+      pendingOps: parsed.pendingOps ?? {},
     };
   }
 
@@ -129,6 +131,29 @@ export class StateStore {
     }
     if (changed > 0) this.save();
     return changed;
+  }
+
+  beginOp(op: PendingOp): void {
+    if (!this.state.pendingOps) this.state.pendingOps = {};
+    this.state.pendingOps[op.id] = op;
+    this.save();
+  }
+
+  updateOp(id: string, patch: Partial<PendingOp>): void {
+    const existing = this.state.pendingOps?.[id];
+    if (!existing) return;
+    this.state.pendingOps![id] = { ...existing, ...patch };
+    this.save();
+  }
+
+  completeOp(id: string): void {
+    if (!this.state.pendingOps?.[id]) return;
+    delete this.state.pendingOps[id];
+    this.save();
+  }
+
+  listPendingOps(): PendingOp[] {
+    return Object.values(this.state.pendingOps ?? {}).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
   }
 
   buildTree(): Array<{ branch: BranchRecord; depth: number; children: string[] }> {

@@ -35,7 +35,7 @@ Copy-on-write database forks · Checkpoint-coordinated Points · Reversible roll
     <td align="center" width="25%"><b>56 / 56</b><br/><sub>under-load invariants passed<br/>(3,930 txns · 0 failed · slot+backend cleanup)</sub></td>
     <td align="center" width="25%"><b>2.17× / 2.23×</b><br/><sub>faster warm first query<br/>(0 vs 6,257 shared disk reads)</sub></td>
     <td align="center" width="25%"><b>87% / 46.6%</b><br/><sub>lower worker RAM (12 branches)<br/>(idle / post-identical-scan)</sub></td>
-    <td align="center" width="25%"><b>29 / 29</b><br/><sub>unit tests passing in CI<br/>(18 TS · 11 Go) + <code>verify:evidence</code></sub></td>
+    <td align="center" width="25%"><b>31 / 31</b><br/><sub>unit tests passing in CI<br/>(20 TS · 11 Go) + <code>verify:evidence</code></sub></td>
   </tr>
 </table>
 
@@ -50,7 +50,7 @@ npm ci && npm test && npm run verify:evidence
 
 Expected output:
 ```text
-Test Files  5 passed (5) | Tests  18 passed (18)
+Test Files  5 passed (5) | Tests  20 passed (20)
 [OK]   docs/bench-results-virtax-0.1.20-l3.json (7 metrics, n>=3, commit=6355a6c, ...)
 [OK]   docs/proof-virtax-0.1.20.json (56/56 invariants, 1.64x median / 1.75x ratio-of-medians vs pg_dump/restore, 2.17x median / 2.23x ratio warm first query, repeat 95.1ms warm vs 35.43ms cold, 87% idle / 46.6% post-query RAM saved, ...)
 [OK]   mirror site/bench-results.json === docs/bench-results-virtax-0.1.20-l3.json (byte-for-byte)
@@ -261,6 +261,7 @@ node dist/cli.js tree
 | Command | Description |
 |---|---|
 | `vxpg doctor [--json]` | Verify API connectivity, worker health, registered services, template & `psql` |
+| `vxpg reconcile [--apply] [--json]` | Detect & clean orphan `vxpg` VMs/Points, stale state records, and interrupted pending ops |
 | `vxpg demo [--keep]` | Run the full 7-stage narrated showcase end-to-end |
 | `vxpg init [--memory 512] [--cpus 1] [--force]` | Build & pin the warm PostgreSQL 17 template Point |
 | `vxpg create <name> [--idle 120]` | Start a branch from the pinned template |
@@ -278,7 +279,7 @@ node dist/cli.js tree
 | `vxpg host-probe <name>` | Exercise `virtax.cluster.Hosted/Call` (`vxpg-host` → `vxpg-guest`) |
 | `vxpg proxy [--port 5432] [--ui-port 7543]` | PG v3 Wake-on-Connect proxy + Live Web Lineage UI |
 | `vxpg bench [--runs 3] [--out bench-results.json]` | Run reproducible micro-benchmarks |
-| `vxpg prove [--rows 300000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12]` | Run under-load fork correctness, warm `shared_buffers`, and CoW density proof suite |
+| `vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--worker-mem-cmd "..."]` | Run under-load fork correctness (incl. logical subscription & uncommitted txn probes), warm `shared_buffers`, and symmetric CoW density proof suite (see [`docs/REPRODUCE.md`](docs/REPRODUCE.md)) |
 | `npm run verify:evidence` | Offline verifier checking committed benchmark + proof JSON invariants & medians |
 | `vxpg destroy <name>` | Cleanly remove branch machine, disks, and points |
 
@@ -289,7 +290,7 @@ node dist/cli.js tree
 ```text
 .github/workflows/ci-publish.yml   CI (npm test, go vet, go test, verify:evidence) + GHCR publish
 cluster/services.snippet.toml      cluster.toml snippet pinned to verified GHCR SHA tags
-docs/                              Raw benchmark & workload proof artifacts (Virtax 0.1.20, L3 nested KVM)
+docs/                              Raw benchmark & workload proof artifacts (Virtax 0.1.20, L3 nested KVM) + REPRODUCE.md
 scripts/verify-evidence.mjs        Offline evidence verifier (recomputes medians/ratios + mirror diff)
 scripts/build-services.sh          Local Docker build & push helper for custom tags
 services/
@@ -303,6 +304,7 @@ src/
   diff.ts                          Cross-branch table row / byte-size / LSN diff engine
   bench.ts                         End-to-end benchmark harness (incl. real psql Wake-on-Connect)
   doctor.ts                        Cluster pre-flight checker
+  reconcile.ts                     Crash-safe orphan VM/Point & pending-op journal reconciler
   demo.ts                          7-stage live showcase runner
   store.ts                         Atomic JSON state store & lineage tree builder
   ui.ts                            Built-in Live Lineage DAG & Hook Timeline dashboard

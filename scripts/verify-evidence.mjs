@@ -121,6 +121,19 @@ function verifyProof(path) {
   assert(cwf.maxSpeedupVsDumpRestore === expectedMaxSpeedup, `${path}: maxSpeedupVsDumpRestore mismatch`);
   assert(cwf.maxWriterCommitMs === expectedMaxCommit, `${path}: maxWriterCommitMs mismatch`);
 
+  if (typeof cwf.maxWriterGapMs === "number") {
+    const expectedMaxGap = Math.max(...cwf.trials.map((t) => t.maxWriterGapMs ?? 0));
+    assert(cwf.maxWriterGapMs === expectedMaxGap, `${path}: maxWriterGapMs ${cwf.maxWriterGapMs} != ${expectedMaxGap}`);
+  }
+  if (data.config?.logicalSubscriptionEnabled) {
+    for (const t of cwf.trials) {
+      assert(
+        t.forkAudit && t.forkAudit.disabledSubscriptions >= 1,
+        `${path} trial ${t.trial}: expected disabledSubscriptions >= 1, got ${t.forkAudit?.disabledSubscriptions}`,
+      );
+    }
+  }
+
   // 2. Warm shared_buffers continuity (recomputed medians including repeat queries)
   const wsb = data.warmSharedBuffers;
   assert(wsb && Array.isArray(wsb.pairs) && wsb.pairs.length >= 2, `${path}: missing warmSharedBuffers.pairs`);

@@ -1,0 +1,207 @@
+import type { Client, MachineId, PointId } from "virtax";
+import type { StateStore } from "./store.js";
+import type { PendingOp } from "./types.js";
+
+export interface ReconcileFinding {
+  kind: "orphan-machine" | "orphan-point" | "stale-branch" | "pending-op";
+  id: string;
+  name?: string;
+  detail: string;
+  cleaned: boolean;
+  error?: string;
+}
+
+export interface ReconcileReport {
+  applied: boolean;
+  timestamp: string;
+  findings: ReconcileFinding[];
+  pendingOps: PendingOp[];
+  summary: {
+    orphanMachines: number;
+    orphanPoints: number;
+    staleBranches: number;
+    pendingOps: number;
+    cleanedCount: number;
+  };
+}
+
+function isVxpgMachine(m: { name?: string; labels?: Readonly<Record<string, string>>; tags?: readonly string[] }): boolean {
+  if (m.labels && typeof m.labels["vxpg.branch"] === "string") return true;
+  if (Array.isArray(m.tags) && m.tags.includes("vxpg")) return true;
+  if (typeof m.name === "string" && m.name.startsWith("vxpg-")) return true;
+  return false;
+}
+
+export async function reconcileCluster(
+  client: Client,
+  store: StateStore,
+  options: { apply?: boolean } = {},
+): Promise<ReconcileReport> {
+  const apply = Boolean(options.apply);
+  const findings: ReconcileFinding[] = [];
+  const pendingOps = store.listPendingOps();
+
+  const knownBranchMachineIds = new Set(store.listBranches().map((b) => b.machineId));
+  const knownPointIds = new Set(store.listPoints().map((p) => p.id));
+  const tpl = store.getTemplate();
+  if (tpl?.pointId) knownPointIds.add(tpl.pointId);
+
+  // 1. Scan cluster machines for vxpg-labeled orphans not present in state.json
+  const liveMachineIds = new Set<string>();
+  try {
+    const machines = await client.machine.list();
+    for (const m of machines) {
+      liveMachineIds.add(m.id);
+      if (isVxpgMachine(m) && !knownBranchMachineIds.has(m.id)) {
+        const finding: ReconcileFinding = {
+          kind: "orphan-machine",
+          id: m.id,
+          name: m.name,
+          detail: `Cluster machine "${m.name}" (${m.phase}) is labeled vxpg but untracked in state.json`,
+          cleaned: false,
+        };
+        if (apply) {
+          try {
+            try {
+              await client.machine.stop(m.id as MachineId, { force: true, wait: true });
+            } catch {
+              // may already be stopped
+            }
+            await client.machine.remove(m.id as MachineId, { disks: "all" });
+            finding.cleaned = true;
+          } catch (err) {
+            finding.error = err instanceof Error ? err.message : String(err);
+          }
+        }
+        findings.push(finding);
+      }
+    }
+  } catch {
+    // Cluster may not support listing in minimal mocks
+  }
+
+  // 2. Scan state.json branches whose Virtax machine no longer exists
+  if (liveMachineIds.size > 0 || store.listBranches().length > 0) {
+    let listSupported = false;
+    try {
+      await client.machine.list();
+      listSupported = true;
+    } catch {
+      listSupported = false;
+    }
+    if (listSupported) {
+      for (const b of store.listBranches()) {
+        if (!liveMachineIds.has(b.machineId)) {
+          const finding: ReconcileFinding = {
+            kind: "stale-branch",
+            id: b.machineId,
+            name: b.name,
+            detail: `Branch "${b.name}" points to missing machine ${b.machineId}`,
+            cleaned: false,
+          };
+          if (apply) {
+            store.deleteBranch(b.name);
+            finding.cleaned = true;
+          }
+          findings.push(finding);
+        }
+      }
+    }
+  }
+
+  // 3. Scan cluster points for vxpg-* orphan points not in state.json or template
+  try {
+    const points = await client.point.list();
+    for (const p of points) {
+      if (typeof p.name === "string" && p.name.startsWith("vxpg-") && !knownPointIds.has(p.id)) {
+        const finding: ReconcileFinding = {
+          kind: "orphan-point",
+          id: p.id,
+          name: p.name,
+          detail: `Cluster point "${p.name}" (${p.id}) is untracked in state.json`,
+          cleaned: false,
+        };
+        if (apply) {
+          try {
+            await client.point.remove(p.id as PointId);
+            finding.cleaned = true;
+          } catch (err) {
+            finding.error = err instanceof Error ? err.message : String(err);
+          }
+        }
+        findings.push(finding);
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // 4. Inspect interrupted pending operations from the local crash-safe journal
+  for (const op of pendingOps) {
+    const finding: ReconcileFinding = {
+      kind: "pending-op",
+      id: op.id,
+      name: op.branch,
+      detail: `Interrupted ${op.kind} op for "${op.branch}" stopped at step "${op.step}" (started ${op.startedAt})`,
+      cleaned: false,
+    };
+    if (apply) {
+      for (const mid of op.createdMachineIds) {
+        if (!knownBranchMachineIds.has(mid)) {
+          try {
+            await client.machine.stop(mid as MachineId, { force: true, wait: true }).catch(() => undefined);
+            await client.machine.remove(mid as MachineId, { disks: "all" });
+          } catch {
+            // already cleaned above or missing
+          }
+        }
+      }
+      for (const pid of op.createdPointIds) {
+        if (!knownPointIds.has(pid)) {
+          try {
+            await client.point.remove(pid as PointId);
+          } catch {
+            // already cleaned above or missing
+          }
+        }
+      }
+      store.completeOp(op.id);
+      finding.cleaned = true;
+    }
+    findings.push(finding);
+  }
+
+  const summary = {
+    orphanMachines: findings.filter((f) => f.kind === "orphan-machine").length,
+    orphanPoints: findings.filter((f) => f.kind === "orphan-point").length,
+    staleBranches: findings.filter((f) => f.kind === "stale-branch").length,
+    pendingOps: findings.filter((f) => f.kind === "pending-op").length,
+    cleanedCount: findings.filter((f) => f.cleaned).length,
+  };
+
+  return {
+    applied: apply,
+    timestamp: new Date().toISOString(),
+    findings,
+    pendingOps,
+    summary,
+  };
+}
+
+export function formatReconcileReport(r: ReconcileReport): string {
+  if (r.findings.length === 0) {
+    return `[OK] Cluster state is clean (0 orphan machines, 0 orphan points, 0 stale branches, 0 pending ops).`;
+  }
+  const lines: string[] = [];
+  lines.push(
+    `Reconcile (${r.applied ? "APPLY" : "DRY-RUN"}): ${r.summary.orphanMachines} orphan machine(s), ${r.summary.orphanPoints} orphan point(s), ${r.summary.staleBranches} stale branch(es), ${r.summary.pendingOps} pending op(s)`,
+  );
+  for (const f of r.findings) {
+    const tag = f.cleaned ? "[CLEANED]" : f.error ? "[ERROR]  " : "[FOUND]  ";
+    lines.push(`  ${tag} ${f.kind.padEnd(15)} ${f.id} — ${f.detail}${f.error ? ` (${f.error})` : ""}`);
+  }
+  if (!r.applied) {
+    lines.push(`\nRun "vxpg reconcile --apply" to clean up these items.`);
+  }
+  return lines.join("\n");
+}

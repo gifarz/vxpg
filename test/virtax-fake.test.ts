@@ -8,6 +8,7 @@ import type { Client } from "virtax";
 import { StateStore } from "../src/store.js";
 import { runDoctor } from "../src/doctor.js";
 import { testMigrationOnBranch } from "../src/migrate.js";
+import { reconcileCluster } from "../src/reconcile.js";
 import {
   createBranchFromTemplate,
   ensureBaseTemplate,
@@ -238,6 +239,118 @@ describe("virtax fake control plane integration", () => {
       expect(failRes.ok).toBe(false);
       expect(failRes.error).toContain("syntax error");
       expect(store.getBranch("mig-fail")).toBeUndefined();
+    } finally {
+      await client.close();
+      await fake.close();
+    }
+  });
+
+  it("promoteBranch fails loudly and preserves state if safety Point capture fails", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "vxpg-promote-fail-"));
+    const store = new StateStore(join(tempDir, "state.json"));
+    const now = new Date().toISOString();
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: "pnt_tpl",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+    store.upsertBranch({
+      name: "release",
+      machineId: "mch_rel",
+      networkId: "net_1",
+      parentBranch: "main",
+      sourcePointId: "pnt_fork",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+
+    const mockClient = {
+      machine: {
+        async get(id: string) {
+          return { id, phase: "running" };
+        },
+        async exec() {
+          return { code: 0, output: new TextEncoder().encode("f|0/3000000\n"), errors: new Uint8Array() };
+        },
+        async capture() {
+          throw new Error("storage pool offline");
+        },
+      },
+    } as unknown as Client;
+
+    await expect(promoteBranch(mockClient, store, "release", "main")).rejects.toThrow(
+      /Promote aborted: pre-promote safety Point capture failed/,
+    );
+    expect(store.getBranch("main")?.machineId).toBe("mch_main");
+    expect(store.getBranch("release")?.machineId).toBe("mch_rel");
+    expect(store.listPendingOps()).toHaveLength(0);
+  });
+
+  it("reconcileCluster detects and cleans orphan machines, stale records, and interrupted pending ops", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "vxpg-reconcile-"));
+    const store = new StateStore(join(tempDir, "state.json"));
+    const fake = await control({
+      exec: async ({ command }) => {
+        if (command.includes("SELECT pg_current_wal_lsn()::text")) {
+          return { code: 0, output: "0/1A2B3C4\n" };
+        }
+        return { code: 0, output: "OK\n" };
+      },
+    });
+    const client = await connect({ endpoint: "fake.local", apiKey: "test-key" });
+    try {
+      await ensureBaseTemplate(client, store, { memoryMiB: 512, cpus: 1 });
+      await createBranchFromTemplate(client, store, "main");
+      const { branch: orphan } = await forkBranch(client, store, "main", "orphan-dev");
+
+      store.deleteBranch("orphan-dev");
+      store.upsertBranch({
+        ...orphan,
+        name: "ghost-branch",
+        machineId: "mch_does_not_exist_1234",
+      });
+      store.beginOp({
+        id: "fork-orphan-dev-crash",
+        kind: "fork",
+        startedAt: new Date().toISOString(),
+        branch: "orphan-dev",
+        step: "waiting-ready",
+        createdMachineIds: [orphan.machineId],
+        createdDiskIds: [],
+        createdPointIds: [],
+      });
+
+      const dry = await reconcileCluster(client, store, { apply: false });
+      expect(dry.summary.orphanMachines).toBeGreaterThanOrEqual(1);
+      expect(dry.summary.staleBranches).toBe(1);
+      expect(dry.summary.pendingOps).toBe(1);
+      expect(dry.summary.cleanedCount).toBe(0);
+
+      const applied = await reconcileCluster(client, store, { apply: true });
+      expect(applied.summary.cleanedCount).toBeGreaterThanOrEqual(3);
+      expect(store.getBranch("ghost-branch")).toBeUndefined();
+      expect(store.listPendingOps()).toHaveLength(0);
+
+      const after = await reconcileCluster(client, store, { apply: false });
+      expect(after.summary.orphanMachines).toBe(0);
+      expect(after.summary.staleBranches).toBe(0);
+      expect(after.summary.pendingOps).toBe(0);
     } finally {
       await client.close();
       await fake.close();
