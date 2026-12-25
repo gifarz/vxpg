@@ -760,27 +760,29 @@ export async function runWorkloadProof(
   const provenance = await collectProvenance(client);
   const netId = await ensureNetwork(client);
   const guestEnabled = await hasGuestService(client);
-  const baseImg = await client.image.oci(DEFAULT_PG_IMAGE);
+  const existingBase = (await client.disk.list()).find((d) => d.name === "vxpg-pg17-base");
+  const baseDiskId =
+    existingBase?.id ?? (await client.image.oci(DEFAULT_PG_IMAGE, { name: "vxpg-pg17-base" })).disk;
   const stamp = Date.now().toString(36).slice(-4);
 
   const mainName = `prove-main-${stamp}`;
   const restoreName = `prove-restore-${stamp}`;
   const pubName = `prove-pub-${stamp}`;
 
-  const mainVm = await createPostgresVM(client, mainName, baseImg.disk, netId, guestEnabled, {
+  const mainVm = await createPostgresVM(client, mainName, baseDiskId, netId, guestEnabled, {
     cpus: 2,
     memoryMiB: mainMemoryMiB,
     sharedBuffers,
     maxConnections: 64,
   });
-  const restoreVm = await createPostgresVM(client, restoreName, baseImg.disk, netId, guestEnabled, {
+  const restoreVm = await createPostgresVM(client, restoreName, baseDiskId, netId, guestEnabled, {
     cpus: 2,
     memoryMiB: mainMemoryMiB,
     sharedBuffers,
     maxConnections: 64,
   });
   const pubVm = logicalSubEnabled
-    ? await createPostgresVM(client, pubName, baseImg.disk, netId, false, {
+    ? await createPostgresVM(client, pubName, baseDiskId, netId, false, {
         cpus: 1,
         memoryMiB: 384,
         sharedBuffers: "64MB",
@@ -788,6 +790,9 @@ export async function runWorkloadProof(
         extraArgs: ["-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10"],
       })
     : undefined;
+  let mainRemoved = false;
+  let restoreRemoved = false;
+  let pubRemoved = false;
 
   const registerTempBranch = (name: string, m: OciMachine, memoryMiB: number, cpus = 1) => {
     const now = new Date().toISOString();
@@ -1274,7 +1279,15 @@ export async function runWorkloadProof(
           console.warn(`[prove] warning: subscription cleanup failed (${stmt}): ${err instanceof Error ? err.message : String(err)}`);
         }
       }
+      // Free Exp A publisher VM + disk immediately after subscription cleanup
+      store.deleteBranch(pubName);
+      await removeMachineSafe(client, pubVm.id);
+      pubRemoved = true;
     }
+    // Free Exp A pg_restore VM + disk immediately after Experiment A
+    store.deleteBranch(restoreName);
+    await removeMachineSafe(client, restoreVm.id);
+    restoreRemoved = true;
     console.log(`[prove] Experiment B · ${cachePairs} alternating warm-vs-cold shared_buffers pairs...`);
     await psqlExec(mainDsn, "SELECT count(*), sum(balance), sum(length(payload)) FROM accounts; CHECKPOINT;", 60_000);
     const cachePoint = (await withTransientRetry(() =>
@@ -1367,7 +1380,7 @@ export async function runWorkloadProof(
       console.log(`[prove] Experiment C · ${densityCount}-branch CoW RAM density vs independent DBs...`);
       const guestMem = 384;
       const srcName = `prove-dsrc-${stamp}`;
-      const srcVm = await createPostgresVM(client, srcName, baseImg.disk, netId, guestEnabled, {
+      const srcVm = await createPostgresVM(client, srcName, baseDiskId, netId, guestEnabled, {
         cpus: 1,
         memoryMiB: guestMem,
         sharedBuffers: "128MB",
@@ -2096,6 +2109,11 @@ export async function runWorkloadProof(
       }
     }
 
+    // Release mainVm before Experiment H so the VirtaX storage pool has maximum headroom for 16 chronological Points.
+    store.deleteBranch(mainName);
+    await removeMachineSafe(client, mainVm.id);
+    mainRemoved = true;
+
     // ─── Experiment H: Automated O(log N) VirtaX CoW Point Regression Bisection ───
     let livePointBisect: LivePointBisectResult | undefined;
     {
@@ -2105,7 +2123,7 @@ export async function runWorkloadProof(
         `[prove] Experiment H · O(log N) CoW Point regression bisection (${totalPoints} Points, hidden corruption at Point #${corruptIdx})...`,
       );
       const bisectSrcName = `prove-bisect-src-${stamp}`;
-      const bisectVm = await createPostgresVM(client, bisectSrcName, baseImg.disk, netId, guestEnabled, {
+      const bisectVm = await createPostgresVM(client, bisectSrcName, baseDiskId, netId, guestEnabled, {
         cpus: 1,
         memoryMiB: 384,
         sharedBuffers: "64MB",
@@ -2292,9 +2310,9 @@ export async function runWorkloadProof(
     store.deleteBranch(mainName);
     store.deleteBranch(restoreName);
     if (pubVm) store.deleteBranch(pubName);
-    await removeMachineSafe(client, mainVm.id);
-    await removeMachineSafe(client, restoreVm.id);
-    if (pubVm) await removeMachineSafe(client, pubVm.id);
+    if (!mainRemoved) await removeMachineSafe(client, mainVm.id);
+    if (!restoreRemoved) await removeMachineSafe(client, restoreVm.id);
+    if (pubVm && !pubRemoved) await removeMachineSafe(client, pubVm.id);
   }
 }
 
