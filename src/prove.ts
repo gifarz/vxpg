@@ -569,7 +569,7 @@ export async function runWorkloadProof(
       let localBackendSeen = false;
       while (Date.now() < sleepDeadline) {
         const cnt = Number(
-          await psqlExec(mainDsn, `SELECT count(*)::bigint FROM pg_stat_activity WHERE query LIKE '%${sleepTag}%';`),
+          await psqlExec(mainDsn, `SELECT count(*)::bigint FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND query LIKE '%${sleepTag}%';`),
         );
         if (cnt >= 1) {
           localBackendSeen = true;
@@ -617,7 +617,7 @@ export async function runWorkloadProof(
           await psqlExec(mainDsn, "SELECT count(*)::bigint FROM pg_replication_slots WHERE slot_name = 'vxpg_probe';"),
         );
         const forkSleepBackends = Number(
-          await psqlExec(forkDsn, `SELECT count(*)::bigint FROM pg_stat_activity WHERE query LIKE '%${sleepTag}%';`),
+          await psqlExec(forkDsn, `SELECT count(*)::bigint FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND query LIKE '%${sleepTag}%';`),
         );
 
         const prePresent = await psqlExec(forkDsn, `SELECT count(*) FROM witness WHERE marker = '${preMarker}';`);
