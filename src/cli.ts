@@ -75,7 +75,7 @@ Usage:
   vxpg destroy <name>
   vxpg proxy [--port 5432] [--ui-port 7543] [--default main]
   vxpg bench [--runs 3] [--out bench-results.json]
-  vxpg prove [--rows 300000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.19.json]
+  vxpg prove [--rows 300000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.20.json]
   vxpg demo [--keep]
 `);
 }
@@ -248,7 +248,7 @@ async function main(): Promise<void> {
       }
 
       case "prove": {
-        const out = typeof flags.out === "string" ? flags.out : "docs/proof-virtax-0.1.19.json";
+        const out = typeof flags.out === "string" ? flags.out : "docs/proof-virtax-0.1.20.json";
         const report = await runWorkloadProof(client, store, {
           rows: flags.rows ? Number(flags.rows) : undefined,
           writers: flags.writers ? Number(flags.writers) : undefined,

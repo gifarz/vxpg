@@ -20,10 +20,8 @@ function assert(cond, msg) {
 }
 
 function verifyBench(path) {
-  if (!existsSync(path)) {
-    console.log(`[SKIP] ${path} not found`);
-    return;
-  }
+  assert(existsSync(path), `${path}: required benchmark artifact is missing`);
+  if (!existsSync(path)) return;
   const raw = readFileSync(path, "utf8");
   const data = JSON.parse(raw);
   assert(Array.isArray(data.metrics) && data.metrics.length >= 6, `${path}: expected >= 6 metrics`);
@@ -40,10 +38,8 @@ function verifyBench(path) {
 }
 
 function verifyProof(path) {
-  if (!existsSync(path)) {
-    console.log(`[SKIP] ${path} not yet generated`);
-    return;
-  }
+  assert(existsSync(path), `${path}: required proof artifact is missing`);
+  if (!existsSync(path)) return;
   const raw = readFileSync(path, "utf8");
   const data = JSON.parse(raw);
 
@@ -84,8 +80,8 @@ function verifyProof(path) {
   );
 }
 
-verifyBench(resolve("docs/bench-results-virtax-0.1.19-l3.json"));
-verifyProof(resolve("docs/proof-virtax-0.1.19.json"));
+verifyBench(resolve("docs/bench-results-virtax-0.1.20-l3.json"));
+verifyProof(resolve("docs/proof-virtax-0.1.20.json"));
 if (process.exitCode && process.exitCode !== 0) {
   process.exit(process.exitCode);
 }

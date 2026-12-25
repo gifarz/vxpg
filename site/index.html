@@ -52,14 +52,14 @@
 
   <main id="main">
     <section class="container hero">
-      <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>Verified on Virtax 0.1.19</span>
+      <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>Verified on Virtax 0.1.20</span>
       <h1 class="heading-1 hero-title">Branch PostgreSQL like Git.<br/>Hibernate to zero.</h1>
       <p class="body-3 hero-sub">Copy on write PostgreSQL 17 databases built natively on Virtax microVMs, Guest lifecycle hooks, Host WhoIs identity verification, and a Wake on Connect wire proxy.</p>
       <div class="hero-actions">
         <a class="btn btn-primary button-md" href="/tutorial">Start the tutorial</a>
         <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
-      <p class="caption-4 hero-proof">6.3× faster than cold OCI boot · 473 ms capture · 1.37 s Wake on Connect · 25 of 25 CI tests passing</p>
+      <p class="caption-4 hero-proof">48 of 48 live invariants · 89.2% lower RAM · 2.78× faster warm query · 29 of 29 CI tests passing</p>
 
       <div class="showcase" role="region" aria-label="Live Virtax execution preview">
         <div class="showcase-grid">
@@ -71,26 +71,27 @@
                 <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="whois">WhoIs</button>
               </div>
               <div class="pane-actions">
-                <span class="caption-5 t-dim pane-meta">virtax 0.1.19 · L3 nested KVM</span>
+                <span class="caption-5 t-dim pane-meta">virtax 0.1.20 · L3 nested KVM</span>
                 <button class="copy-btn caption-5" id="showcase-copy-btn" type="button">Copy</button>
               </div>
             </div>
             <pre class="terminal-body" data-showcase-panel="fork"><span class="t-dim">$</span> node dist/cli.js demo
 
 <span class="t-info">━━━ 3/7 · Instant Copy-on-Write Fork ━━━</span>
-Captured Point <span class="t-ok">pnt_b5df7c572960b23527f4</span> in <span class="t-ok">475 ms</span> (CHECKPOINT hook)
-Forked <span class="t-ok">"demo-fork-kxyg"</span> (mch_ba0b2588e6cfb0d6b95f) in <span class="t-ok">1332 ms</span>
+Captured Point <span class="t-ok">pnt_f7a84d73a940f6c2ec53</span> in <span class="t-ok">544 ms</span> (CHECKPOINT hook)
+Forked <span class="t-ok">"demo-fork-pww7"</span> (mch_5adf7c7fae259aa6ff6e) in <span class="t-ok">1186 ms</span>
 Post-fork guest identity verified via WhoIs:
-  guest.machineId = <span class="t-ok">mch_ba0b2588e6cfb0d6b95f</span>
-  parent.machineId = mch_5a067425adfd45866c63
+  guest.machineId = <span class="t-ok">mch_5adf7c7fae259aa6ff6e</span>
+  parent.machineId = mch_eb2028cdf1c2b8ba846c
+forkAudit: whoIs=<span class="t-ok">true</span> inRecovery=<span class="t-ok">false</span> writeProbe=<span class="t-ok">true</span>
 
 Latest _vxpg_lineage rows inside fork:
-  #3 machine=<span class="t-ok">mch_ba0b2588e6cfb0d6b95f</span> event=forked-from-point
-  #2 machine=<span class="t-info">mch_5a067425adfd45866c63</span> event=forked-from-point
-  #1 machine=<span class="t-dim">mch_9d6d767ef382662f8184</span> event=template-initialized</pre>
+  #5 machine=<span class="t-ok">mch_5adf7c7fae259aa6ff6e</span> event=forked-from-point
+  #3 machine=<span class="t-info">mch_eb2028cdf1c2b8ba846c</span> event=forked-from-point
+  #1 machine=<span class="t-dim">mch_0d89f6a50a61072765c6</span> event=template-initialized</pre>
 
             <pre class="terminal-body hidden" data-showcase-panel="wake"><span class="t-dim">$</span> node dist/cli.js hibernate main
-Hibernated "main" in <span class="t-ok">573 ms</span> (0 worker CPU and RAM held)
+Hibernated "main" in <span class="t-ok">611 ms</span> (0 worker CPU and RAM held)
 
 <span class="t-dim">$</span> psql "postgres://postgres:vxpg@127.0.0.1:5432/main" \
     -tAc "SELECT count(*) FROM customers;"
@@ -98,18 +99,18 @@ Hibernated "main" in <span class="t-ok">573 ms</span> (0 worker CPU and RAM held
 <span class="t-info">[proxy]</span> Single-flight wake started for "main"
 <span class="t-info">[proxy]</span> Tunnel attached → forwarding StartupMessage
 <span class="t-ok">3</span>
-psql Wake-on-Connect succeeded in <span class="t-ok">1767 ms</span> (zero dropped connections)</pre>
+psql Wake-on-Connect succeeded in <span class="t-ok">1447 ms</span> (zero dropped connections)</pre>
 
             <pre class="terminal-body hidden" data-showcase-panel="whois"><span class="t-dim">$</span> node dist/cli.js host-probe main
-Hosted/Call /probe(mch_5a067425adfd45866c63)
-  → pgReady=<span class="t-ok">true</span>, machineId=<span class="t-ok">mch_5a067425adfd45866c63</span>, lsn=0/15671A0
+Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
+  → pgReady=<span class="t-ok">true</span>, machineId=<span class="t-ok">mch_eb2028cdf1c2b8ba846c</span>, lsn=0/15672F8
 
 <span class="t-dim">$</span> node dist/cli.js host-events main
-<span class="t-ok">[WhoIs]</span> vxpg-demo-fork · after-start-from-point · 562.9 ms · LSN 0/1564EA8
-<span class="t-ok">[WhoIs]</span> vxpg-demo-fork · before-capture · 255.5 ms · LSN 0/156FC50
-<span class="t-ok">[WhoIs]</span> vxpg-demo-fork-rb · after-start-from-point · 610.7 ms
-<span class="t-ok">[WhoIs]</span> vxpg-demo-main · before-capture · 142.5 ms · LSN 0/1566EF0
-<span class="t-ok">[WhoIs]</span> vxpg-demo-main · after-wake · 580.6 ms · LSN 0/1566EF0</pre>
+<span class="t-ok">[WhoIs]</span> vxpg-demo-fork · after-start-from-point · 499.3 ms · LSN 0/1564F90
+<span class="t-ok">[WhoIs]</span> vxpg-demo-fork · before-capture · 133.7 ms · LSN 0/156FE90
+<span class="t-ok">[WhoIs]</span> vxpg-demo-fork-rb · after-start-from-point · 678.2 ms
+<span class="t-ok">[WhoIs]</span> vxpg-demo-main · before-capture · 183.9 ms · LSN 0/1566FD8
+<span class="t-ok">[WhoIs]</span> vxpg-demo-main · after-wake · 500.1 ms · LSN 0/1566FD8</pre>
           </div>
 
           <div class="showcase-pane">
@@ -165,20 +166,20 @@ Hosted/Call /probe(mch_5a067425adfd45866c63)
     <section class="container metric-section reveal" aria-label="Verified benchmark highlights">
       <div class="grid-4">
         <div class="card card-hover">
-          <div class="heading-4 metric-val metric-accent">6.3×</div>
-          <p class="caption-2 metric-label">Faster warm template boot compared to cold OCI boot</p>
+          <div class="heading-4 metric-val metric-accent">48 / 48</div>
+          <p class="caption-2 metric-label">Under load fork invariants passed across 3,383 commits (0 failed)</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">473 ms</div>
-          <p class="caption-2 metric-label">Median live Point capture including before capture CHECKPOINT</p>
+          <div class="heading-4 metric-val">89.2%</div>
+          <p class="caption-2 metric-label">Lower worker RAM across 12 running copy on write branches</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">1.37 s</div>
-          <p class="caption-2 metric-label">Median Wake on Connect query from hibernated microVM</p>
+          <div class="heading-4 metric-val">2.78×</div>
+          <p class="caption-2 metric-label">Faster warm first query with zero shared disk block reads</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">25 / 25</div>
-          <p class="caption-2 metric-label">Passing CI tests across TypeScript proxy, fake control plane, and Go</p>
+          <div class="heading-4 metric-val">29 / 29</div>
+          <p class="caption-2 metric-label">Passing CI tests across TypeScript proxy, Go services, and evidence verifier</p>
         </div>
       </div>
     </section>
@@ -289,45 +290,64 @@ Hosted/Call /probe(mch_5a067425adfd45866c63)
     <section class="container section section-sep reveal" id="benchmarks">
       <div class="section-head">
         <span class="caption-3 badge">Measured evidence</span>
-        <h2 class="heading-2">Real numbers from Virtax 0.1.19</h2>
-        <p class="body-3 section-sub">Three run medians (<code class="ic">n=3</code> on every metric) measured on cached <code class="ic">postgres:17-alpine</code> (excludes registry pull; 1 vCPU, 512 MiB RAM) inside third level nested KVM. Bare metal clusters will be faster. <a class="doc-link" href="bench-results.json">Download raw JSON</a>.</p>
+        <h2 class="heading-2">Real numbers from Virtax 0.1.20</h2>
+        <p class="body-3 section-sub">Three run medians (<code class="ic">n=3</code> on every metric) measured on cached <code class="ic">postgres:17-alpine</code> (excludes registry pull; 1 vCPU, 512 MiB RAM) inside third level nested KVM. <a class="doc-link" href="bench-results.json">Benchmark JSON</a> · <a class="doc-link" href="proof-results.json">Workload proof JSON</a>.</p>
+      </div>
+      <div class="card" style="margin-bottom:24px">
+        <div class="grid-3">
+          <div class="card-inner">
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">8 concurrent writers</div>
+            <div class="title-1" style="margin-bottom:8px">144.5 MiB DB · 48/48 pass</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">3,383 committed double entry transfers with 0 failures. Median fork 11,819 ms vs 16,985 ms for <code class="ic">pg_dump</code> and <code class="ic">pg_restore</code> (1.52× faster, up to 2.38×).</p>
+          </div>
+          <div class="card-inner">
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Warm shared buffers</div>
+            <div class="title-1" style="margin-bottom:8px">0 vs 5,825 disk reads</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Across 6 alternating pairs, warm forks answered first queries in 2,153.79 ms vs 5,939.18 ms cold (2.78× faster, 20,014 cache hits).</p>
+          </div>
+          <div class="card-inner">
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">12 running branches</div>
+            <div class="title-1" style="margin-bottom:8px">23.5 vs 218.4 MiB each</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Twelve live copy on write forks added 282.42 MiB total worker RAM versus 2,620.60 MiB for independent VMs (89.2% lower RAM).</p>
+          </div>
+        </div>
       </div>
       <div class="card">
         <div class="bench-list">
           <div class="bench-row">
             <span class="body-5">Cold OCI Postgres boot</span>
             <div class="bench-track"><div class="bench-fill" style="width:100%"></div></div>
-            <span class="bench-ms body-4">11,166 ms</span>
-          </div>
-          <div class="bench-row">
-            <span class="body-5">Warm pinned template</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:16.0%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,784 ms</span>
+            <span class="bench-ms body-4">12,576 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Live branch fork</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:13.9%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,554 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:15.9%"></div></div>
+            <span class="bench-ms body-4 metric-accent">2,005 ms</span>
           </div>
           <div class="bench-row">
-            <span class="body-5">Wake (API to running)</span>
-            <div class="bench-track"><div class="bench-fill" style="width:12.6%"></div></div>
-            <span class="bench-ms body-4">1,410 ms</span>
+            <span class="body-5">Warm pinned template</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:14.0%"></div></div>
+            <span class="bench-ms body-4 metric-accent">1,765 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Wake on Connect (psql)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:12.2%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,367 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:13.0%"></div></div>
+            <span class="bench-ms body-4 metric-accent">1,631 ms</span>
+          </div>
+          <div class="bench-row">
+            <span class="body-5">Wake (API to running)</span>
+            <div class="bench-track"><div class="bench-fill" style="width:11.2%"></div></div>
+            <span class="bench-ms body-4">1,410 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Hibernate (CHECKPOINT)</span>
-            <div class="bench-track"><div class="bench-fill" style="width:8.5%"></div></div>
-            <span class="bench-ms body-4">949 ms</span>
+            <div class="bench-track"><div class="bench-fill" style="width:7.1%"></div></div>
+            <span class="bench-ms body-4">897 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Point capture (CHECKPOINT)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:4.2%"></div></div>
-            <span class="bench-ms body-4 metric-accent">473 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:3.4%"></div></div>
+            <span class="bench-ms body-4 metric-accent">427 ms</span>
           </div>
         </div>
       </div>
@@ -343,9 +363,9 @@ Hosted/Call /probe(mch_5a067425adfd45866c63)
           </div>
           <div class="code-box" style="margin:0">
             <div class="code-head caption-4"><span>_vxpg_lineage (live fork)</span></div>
-            <pre>#3  mch_ba0b2588e6cfb0d6b95f  forked-from-point     0/1564EA8
-#2  mch_5a067425adfd45866c63  forked-from-point     0/153A968
-#1  mch_9d6d767ef382662f8184  template-initialized  0/153A5E0</pre>
+            <pre>#5  mch_5adf7c7fae259aa6ff6e  forked-from-point     0/1564F90
+#3  mch_eb2028cdf1c2b8ba846c  forked-from-point     0/153A968
+#1  mch_0d89f6a50a61072765c6  template-initialized  0/153A5E0</pre>
           </div>
         </div>
       </div>

@@ -1,0 +1,102 @@
+{
+  "timestamp": "2026-12-25T01:15:52.479Z",
+  "commit": "27ef190",
+  "serviceImagesTag": "82df2083014b957d062dd177b6637ceed83059b1",
+  "clusterBuild": "d9ad17fef3331ffd",
+  "clusterRules": 9,
+  "environment": {
+    "virtaxRelease": "0.1.20",
+    "topology": "single-node (ctl-0 + worker-0 + ingress-0 on one Ubuntu 24.04.5 LTS host, kernel 6.17.0-42-generic)",
+    "virtualizationLayer": "L3 nested KVM (Virtax microVM -> 6 vCPU / 22 GiB QEMU/KVM Ubuntu 24.04 guest -> 8 vCPU / 32 GiB boxd machine)",
+    "machineSpec": "bench: 1 vCPU / 512 MiB; prove primary: 2 vCPU / 1024 MiB (shared_buffers=256MB); density guests: 1 vCPU / 384 MiB (shared_buffers=128MB)",
+    "guestService": "ghcr.io/gifarz/vxpg/guest:82df2083014b957d062dd177b6637ceed83059b1 (hooks: before-capture, after-start-from-point, after-wake)",
+    "hostService": "ghcr.io/gifarz/vxpg/host:82df2083014b957d062dd177b6637ceed83059b1 (at 169.254.169.254)"
+  },
+  "image": "docker.io/library/postgres:17-alpine",
+  "metrics": [
+    {
+      "label": "Cold OCI Postgres boot -> ready",
+      "runsMs": [
+        11984,
+        12576,
+        13296
+      ],
+      "medianMs": 12576,
+      "minMs": 11984,
+      "maxMs": 13296,
+      "notes": "cached OCI image + initdb + WAL startup (excludes registry pull)"
+    },
+    {
+      "label": "Warm pinned template -> ready",
+      "runsMs": [
+        1878,
+        1765,
+        1707
+      ],
+      "medianMs": 1765,
+      "minMs": 1707,
+      "maxMs": 1878,
+      "notes": "CoW disk copy + memory resume"
+    },
+    {
+      "label": "Live Point capture (CHECKPOINT hook)",
+      "runsMs": [
+        427,
+        423,
+        600
+      ],
+      "medianMs": 427,
+      "minMs": 423,
+      "maxMs": 600,
+      "notes": "includes HOOK_BEFORE_CAPTURE"
+    },
+    {
+      "label": "Instant live branch fork -> ready",
+      "runsMs": [
+        2368,
+        1713,
+        2005
+      ],
+      "medianMs": 2005,
+      "minMs": 1713,
+      "maxMs": 2368,
+      "notes": "CoW fork + HOOK_AFTER_START_FROM_POINT"
+    },
+    {
+      "label": "Hibernate (CHECKPOINT hook)",
+      "runsMs": [
+        968,
+        863,
+        897
+      ],
+      "medianMs": 897,
+      "minMs": 863,
+      "maxMs": 968,
+      "notes": "includes HOOK_BEFORE_CAPTURE"
+    },
+    {
+      "label": "Wake (API -> running)",
+      "runsMs": [
+        1410,
+        1620,
+        1191
+      ],
+      "medianMs": 1410,
+      "minMs": 1191,
+      "maxMs": 1620,
+      "notes": "includes HOOK_AFTER_WAKE"
+    },
+    {
+      "label": "Wake-on-Connect (psql SELECT 1)",
+      "runsMs": [
+        2036,
+        1631,
+        1390
+      ],
+      "medianMs": 1631,
+      "minMs": 1390,
+      "maxMs": 2036,
+      "notes": "hibernated -> TCP proxy -> query result"
+    }
+  ]
+}

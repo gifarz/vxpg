@@ -93,7 +93,7 @@
               </thead>
               <tbody>
                 <tr><td><code class="ic">HOOK_BEFORE_CAPTURE</code></td><td>Point capture or hibernate</td><td>Runs <code class="ic">CHECKPOINT</code> and reads <code class="ic">pg_current_wal_lsn()</code> inside a 3.5s context budget.</td></tr>
-                <tr><td><code class="ic">HOOK_AFTER_START_FROM_POINT</code></td><td>Branch fork or rollback</td><td>Calls <code class="ic">169.254.169.254/identity</code> (with bounded retries) to refresh true post fork <code class="ic">mch_...</code> ID, terminates inherited backends, and inserts into <code class="ic">_vxpg_lineage</code>. Surfaces lookup failures in the hook event.</td></tr>
+                <tr><td><code class="ic">HOOK_AFTER_START_FROM_POINT</code></td><td>Branch fork or rollback</td><td>Runs full <code class="ic">forkAudit</code>: refreshes true post fork <code class="ic">mch_...</code> ID via <code class="ic">169.254.169.254/identity</code>, terminates inherited backends, drops inactive replication slots, disables enabled subscriptions, verifies <code class="ic">pg_is_in_recovery()</code> and <code class="ic">pg_postmaster_start_time()</code>, executes an atomic write and rollback probe, and inserts into <code class="ic">_vxpg_lineage</code>.</td></tr>
                 <tr><td><code class="ic">HOOK_AFTER_WAKE</code></td><td>Resume from hibernation</td><td>Verifies PostgreSQL accepts queries and records wake lineage event.</td></tr>
                 <tr><td><code class="ic">/vxpg.Guest/Status</code></td><td>Control API or Host probe</td><td>Returns JSON with <code class="ic">machineId</code>, <code class="ic">pgReady</code>, <code class="ic">lsn</code>, <code class="ic">activeBackends</code>, <code class="ic">hookHistory</code>, and <code class="ic">lineageRows</code>.</td></tr>
                 <tr><td><code class="ic">/vxpg.Guest/Query</code></td><td><code class="ic">vxpg sql</code> or Web UI</td><td>Executes SQL via <code class="ic">pgx.QueryExecModeSimpleProtocol</code> and returns columns, rows, and timing.</td></tr>
@@ -155,11 +155,15 @@
                 <tr><td><code class="ic">vxpg sql &lt;name&gt; "&lt;SQL&gt;" [--db postgres]</code></td><td>Executes SQL via <code class="ic">/vxpg.Guest/Query</code>.</td></tr>
                 <tr><td><code class="ic">vxpg diff &lt;branchA&gt; &lt;branchB&gt;</code></td><td>Compares exact table row counts, byte sizes, and WAL LSN.</td></tr>
                 <tr><td><code class="ic">vxpg rollback &lt;name&gt; [pointId] [--no-safety-point]</code></td><td>Replaces branch from target Point (captures safety Point first by default).</td></tr>
+                <tr><td><code class="ic">vxpg promote &lt;source&gt; [target] [--no-safety-point]</code></td><td>Zero DSN change promotion on port <code class="ic">5432</code> with write preflight, safety Point, and hibernated archive.</td></tr>
+                <tr><td><code class="ic">vxpg test-migration &lt;parent&gt; &lt;sql&gt; [--verify]</code></td><td>Forks an ephemeral branch, executes SQL, prints diff, and cleans up automatically.</td></tr>
                 <tr><td><code class="ic">vxpg hibernate &lt;name&gt;</code> / <code class="ic">vxpg wake &lt;name&gt;</code></td><td>Suspends or resumes a branch manually.</td></tr>
-                <tr><td><code class="ic">vxpg host-events [name]</code></td><td>Prints <code class="ic">WhoIs</code> verified events from <code class="ic">vxpg-host</code>.</td></tr>
+                <tr><td><code class="ic">vxpg host-events [name]</code></td><td>Prints <code class="ic">WhoIs</code> verified events (including <code class="ic">forkAudit</code>) from <code class="ic">vxpg-host</code>.</td></tr>
                 <tr><td><code class="ic">vxpg host-probe &lt;name&gt;</code></td><td>Invokes <code class="ic">Hosted/Call</code> from <code class="ic">vxpg-host</code> to <code class="ic">vxpg-guest</code>.</td></tr>
                 <tr><td><code class="ic">vxpg proxy [--port 5432] [--ui-port 7543]</code></td><td>Runs the Wake on Connect wire proxy and Live Lineage UI.</td></tr>
-                <tr><td><code class="ic">vxpg bench [--runs 3] [--out file.json]</code></td><td>Executes the reproducible benchmark suite.</td></tr>
+                <tr><td><code class="ic">vxpg bench [--runs 3] [--out file.json]</code></td><td>Executes the reproducible micro benchmark suite.</td></tr>
+                <tr><td><code class="ic">vxpg prove [--rows 300000] [--writers 8]</code></td><td>Runs concurrent writer correctness, warm buffer continuity, and CoW density proof suite.</td></tr>
+                <tr><td><code class="ic">npm run verify:evidence</code></td><td>Offline verifier checking committed benchmark and proof JSON invariants.</td></tr>
                 <tr><td><code class="ic">vxpg destroy &lt;name&gt;</code></td><td>Deletes a branch machine, disks, and associated Points.</td></tr>
               </tbody>
             </table>
@@ -168,15 +172,18 @@
 
         <section class="doc-section" id="benchmarks" data-doc-section>
           <h2 class="heading-4">Benchmarks &amp; raw artifact</h2>
-          <p class="body-3">All published metrics come from <a class="doc-link" href="bench-results.json"><code class="ic">bench-results-virtax-0.1.17-l3.json</code></a> on Virtax <code class="ic">0.1.19</code> (build <code class="ic">f4b34be023851dd2</code>, rules <code class="ic">9</code>, commit <code class="ic">f059b8e</code>, GHCR tag <code class="ic">9a72281</code>), single node Ubuntu 24.04.5 LTS running kernel <code class="ic">6.17.0-42-generic</code> inside third level nested KVM (<code class="ic">n=3</code> on every metric, cached OCI image boot excluding registry pull).</p>
+          <p class="body-3">All published metrics come from <a class="doc-link" href="bench-results.json"><code class="ic">bench-results-virtax-0.1.20-l3.json</code></a> and <a class="doc-link" href="proof-results.json"><code class="ic">proof-virtax-0.1.20.json</code></a> on Virtax <code class="ic">0.1.20</code> (build <code class="ic">d9ad17fef3331ffd</code>, rules <code class="ic">9</code>, commit <code class="ic">27ef190</code>, GHCR tag <code class="ic">82df208</code>), single node Ubuntu 24.04.5 LTS running kernel <code class="ic">6.17.0-42-generic</code> inside third level nested KVM (<code class="ic">n=3</code> on every micro benchmark, cached OCI image boot excluding registry pull). Run <code class="ic">npm run verify:evidence</code> to verify both artifacts offline.</p>
           <ul>
-            <li>Cold OCI Postgres boot: <strong>11,166 ms</strong> median</li>
-            <li>Warm pinned template boot: <strong>1,784 ms</strong> median (6.3× speedup)</li>
-            <li>Point capture with <code class="ic">CHECKPOINT</code>: <strong>473 ms</strong> median</li>
-            <li>Live branch fork to ready: <strong>1,554 ms</strong> median</li>
-            <li>Hibernate with <code class="ic">CHECKPOINT</code>: <strong>949 ms</strong> median</li>
+            <li>Cold OCI Postgres boot: <strong>12,576 ms</strong> median</li>
+            <li>Warm pinned template boot: <strong>1,765 ms</strong> median (7.1× speedup)</li>
+            <li>Point capture with <code class="ic">CHECKPOINT</code>: <strong>427 ms</strong> median</li>
+            <li>Live branch fork to ready: <strong>2,005 ms</strong> median</li>
+            <li>Hibernate with <code class="ic">CHECKPOINT</code>: <strong>897 ms</strong> median</li>
             <li>API Wake to running: <strong>1,410 ms</strong> median</li>
-            <li>End to end Wake on Connect (<code class="ic">psql SELECT 1</code>): <strong>1,367 ms</strong> median</li>
+            <li>End to end Wake on Connect (<code class="ic">psql SELECT 1</code>): <strong>1,631 ms</strong> median</li>
+            <li>Under load fork proof (144.5 MiB DB, 8 pooled writers, 4 trials): <strong>48 / 48 invariants</strong>, 3,383 committed, 0 failed, 11,819 ms vs 16,985 ms <code class="ic">pg_dump</code> restore (1.52×)</li>
+            <li>Warm <code class="ic">shared_buffers</code> (6 alternating pairs): <strong>2,153.79 ms</strong> (0 reads, 20,014 hits) vs 5,939.18 ms (5,825 reads) — 2.78× faster first query</li>
+            <li>12 branch CoW RAM density: <strong>+282.42 MiB</strong> (23.54 MiB each) vs +2,620.60 MiB independent (<strong>89.2% lower RAM</strong>)</li>
           </ul>
         </section>
 

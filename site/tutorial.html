@@ -112,12 +112,12 @@ worker-0   worker   x86-64        10.255.255.249  alive</pre>
             <pre id="c2a">[[cluster.host_services]]
 name = "vxpg-host"
 at = "169.254.169.254"
-image = "ghcr.io/gifarz/vxpg/host:9a72281f26eafcf2aa057fb7ffc59f311749c690"
+image = "ghcr.io/gifarz/vxpg/host:82df2083014b957d062dd177b6637ceed83059b1"
 config = { service = "vxpg-host", version = "0.2.2" }
 
 [[cluster.guest_services]]
 name = "vxpg-guest"
-image = "ghcr.io/gifarz/vxpg/guest:9a72281f26eafcf2aa057fb7ffc59f311749c690"
+image = "ghcr.io/gifarz/vxpg/guest:82df2083014b957d062dd177b6637ceed83059b1"
 command = ["/vxpg-guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]</pre>
           </div>
@@ -130,9 +130,9 @@ vx guest-service list</pre>
           <details class="output-toggle">
             <summary class="caption-1"><span>Expected output</span><span class="toggle-plus" aria-hidden="true">+</span></summary>
             <pre>NAME       ADDRESS          IMAGE
-vxpg-host  169.254.169.254  ghcr.io/gifarz/vxpg/host:9a72281f26eafcf2aa057fb7ffc59f311749c690
+vxpg-host  169.254.169.254  ghcr.io/gifarz/vxpg/host:82df2083014b957d062dd177b6637ceed83059b1
 NAME        IMAGE                                                              HOOKS
-vxpg-guest  ghcr.io/gifarz/vxpg/guest:9a72281f26eafcf2aa057fb7ffc59f311749c690  before-capture, after-start-from-point, after-wake</pre>
+vxpg-guest  ghcr.io/gifarz/vxpg/guest:82df2083014b957d062dd177b6637ceed83059b1  before-capture, after-start-from-point, after-wake</pre>
           </details>
         </section>
 

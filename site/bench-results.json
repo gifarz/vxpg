@@ -1,73 +1,101 @@
 {
-  "timestamp": "2026-12-23T23:58:37.972Z",
-  "commit": "f059b8efe2c9fa52c24b013136d5ff348bbff8b4",
-  "serviceImagesTag": "9a72281f26eafcf2aa057fb7ffc59f311749c690",
-  "clusterBuild": "f4b34be023851dd2",
+  "timestamp": "2026-12-25T01:15:52.479Z",
+  "commit": "27ef190",
+  "serviceImagesTag": "82df2083014b957d062dd177b6637ceed83059b1",
+  "clusterBuild": "d9ad17fef3331ffd",
   "clusterRules": 9,
   "environment": {
-    "virtaxRelease": "0.1.19",
+    "virtaxRelease": "0.1.20",
     "topology": "single-node (ctl-0 + worker-0 + ingress-0 on one Ubuntu 24.04.5 LTS host, kernel 6.17.0-42-generic)",
-    "virtualizationLayer": "L3 nested KVM (Virtax microVM -> 3 vCPU / 12 GiB QEMU/KVM Ubuntu 24.04 guest -> 4 vCPU / 16 GiB boxd machine)",
-    "machineSpec": "1 vCPU, 512 MiB RAM, 32 GiB local file pool",
-    "guestService": "ghcr.io/gifarz/vxpg/guest:9a72281f26eafcf2aa057fb7ffc59f311749c690 (hooks: before-capture, after-start-from-point, after-wake)",
-    "hostService": "ghcr.io/gifarz/vxpg/host:9a72281f26eafcf2aa057fb7ffc59f311749c690 (at 169.254.169.254)"
+    "virtualizationLayer": "L3 nested KVM (Virtax microVM -> 6 vCPU / 22 GiB QEMU/KVM Ubuntu 24.04 guest -> 8 vCPU / 32 GiB boxd machine)",
+    "machineSpec": "bench: 1 vCPU / 512 MiB; prove primary: 2 vCPU / 1024 MiB (shared_buffers=256MB); density guests: 1 vCPU / 384 MiB (shared_buffers=128MB)",
+    "guestService": "ghcr.io/gifarz/vxpg/guest:82df2083014b957d062dd177b6637ceed83059b1 (hooks: before-capture, after-start-from-point, after-wake)",
+    "hostService": "ghcr.io/gifarz/vxpg/host:82df2083014b957d062dd177b6637ceed83059b1 (at 169.254.169.254)"
   },
   "image": "docker.io/library/postgres:17-alpine",
   "metrics": [
     {
       "label": "Cold OCI Postgres boot -> ready",
-      "runsMs": [12699, 11166, 10909],
-      "medianMs": 11166,
-      "minMs": 10909,
-      "maxMs": 12699,
+      "runsMs": [
+        11984,
+        12576,
+        13296
+      ],
+      "medianMs": 12576,
+      "minMs": 11984,
+      "maxMs": 13296,
       "notes": "cached OCI image + initdb + WAL startup (excludes registry pull)"
     },
     {
       "label": "Warm pinned template -> ready",
-      "runsMs": [1884, 1784, 1631],
-      "medianMs": 1784,
-      "minMs": 1631,
-      "maxMs": 1884,
+      "runsMs": [
+        1878,
+        1765,
+        1707
+      ],
+      "medianMs": 1765,
+      "minMs": 1707,
+      "maxMs": 1878,
       "notes": "CoW disk copy + memory resume"
     },
     {
       "label": "Live Point capture (CHECKPOINT hook)",
-      "runsMs": [473, 381, 594],
-      "medianMs": 473,
-      "minMs": 381,
-      "maxMs": 594,
+      "runsMs": [
+        427,
+        423,
+        600
+      ],
+      "medianMs": 427,
+      "minMs": 423,
+      "maxMs": 600,
       "notes": "includes HOOK_BEFORE_CAPTURE"
     },
     {
       "label": "Instant live branch fork -> ready",
-      "runsMs": [1388, 1554, 1955],
-      "medianMs": 1554,
-      "minMs": 1388,
-      "maxMs": 1955,
+      "runsMs": [
+        2368,
+        1713,
+        2005
+      ],
+      "medianMs": 2005,
+      "minMs": 1713,
+      "maxMs": 2368,
       "notes": "CoW fork + HOOK_AFTER_START_FROM_POINT"
     },
     {
       "label": "Hibernate (CHECKPOINT hook)",
-      "runsMs": [992, 949, 860],
-      "medianMs": 949,
-      "minMs": 860,
-      "maxMs": 992,
+      "runsMs": [
+        968,
+        863,
+        897
+      ],
+      "medianMs": 897,
+      "minMs": 863,
+      "maxMs": 968,
       "notes": "includes HOOK_BEFORE_CAPTURE"
     },
     {
       "label": "Wake (API -> running)",
-      "runsMs": [1410, 1223, 1420],
+      "runsMs": [
+        1410,
+        1620,
+        1191
+      ],
       "medianMs": 1410,
-      "minMs": 1223,
-      "maxMs": 1420,
+      "minMs": 1191,
+      "maxMs": 1620,
       "notes": "includes HOOK_AFTER_WAKE"
     },
     {
       "label": "Wake-on-Connect (psql SELECT 1)",
-      "runsMs": [1330, 1367, 1641],
-      "medianMs": 1367,
-      "minMs": 1330,
-      "maxMs": 1641,
+      "runsMs": [
+        2036,
+        1631,
+        1390
+      ],
+      "medianMs": 1631,
+      "minMs": 1390,
+      "maxMs": 2036,
       "notes": "hibernated -> TCP proxy -> query result"
     }
   ]
