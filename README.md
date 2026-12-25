@@ -2,12 +2,12 @@
 
 # `vxpg`
 
-**Branchable, scale-to-zero PostgreSQL 17 built natively on [Virtax](https://virtax.dev).**
+**The safest, most Virtax-native way to branch PostgreSQL 17: every fork is audited inside the guest, verified by the host (`WhoIs`), reversible, and promotable without changing a DSN.**
 
-Copy-on-write database forks · Checkpoint-coordinated Points · Reversible rollbacks · Wake-on-Connect `psql` proxy · Native Guest & Host services
+Copy-on-write database forks · Checkpoint-coordinated Points · Reversible rollbacks · Wake-on-Connect `psql` proxy · Native Go Guest & Host services
 
 [![CI & GHCR Publish](https://github.com/gifarz/vxpg/actions/workflows/ci-publish.yml/badge.svg)](https://github.com/gifarz/vxpg/actions/workflows/ci-publish.yml)
-[![Demo Video (2:55)](https://img.shields.io/badge/Demo_Video-2%3A55_MP4-10b981)](https://vxpg.pages.dev/vxpg-demo.mp4)
+[![Demo Video (2:54)](https://img.shields.io/badge/Demo_Video-2%3A54_MP4-10b981)](https://vxpg.pages.dev/vxpg-demo.mp4)
 [![Website & Docs](https://img.shields.io/badge/Docs-vxpg.pages.dev-10b981)](https://vxpg.pages.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Virtax 0.1.20](https://img.shields.io/badge/Virtax-0.1.20-10b981)
@@ -15,7 +15,8 @@ Copy-on-write database forks · Checkpoint-coordinated Points · Reversible roll
 ![Node 22+](https://img.shields.io/badge/Node-22%2B-339933)
 ![Go 1.24](https://img.shields.io/badge/Go-1.24-00ADD8)
 
-[**Watch 2:55 Live Demo Video**](https://vxpg.pages.dev/vxpg-demo.mp4) ·
+[**Watch 2:54 Live Demo Video**](https://vxpg.pages.dev/vxpg-demo.mp4) ·
+[Verify in 60s](#-verify-in-60-seconds-no-cluster-required) ·
 [Live Site](https://vxpg.pages.dev) ·
 [Tutorial](https://vxpg.pages.dev/tutorial) ·
 [Architecture](#-architecture) ·
@@ -32,14 +33,30 @@ Copy-on-write database forks · Checkpoint-coordinated Points · Reversible roll
 <table>
   <tr>
     <td align="center" width="25%"><b>56 / 56</b><br/><sub>under-load invariants passed<br/>(3,930 txns · 0 failed · slot+backend cleanup)</sub></td>
-    <td align="center" width="25%"><b>2.17×</b><br/><sub>faster warm first query<br/>(0 vs 6,257 shared disk reads)</sub></td>
+    <td align="center" width="25%"><b>2.17× / 2.23×</b><br/><sub>faster warm first query<br/>(0 vs 6,257 shared disk reads)</sub></td>
     <td align="center" width="25%"><b>87% / 46.6%</b><br/><sub>lower worker RAM (12 branches)<br/>(idle / post-identical-scan)</sub></td>
     <td align="center" width="25%"><b>29 / 29</b><br/><sub>unit tests passing in CI<br/>(18 TS · 11 Go) + <code>verify:evidence</code></sub></td>
   </tr>
 </table>
 
-> **Demo video (2:55, 1080p narrated):** [Watch `vxpg-demo.mp4` on `vxpg.pages.dev`](https://vxpg.pages.dev/vxpg-demo.mp4) — live Virtax `0.1.20` walkthrough (`doctor` → CoW fork + `WhoIs` + `forkAudit` → `DROP TABLE`/`diff`/safety-Point `rollback` → `test-migration` + zero-DSN `promote` → `hibernate`/`psql` Wake-on-Connect + Live Lineage Dashboard → `prove` & `verify:evidence`).  
+> **Demo video (2:54, 1080p narrated):** [Watch `vxpg-demo.mp4` on `vxpg.pages.dev`](https://vxpg.pages.dev/vxpg-demo.mp4) — live Virtax `0.1.20` walkthrough (`doctor` → CoW fork + `WhoIs` + `forkAudit` → `DROP TABLE`/`diff`/safety-Point `rollback` → `test-migration` + zero-DSN `promote` → `hibernate`/`psql` Wake-on-Connect + Live Lineage Dashboard → `prove` & `verify:evidence`).  
 > Built for the [Virtax Holiday Hackathon](https://virtax.dev/hackathon/) (21 Dec 2026 – 2 Jan 2027).
+
+### ⚡ Verify in 60 Seconds (No Cluster Required)
+
+```bash
+npm ci && npm test && npm run verify:evidence
+```
+
+Expected output:
+```text
+Test Files  5 passed (5) | Tests  18 passed (18)
+[OK]   docs/bench-results-virtax-0.1.20-l3.json (7 metrics, n>=3, commit=6355a6c, ...)
+[OK]   docs/proof-virtax-0.1.20.json (56/56 invariants, 1.64x median / 1.75x ratio-of-medians vs pg_dump/restore, 2.17x median / 2.23x ratio warm first query, repeat 95.1ms warm vs 35.43ms cold, 87% idle / 46.6% post-query RAM saved, ...)
+[OK]   mirror site/bench-results.json === docs/bench-results-virtax-0.1.20-l3.json (byte-for-byte)
+[OK]   mirror site/proof-results.json === docs/proof-virtax-0.1.20.json (byte-for-byte)
+Evidence verification PASSED.
+```
 
 ---
 
@@ -94,9 +111,9 @@ npm run verify:evidence
 | **A. Live Under-Load Fork** (`212.8 MiB`, 450k accounts, **8 persistent pooled writers**, 4 trials) | Correctness invariants | **56 / 56 PASS** | 14/14 per trial: `pg_postmaster_start_time()` continuity, distinct `WhoIs` ID, `forkAudit` zero errors, **`terminatedBackends: 1`** (inherited local session killed), **`droppedReplicationSlots: 1`** (`vxpg_probe` dropped in fork, kept on parent), double-entry ledger `SUM = 450,000,000`, 1:1 `transfers`↔`transfer_audit`, pre/post witness markers, write isolation |
 | **A. Live Under-Load Fork** | Writer transactions | **3,930 committed · 0 failed** | deadlock-free `ORDER BY id FOR UPDATE` transfers across capture/fork; max writer commit latency **5,852 ms** on L3 host |
 | **A. Live Under-Load Fork** | Fork ready vs `pg_dump -Fc` + `pg_restore -j 2` | **13,429 ms vs 23,516 ms** | median of per-trial ratios **1.64×**, ratio of medians **1.75×**, per-trial range **0.91×–2.05×** (trial 4 dump/restore hit page cache); includes `CHECKPOINT` hook + full `forkAudit` on L3 host |
-| **B. Warm `shared_buffers`** (6 alternating pairs, 5,000-key lookup) | First query execution time | **2,930.65 ms vs 6,545.47 ms (2.17×)** | warm-first & cold-first alternated (range `2.01×–2.37×`) |
+| **B. Warm `shared_buffers`** (6 alternating pairs, 5,000-key lookup) | First query execution time | **2,930.65 ms vs 6,545.47 ms** | median of per-pair ratios **2.17×**, ratio of medians **2.23×** (warm-first & cold-first alternated, range `2.01×–2.37×`) |
 | **B. Warm `shared_buffers`** | PostgreSQL shared block reads | **0 vs 6,257 reads** | warm fork served all `20,048` blocks from inherited RAM cache (`hit=20,048, read=0`) |
-| **B. Warm `shared_buffers`** | Repeat query (honest note) | ~35 ms on both | once cold cache warms, repeat query speed converges |
+| **B. Warm `shared_buffers`** | Repeat query (honest note) | **95.10 ms vs 35.43 ms** | warm repeat `47.95–110.73 ms` vs cold `31.14–82.46 ms`; cold wins repeats once cached (~2.7× faster), so the `2.17×`/`2.23×` gain is **first-query only** |
 | **C. CoW RAM Density** (**12 running branches**, 384 MiB RAM each, **symmetric full-table scan**) | Idle (post-boot) worker RAM delta | **+247.98 MiB vs +1,909.92 MiB** | `20.67 MiB/branch` vs `159.16 MiB/branch` — **87.0% lower RAM** |
 | **C. CoW RAM Density** (identical `SELECT count(*), sum(length(payload)) FROM d_rows;` on all 12/12 both sides) | Post-query worker RAM delta | **+1,342.96 MiB vs +2,516.46 MiB** | `111.91 MiB/branch` vs `209.71 MiB/branch` — **46.6% lower RAM** (12/12 verified on both groups) |
 

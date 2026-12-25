@@ -121,14 +121,17 @@ function verifyProof(path) {
   assert(cwf.maxSpeedupVsDumpRestore === expectedMaxSpeedup, `${path}: maxSpeedupVsDumpRestore mismatch`);
   assert(cwf.maxWriterCommitMs === expectedMaxCommit, `${path}: maxWriterCommitMs mismatch`);
 
-  // 2. Warm shared_buffers continuity (recomputed medians)
+  // 2. Warm shared_buffers continuity (recomputed medians including repeat queries)
   const wsb = data.warmSharedBuffers;
   assert(wsb && Array.isArray(wsb.pairs) && wsb.pairs.length >= 2, `${path}: missing warmSharedBuffers.pairs`);
   const expectedWarmMed = round(median(wsb.pairs.map((p) => p.warmFirstQueryMs)), 2);
   const expectedColdMed = round(median(wsb.pairs.map((p) => p.coldFirstQueryMs)), 2);
   const expectedWsbSpeedup = round(median(wsb.pairs.map((p) => p.firstQuerySpeedup)), 2);
+  const wsbRatioOfMedians = round(expectedColdMed / Math.max(0.001, expectedWarmMed), 2);
   const expectedWarmReads = Math.round(median(wsb.pairs.map((p) => p.warmSharedReadBlocks)));
   const expectedColdReads = Math.round(median(wsb.pairs.map((p) => p.coldSharedReadBlocks)));
+  const warmRepeatMed = round(median(wsb.pairs.map((p) => p.warmRepeatQueryMs)), 2);
+  const coldRepeatMed = round(median(wsb.pairs.map((p) => p.coldRepeatQueryMs)), 2);
   assert(wsb.medianWarmFirstMs === expectedWarmMed, `${path}: medianWarmFirstMs mismatch`);
   assert(wsb.medianColdFirstMs === expectedColdMed, `${path}: medianColdFirstMs mismatch`);
   assert(wsb.medianFirstQuerySpeedup === expectedWsbSpeedup, `${path}: medianFirstQuerySpeedup mismatch`);
@@ -136,6 +139,16 @@ function verifyProof(path) {
   assert(wsb.medianColdSharedReadBlocks === expectedColdReads, `${path}: medianColdSharedReadBlocks mismatch`);
   assert(wsb.medianWarmSharedReadBlocks < wsb.medianColdSharedReadBlocks, `${path}: expected fewer warm shared reads`);
   assert(wsb.medianFirstQuerySpeedup > 1, `${path}: expected warm first-query speedup > 1`);
+  assert(warmRepeatMed > 0 && coldRepeatMed > 0, `${path}: expected positive repeat query medians`);
+  if (typeof wsb.medianWarmRepeatMs === "number") {
+    assert(wsb.medianWarmRepeatMs === warmRepeatMed, `${path}: medianWarmRepeatMs mismatch`);
+  }
+  if (typeof wsb.medianColdRepeatMs === "number") {
+    assert(wsb.medianColdRepeatMs === coldRepeatMed, `${path}: medianColdRepeatMs mismatch`);
+  }
+  if (typeof wsb.ratioOfMedians === "number") {
+    assert(wsb.ratioOfMedians === wsbRatioOfMedians, `${path}: warm ratioOfMedians mismatch`);
+  }
 
   // 3. CoW memory density (symmetric idle + post-query verification)
   assert(Boolean(data.cowMemoryDensity), `${path}: missing cowMemoryDensity`);
@@ -161,7 +174,7 @@ function verifyProof(path) {
   }
 
   console.log(
-    `[OK]   ${path} (${totalPassed}/${totalChecks} invariants, ${cwf.medianSpeedupVsDumpRestore}x median / ${cwf.ratioOfMedians}x ratio-of-medians vs pg_dump/restore, ${wsb.medianFirstQuerySpeedup}x warm query, ${data.cowMemoryDensity.idleMemorySavingsPct}% idle / ${data.cowMemoryDensity.memorySavingsPct}% post-query RAM saved, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (${totalPassed}/${totalChecks} invariants, ${cwf.medianSpeedupVsDumpRestore}x median / ${cwf.ratioOfMedians}x ratio-of-medians vs pg_dump/restore, ${wsb.medianFirstQuerySpeedup}x median / ${wsbRatioOfMedians}x ratio warm first query, repeat ${warmRepeatMed}ms warm vs ${coldRepeatMed}ms cold, ${data.cowMemoryDensity.idleMemorySavingsPct}% idle / ${data.cowMemoryDensity.memorySavingsPct}% post-query RAM saved, sha256=${sha256(raw)})`,
   );
   return raw;
 }

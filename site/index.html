@@ -56,11 +56,11 @@
       <h1 class="heading-1 hero-title">Branch PostgreSQL like Git.<br/>Hibernate to zero.</h1>
       <p class="body-3 hero-sub">Copy on write PostgreSQL 17 databases built natively on Virtax microVMs, Guest lifecycle hooks, Host WhoIs identity verification, and a Wake on Connect wire proxy.</p>
       <div class="hero-actions">
-        <a class="btn btn-primary button-md" href="#demo-video">Watch 2:55 demo</a>
+        <a class="btn btn-primary button-md" href="#demo-video">Watch 2:54 demo</a>
         <a class="btn btn-ghost button-md" href="/tutorial">Start the tutorial</a>
         <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
-      <p class="caption-4 hero-proof">56 of 56 live invariants · 2.17× faster warm query · 87% idle / 46.6% post query RAM saved · 29 of 29 CI unit tests</p>
+      <p class="caption-4 hero-proof">56 of 56 live invariants · 2.17× / 2.23× faster warm first query · 87% idle / 46.6% post query RAM saved · 29 of 29 CI unit tests</p>
 
       <div class="showcase" role="region" aria-label="Live Virtax execution preview">
         <div class="showcase-grid">
@@ -187,12 +187,12 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
 
     <section class="container section section-sep reveal" id="demo-video">
       <div class="section-head">
-        <span class="caption-3 badge badge-accent">Live walkthrough · 2:55</span>
+        <span class="caption-3 badge badge-accent">Live walkthrough · 2:54</span>
         <h2 class="heading-2">Watch vxpg live on Virtax 0.1.20</h2>
         <p class="body-3 section-sub">Narrated 1080p engineering demo covering cluster doctor, copy on write fork with WhoIs and forkAudit cleanup, destructive diff and safety Point rollback, zero DSN promote, Wake on Connect, and offline evidence verification.</p>
       </div>
       <div class="card" style="padding:12px">
-        <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg 2 minute 55 second live Virtax 0.1.20 engineering demo">
+        <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg 2 minute 54 second live Virtax 0.1.20 engineering demo">
           <source src="vxpg-demo.mp4" type="video/mp4" />
           Your browser does not support embedded MP4 playback. <a class="doc-link" href="vxpg-demo.mp4">Download vxpg-demo.mp4</a>.
         </video>
@@ -318,7 +318,7 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Warm shared buffers</div>
             <div class="title-1" style="margin-bottom:8px">0 vs 6,257 disk reads</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Across 6 alternating pairs, warm forks answered first queries in 2,930.65 ms vs 6,545.47 ms cold (2.17× faster, 20,048 cache hits).</p>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Across 6 alternating pairs, warm forks answered first queries in 2,930.65 ms vs 6,545.47 ms cold (2.17× median per pair, 2.23× ratio of medians, 20,048 cache hits). Cold wins repeat queries (35.43 ms vs 95.10 ms warm); the gain is first query only.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">12 branches · symmetric scan</div>
