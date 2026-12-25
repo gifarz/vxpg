@@ -12,7 +12,7 @@ import {
   type OciPoint,
   type PointId,
 } from "virtax";
-import { guestMetrics, guestQuery, guestStatus, GUEST_SERVICE_NAME } from "./guest-rpc.js";
+import { guestMetrics, guestPrepareCapture, guestQuery, guestStatus, GUEST_SERVICE_NAME } from "./guest-rpc.js";
 import type { StateStore } from "./store.js";
 import type {
   BranchPhase,
@@ -369,8 +369,24 @@ export async function captureBranchPoint(
   store: StateStore,
   branchName: string,
   note?: string,
-): Promise<{ point: OciPoint; record: PointRecord }> {
+  options: { twoPhase?: boolean } = {},
+): Promise<{ point: OciPoint; record: PointRecord; prepareMs?: number }> {
   const branch = store.requireBranch(branchName);
+
+  // Two-phase capture (default): flush bulk dirty shared_buffers via /vxpg.Guest/PrepareCapture
+  // outside Virtax's 5s before-capture hook cap so HOOK_BEFORE_CAPTURE only flushes tiny delta WAL.
+  let prepareMs: number | undefined;
+  if (options.twoPhase !== false && branch.guestServiceEnabled && branch.lastPhase === "running") {
+    try {
+      const prep = await guestPrepareCapture(client, branch.machineId);
+      if (prep.ok) {
+        prepareMs = Math.round(prep.durationMs);
+      }
+    } catch {
+      // Best-effort fallback if older guest service image is registered or VM is hibernated.
+    }
+  }
+
   const t0 = Date.now();
   const pointName = `vxpg-${branchName}-${Date.now().toString(36)}`;
   const point = (await withTransientRetry(() =>
@@ -404,6 +420,7 @@ export async function captureBranchPoint(
     parentMachineId: branch.machineId,
     bootDiskId,
     createdAt: new Date().toISOString(),
+    ...(prepareMs !== undefined ? { prepareMs } : {}),
     captureMs,
     lsn,
     note,
@@ -413,7 +430,7 @@ export async function captureBranchPoint(
     branch.lastLsn = lsn;
     store.upsertBranch(branch);
   }
-  return { point, record };
+  return { point, record, prepareMs };
 }
 
 export async function forkBranch(
@@ -714,24 +731,11 @@ export async function promoteBranch(
       store.updateOp(opId, { step: "old-target-destroyed" });
     } else {
       archivedOldAs = options.archiveName ?? `${targetName}-prev-${Date.now().toString(36).slice(-4)}`;
-      store.deleteBranch(targetName);
-      store.upsertBranch({
-        ...oldTarget,
-        name: archivedOldAs,
-        lastActivityAt: new Date().toISOString(),
-      });
-      store.updateOp(opId, { step: "old-target-archived" });
-      try {
-        await hibernateBranch(client, store, archivedOldAs);
-      } catch {
-        // Best-effort: leave archived record even if hibernate fails (e.g. fake client or already stopped).
-      }
     }
   }
 
-  // Atomically switch wire route targetName -> source's machineId.
+  // Atomically swap route, archive old target, re-parent children, and reassign points in ONE SQLite WAL tx.
   const now = new Date().toISOString();
-  store.deleteBranch(sourceName);
   const promoted: BranchRecord = {
     ...source,
     name: targetName,
@@ -742,18 +746,31 @@ export async function promoteBranch(
     lastActivityAt: now,
     lastLsn: promoteLsn,
   };
-  store.upsertBranch(promoted);
-  store.updateOp(opId, { step: "route-swapped" });
+  const archivedOldRecord: BranchRecord | undefined =
+    oldTarget && archivedOldAs
+      ? {
+          ...oldTarget,
+          name: archivedOldAs,
+          lastActivityAt: now,
+        }
+      : undefined;
 
-  // Re-parent any child branches that pointed to sourceName.
-  for (const b of store.listBranches()) {
-    if (b.parentBranch === sourceName) {
-      store.upsertBranch({ ...b, parentBranch: targetName });
+  store.atomicPromoteSwap({
+    sourceName,
+    targetName,
+    promoted,
+    archivedOld: archivedOldRecord,
+    opId,
+    nextStep: "route-swapped",
+  });
+
+  if (archivedOldAs) {
+    try {
+      await hibernateBranch(client, store, archivedOldAs);
+    } catch {
+      // Best-effort: leave archived record even if hibernate fails (e.g. fake client or already stopped).
     }
   }
-
-  // Migrate point records owned by sourceName onto targetName so point listings stay accurate.
-  store.reassignPoints(sourceName, targetName);
 
   if (promoted.guestServiceEnabled) {
     try {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,112 +14,100 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+
+	"vxpg/host/pb/hostedpb"
+	"vxpg/host/pb/vxpgpb"
 )
 
-func startFakeWorkerHostedServer(t *testing.T) (*grpc.ClientConn, *int, func()) {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen tcp: %v", err)
-	}
-
-	emptyChunkSeen := 0
-	srv := grpc.NewServer(grpc.ForceServerCodec(rawBytesCodec{}))
-	srv.RegisterService(&grpc.ServiceDesc{
-		ServiceName: "virtax.cluster.Hosted",
-		HandlerType: (*any)(nil),
-		Methods: []grpc.MethodDesc{
-			{
-				MethodName: "WhoIs",
-				Handler: func(_ any, _ context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
-					var raw []byte
-					if err := dec(&raw); err != nil {
-						return nil, err
-					}
-					ip := parsePayloadString(raw)
-					var placed []byte
-					placed = appendStringField(placed, 1, "mch_verified_42")
-					placed = appendStringField(placed, 7, "worker-0")
-					placed = appendVarint(placed, (8<<3)|0)
-					placed = appendVarint(placed, 1) // running
-					placed = appendStringField(placed, 10, "vxpg-branch-"+strings.ReplaceAll(ip, ".", "-"))
-					return placed, nil
-				},
-			},
-		},
-		Streams: []grpc.StreamDesc{
-			{
-				StreamName:    "Call",
-				ClientStreams: true,
-				ServerStreams: true,
-				Handler: func(_ any, stream grpc.ServerStream) error {
-					var first []byte
-					if err := stream.RecvMsg(&first); err != nil {
-						return err
-					}
-					// Receive the HostedChunk frame (must be sent even when payload is empty: 0x12 0x00).
-					var second []byte
-					if err := stream.RecvMsg(&second); err != nil {
-						return err
-					}
-					if len(second) == 2 && second[0] == 0x12 && second[1] == 0x00 {
-						emptyChunkSeen++
-					}
-					var eofCheck []byte
-					if err := stream.RecvMsg(&eofCheck); !errors.Is(err, io.EOF) {
-						return errors.New("expected EOF after HostedChunk")
-					}
-					guestPayload := appendStringField(nil, 1, `{"machineId":"mch_verified_42","pgReady":true,"lsn":"0/1600000"}`)
-					hostedChunk := appendBytesField(nil, 1, guestPayload)
-					return stream.SendMsg(hostedChunk)
-				},
-			},
-		},
-	}, struct{}{})
-
-	go func() { _ = srv.Serve(lis) }()
-
-	conn, err := grpc.NewClient(
-		lis.Addr().String(),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.ForceCodec(rawBytesCodec{})),
-	)
-	if err != nil {
-		srv.Stop()
-		t.Fatalf("dial fake worker: %v", err)
-	}
-	cleanup := func() {
-		_ = conn.Close()
-		srv.Stop()
-	}
-	return conn, &emptyChunkSeen, cleanup
+type fakeHostedServer struct {
+	hostedpb.UnimplementedHostedServer
+	emptyChunkSeen int
 }
 
-func TestParsePlacedWithFixedFields(t *testing.T) {
-	var raw []byte
-	raw = appendStringField(raw, 1, "mch_test99")
-	// Unknown fixed32 field
-	raw = appendVarint(raw, (50<<3)|5)
-	raw = append(raw, 1, 2, 3, 4)
-	raw = appendStringField(raw, 7, "worker-2")
-	raw = appendVarint(raw, (8<<3)|0)
-	raw = appendVarint(raw, 3)
-	raw = appendStringField(raw, 10, "vxpg-main")
+func (f *fakeHostedServer) WhoIs(_ context.Context, req *hostedpb.WhoIsRequest) (*hostedpb.Placed, error) {
+	return &hostedpb.Placed{
+		Id:     "mch_verified_42",
+		Worker: "worker-0",
+		Phase:  1,
+		Name:   "vxpg-branch-" + strings.ReplaceAll(req.GetIp(), ".", "-"),
+	}, nil
+}
 
-	got := parsePlaced(raw)
-	if got.ID != "mch_test99" || got.Worker != "worker-2" || got.Phase != 3 || got.Name != "vxpg-main" {
-		t.Fatalf("unexpected parsePlaced result: %+v", got)
+func (f *fakeHostedServer) Call(stream hostedpb.Hosted_CallServer) error {
+	first, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if first.GetStart() == nil {
+		return errors.New("expected HostedStart first")
+	}
+	second, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if chunk := second.GetChunk(); chunk != nil && len(chunk.GetData()) == 0 {
+		// Verify exact proto3 wire encoding matches Virtax worker's expected 0x12 0x00 frame.
+		if wire, mErr := proto.Marshal(second); mErr == nil && bytes.Equal(wire, []byte{0x12, 0x00}) {
+			f.emptyChunkSeen++
+		}
+	}
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		return errors.New("expected EOF after HostedChunk")
+	}
+	guestPayload, err := proto.Marshal(&vxpgpb.JsonPayload{
+		Json: `{"machineId":"mch_verified_42","pgReady":true,"lsn":"0/1600000"}`,
+	})
+	if err != nil {
+		return err
+	}
+	return stream.Send(&hostedpb.HostedChunk{Data: guestPayload})
+}
+
+func TestPlacedUnmarshalIgnoresUnknownFixedFields(t *testing.T) {
+	var raw []byte
+	raw = protowire.AppendTag(raw, 1, protowire.BytesType)
+	raw = protowire.AppendString(raw, "mch_test99")
+	raw = protowire.AppendTag(raw, 50, protowire.Fixed32Type)
+	raw = protowire.AppendFixed32(raw, 0x04030201)
+	raw = protowire.AppendTag(raw, 7, protowire.BytesType)
+	raw = protowire.AppendString(raw, "worker-2")
+	raw = protowire.AppendTag(raw, 8, protowire.VarintType)
+	raw = protowire.AppendVarint(raw, 3)
+	raw = protowire.AppendTag(raw, 10, protowire.BytesType)
+	raw = protowire.AppendString(raw, "vxpg-main")
+
+	var got hostedpb.Placed
+	if err := proto.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal Placed: %v", err)
+	}
+	if got.GetId() != "mch_test99" || got.GetWorker() != "worker-2" || got.GetPhase() != 3 || got.GetName() != "vxpg-main" {
+		t.Fatalf("unexpected Placed: %+v", &got)
 	}
 }
 
 func TestWhoIsAndHostedCallEmptyChunkFraming(t *testing.T) {
-	conn, emptyChunkSeen, cleanup := startFakeWorkerHostedServer(t)
-	defer cleanup()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	fake := &fakeHostedServer{}
+	srv := grpc.NewServer()
+	hostedpb.RegisterHostedServer(srv, fake)
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial fake worker: %v", err)
+	}
+	defer conn.Close()
 
 	st := &hostState{
 		counts:  make(map[string]uint64),
 		seen:    make(map[string]string),
-		worker:  conn,
+		hosted:  hostedpb.NewHostedClient(conn),
 		cfgJSON: json.RawMessage(`{"version":"test"}`),
 	}
 
@@ -134,15 +123,14 @@ func TestWhoIsAndHostedCallEmptyChunkFraming(t *testing.T) {
 	if err != nil {
 		t.Fatalf("callGuest error: %v", err)
 	}
-	if *emptyChunkSeen != 1 {
-		t.Fatalf("expected empty HostedChunk (0x12 0x00) to be sent once, got %d", *emptyChunkSeen)
+	if fake.emptyChunkSeen != 1 {
+		t.Fatalf("expected empty HostedChunk (0x12 0x00) to be sent once, got %d", fake.emptyChunkSeen)
 	}
-	jsonStr := parsePayloadString(out)
+	jsonStr := decodeGuestJSONPayload(out)
 	if !strings.Contains(jsonStr, `"pgReady":true`) {
 		t.Fatalf("unexpected guest status payload: %s", jsonStr)
 	}
 
-	// Verify callerIP strips IPv6-mapped IPv4 prefix cleanly.
 	req := httptest.NewRequest(http.MethodGet, "/identity", nil)
 	req.RemoteAddr = "[::ffff:10.64.0.9]:51234"
 	if gotIP := callerIP(req); gotIP != "10.64.0.9" {

@@ -75,7 +75,7 @@ Usage:
   vxpg doctor [--json]
   vxpg reconcile [--apply] [--json]
   vxpg destroy <name>
-  vxpg proxy [--port 5432] [--ui-port 7543] [--default main]
+  vxpg proxy [--port 5432] [--ui-port 7543] [--default main] [--no-tls] [--passthrough]
   vxpg bench [--runs 3] [--out bench-results.json]
   vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.20.json]
   vxpg demo [--keep]
@@ -345,10 +345,16 @@ async function main(): Promise<void> {
         const pgPort = flags.port ? Number(flags.port) : 5432;
         const uiPort = flags["ui-port"] ? Number(flags["ui-port"]) : 7543;
         const defaultBranch = typeof flags.default === "string" ? flags.default : "main";
-        const running = await startProxy({ client, store, pgPort, uiPort, defaultBranch });
-        console.log(`vxpg Postgres proxy listening on 127.0.0.1:${running.pgPort}`);
+        const tls = !Boolean(flags["no-tls"]);
+        const mode = flags.passthrough ? "passthrough" : "multiplex";
+        const running = await startProxy({ client, store, pgPort, uiPort, defaultBranch, tls, mode });
+        console.log(
+          `vxpg Postgres proxy listening on 127.0.0.1:${running.pgPort} (mode=${running.mode}, tls=${running.tlsEnabled ? "on" : "off"})`,
+        );
         console.log(`vxpg Live Lineage UI listening on http://127.0.0.1:${running.uiPort}`);
-        console.log(`Connect with: psql "postgres://postgres:vxpg@127.0.0.1:${running.pgPort}/<branch>"`);
+        console.log(
+          `Connect with: psql "postgres://postgres:vxpg@127.0.0.1:${running.pgPort}/<branch>${running.tlsEnabled ? "?sslmode=require" : ""}"`,
+        );
 
         // Keep running until SIGINT / SIGTERM.
         await new Promise<void>((resolve) => {

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -16,177 +15,20 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+
+	"vxpg/host/pb/hostedpb"
+	"vxpg/host/pb/vxpgpb"
 )
-
-type rawBytesCodec struct{}
-
-func (rawBytesCodec) Name() string { return "proto" }
-
-func (rawBytesCodec) Marshal(v any) ([]byte, error) {
-	b, ok := v.([]byte)
-	if !ok {
-		return nil, errors.New("rawBytesCodec: expected []byte")
-	}
-	return b, nil
-}
-
-func (rawBytesCodec) Unmarshal(data []byte, v any) error {
-	out, ok := v.(*[]byte)
-	if !ok {
-		return errors.New("rawBytesCodec: expected *[]byte")
-	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	*out = cp
-	return nil
-}
-
-func appendVarint(dst []byte, v uint64) []byte {
-	var buf [binary.MaxVarintLen64]byte
-	n := binary.PutUvarint(buf[:], v)
-	return append(dst, buf[:n]...)
-}
-
-func appendBytesField(dst []byte, fieldNum uint64, val []byte) []byte {
-	if len(val) == 0 {
-		return dst
-	}
-	dst = appendVarint(dst, (fieldNum<<3)|2)
-	dst = appendVarint(dst, uint64(len(val)))
-	return append(dst, val...)
-}
-
-func appendStringField(dst []byte, fieldNum uint64, val string) []byte {
-	return appendBytesField(dst, fieldNum, []byte(val))
-}
-
-func parsePayloadString(data []byte) string {
-	i := 0
-	for i < len(data) {
-		tag, n := binary.Uvarint(data[i:])
-		if n <= 0 {
-			break
-		}
-		i += n
-		fieldNum := tag >> 3
-		wireType := tag & 0x07
-		if wireType == 2 {
-			l, m := binary.Uvarint(data[i:])
-			if m <= 0 || i+m+int(l) > len(data) {
-				break
-			}
-			i += m
-			val := data[i : i+int(l)]
-			i += int(l)
-			if fieldNum == 1 && utf8.Valid(val) {
-				return string(val)
-			}
-		} else if wireType == 0 {
-			_, m := binary.Uvarint(data[i:])
-			if m <= 0 {
-				break
-			}
-			i += m
-		} else {
-			break
-		}
-	}
-	return ""
-}
 
 type placedIdentity struct {
 	ID     string `json:"machineId"`
 	Name   string `json:"machineName"`
 	Worker string `json:"worker,omitempty"`
 	Phase  uint64 `json:"phase"`
-}
-
-func parsePlaced(data []byte) placedIdentity {
-	var p placedIdentity
-	i := 0
-	for i < len(data) {
-		tag, n := binary.Uvarint(data[i:])
-		if n <= 0 {
-			break
-		}
-		i += n
-		fieldNum := tag >> 3
-		wireType := tag & 0x07
-		switch wireType {
-		case 0: // varint
-			v, m := binary.Uvarint(data[i:])
-			if m <= 0 {
-				return p
-			}
-			i += m
-			if fieldNum == 8 {
-				p.Phase = v
-			}
-		case 1: // 64-bit
-			if i+8 > len(data) {
-				return p
-			}
-			i += 8
-		case 2: // length-delimited
-			l, m := binary.Uvarint(data[i:])
-			if m <= 0 || i+m+int(l) > len(data) {
-				return p
-			}
-			i += m
-			val := data[i : i+int(l)]
-			i += int(l)
-			switch fieldNum {
-			case 1:
-				p.ID = string(val)
-			case 7:
-				p.Worker = string(val)
-			case 10:
-				p.Name = string(val)
-			}
-		case 5: // 32-bit
-			if i+4 > len(data) {
-				return p
-			}
-			i += 4
-		default:
-			return p
-		}
-	}
-	return p
-}
-
-func decodeHostedChunk(data []byte) []byte {
-	i := 0
-	for i < len(data) {
-		tag, n := binary.Uvarint(data[i:])
-		if n <= 0 {
-			break
-		}
-		i += n
-		fieldNum := tag >> 3
-		wireType := tag & 0x07
-		if wireType == 2 {
-			l, m := binary.Uvarint(data[i:])
-			if m <= 0 || i+m+int(l) > len(data) {
-				break
-			}
-			i += m
-			val := data[i : i+int(l)]
-			i += int(l)
-			if fieldNum == 1 {
-				cp := make([]byte, len(val))
-				copy(cp, val)
-				return cp
-			}
-		} else {
-			break
-		}
-	}
-	return nil
 }
 
 type verifiedEvent struct {
@@ -210,51 +52,47 @@ type hostState struct {
 	events  []verifiedEvent
 	counts  map[string]uint64
 	seen    map[string]string
-	worker  *grpc.ClientConn
+	hosted  hostedpb.HostedClient
 	cfgJSON json.RawMessage
 }
 
 func (s *hostState) whoIs(ctx context.Context, ip string) (placedIdentity, error) {
-	req := appendStringField(nil, 1, ip)
-	var resp []byte
-	err := s.worker.Invoke(ctx, "/virtax.cluster.Hosted/WhoIs", req, &resp)
+	placed, err := s.hosted.WhoIs(ctx, &hostedpb.WhoIsRequest{Ip: ip})
 	if err != nil {
 		return placedIdentity{}, err
 	}
-	return parsePlaced(resp), nil
+	return placedIdentity{
+		ID:     placed.GetId(),
+		Name:   placed.GetName(),
+		Worker: placed.GetWorker(),
+		Phase:  placed.GetPhase(),
+	}, nil
 }
 
 func (s *hostState) callGuest(ctx context.Context, machineID, service, method string, payload []byte) ([]byte, error) {
-	desc := &grpc.StreamDesc{
-		StreamName:    "Call",
-		ClientStreams: true,
-		ServerStreams: true,
-	}
-	stream, err := s.worker.NewStream(ctx, desc, "/virtax.cluster.Hosted/Call")
+	stream, err := s.hosted.Call(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	var startMsg []byte
-	startMsg = appendStringField(startMsg, 1, machineID)
-	startMsg = appendStringField(startMsg, 2, service)
-	startMsg = appendStringField(startMsg, 3, method)
-	reqStart := appendBytesField(nil, 1, startMsg)
-	if err := stream.SendMsg(reqStart); err != nil {
+	if err := stream.Send(&hostedpb.HostedCall{
+		Body: &hostedpb.HostedCall_Start{
+			Start: &hostedpb.HostedStart{
+				Machine: machineID,
+				Service: service,
+				Method:  method,
+			},
+		},
+	}); err != nil {
 		return nil, err
 	}
-
-	if len(payload) > 0 {
-		chunkMsg := appendBytesField(nil, 1, payload)
-		reqChunk := appendBytesField(nil, 2, chunkMsg)
-		if err := stream.SendMsg(reqChunk); err != nil {
-			return nil, err
-		}
-	} else {
-		// Always send an empty HostedChunk (field 2, length 0) so unary guest RPCs receive their request frame.
-		if err := stream.SendMsg([]byte{0x12, 0x00}); err != nil {
-			return nil, err
-		}
+	// Always send a HostedChunk (even when payload is empty, proto3 oneof marshals field 2 as 0x12 0x00)
+	// so unary guest RPCs receive their request frame before half-close.
+	if err := stream.Send(&hostedpb.HostedCall{
+		Body: &hostedpb.HostedCall_Chunk{
+			Chunk: &hostedpb.HostedChunk{Data: payload},
+		},
+	}); err != nil {
+		return nil, err
 	}
 	if err := stream.CloseSend(); err != nil {
 		return nil, err
@@ -262,17 +100,24 @@ func (s *hostState) callGuest(ctx context.Context, machineID, service, method st
 
 	var out []byte
 	for {
-		var frame []byte
-		err := stream.RecvMsg(&frame)
+		chunk, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, decodeHostedChunk(frame)...)
+		out = append(out, chunk.GetData()...)
 	}
 	return out, nil
+}
+
+func decodeGuestJSONPayload(raw []byte) string {
+	var msg vxpgpb.JsonPayload
+	if err := proto.Unmarshal(raw, &msg); err != nil {
+		return ""
+	}
+	return msg.GetJson()
 }
 
 func callerIP(r *http.Request) string {
@@ -305,7 +150,6 @@ func main() {
 	conn, err := grpc.NewClient(
 		"unix://"+*workerSock,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithDefaultCallOptions(grpc.ForceCodec(rawBytesCodec{})),
 	)
 	if err != nil {
 		log.Fatalf("dial worker socket %s: %v", *workerSock, err)
@@ -315,7 +159,7 @@ func main() {
 	st := &hostState{
 		counts:  make(map[string]uint64),
 		seen:    make(map[string]string),
-		worker:  conn,
+		hosted:  hostedpb.NewHostedClient(conn),
 		cfgJSON: cfgRaw,
 	}
 
@@ -430,7 +274,7 @@ func main() {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "machineId": machineID})
 			return
 		}
-		payload := parsePayloadString(raw)
+		payload := decodeGuestJSONPayload(raw)
 		if payload == "" {
 			writeJSON(w, http.StatusOK, map[string]any{"machineId": machineID, "rawBytes": len(raw)})
 			return
@@ -464,7 +308,7 @@ func main() {
 	})
 
 	addr := net.JoinHostPort(*listenAddr, "80")
-	log.Printf("vxpg-host listening on %s (worker=%s)", addr, *workerSock)
+	log.Printf("vxpg-host listening on %s (worker=%s, protoc gRPC stubs)", addr, *workerSock)
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Fatalf("listen: %v", err)
 	}

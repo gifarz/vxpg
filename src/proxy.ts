@@ -1,19 +1,35 @@
 import { createServer as createTcpServer, type Socket } from "node:net";
 import { createServer as createHttpServer, type ServerResponse } from "node:http";
+import { TLSSocket } from "node:tls";
+import type { Duplex as NodeDuplex } from "node:stream";
 import type { Client, MachineId } from "virtax";
+import { openBackendConnection, type PgBackendConnection } from "./pg-backend.js";
+import { createScramServerSession } from "./pg-scram.js";
 import {
+  encodeAuthOk,
+  encodeAuthSASL,
+  encodeAuthSASLContinue,
+  encodeAuthSASLFinal,
+  encodeBackendKeyData,
   encodeErrorResponse,
+  encodeParameterStatus,
+  encodeReadyForQuery,
   encodeStartupMessage,
+  extractPgMessages,
   inspectStartupPacket,
   parseBranchRoute,
+  parseReadyForQueryStatus,
+  SSL_ACCEPT_BYTE,
   SSL_DENY_BYTE,
+  type PgFrame,
 } from "./pg-wire.js";
+import { getOrCreateSelfSignedCert, type SelfSignedCert } from "./tls-cert.js";
 import type { StateStore } from "./store.js";
 import {
   forkBranch,
   getBranchStatus,
-  hibernateBranch,
-  promoteBranch,
+  hibernateBranch as virtaxHibernateBranch,
+  promoteBranch as virtaxPromoteBranch,
   queryHostEventsFromBranch,
   rollbackBranch,
   runBranchSQL,
@@ -33,12 +49,52 @@ export interface ProxyOptions {
   uiHost?: string;
   defaultBranch?: string;
   reaperIntervalMs?: number;
+  /** Multiplex at SQL transaction boundaries (default: "multiplex"). */
+  mode?: "multiplex" | "passthrough";
+  /** Terminate TLS via SSLRequest -> 'S' with an auto-generated localhost X.509 cert (default: true). */
+  tls?: boolean;
+  /** Client auth mode in multiplex mode (default: "scram"). */
+  authMode?: "scram" | "trust";
+  /** Optional custom TLS cert/key override. */
+  tlsCert?: SelfSignedCert;
 }
 
 export interface RunningProxy {
   pgPort: number;
   uiPort: number;
+  tlsEnabled: boolean;
+  mode: "multiplex" | "passthrough";
+  hibernateBranch(branchName: string): Promise<{ durationMs: number }>;
+  promoteBranch(source: string, target?: string): Promise<Awaited<ReturnType<typeof virtaxPromoteBranch>>>;
+  getMetrics(): {
+    parkedConnections: Record<string, number>;
+    activeTransactions: Record<string, number>;
+    idleBackends: number;
+    tlsSessions: number;
+    totalQueriesRouted: number;
+    totalHibernatesPreservingClients: number;
+    totalPromotesPreservingClients: number;
+  };
   close(): Promise<void>;
+}
+
+const MAX_IDLE_BACKENDS_PER_KEY = 16;
+
+function writeToStream(stream: NodeDuplex, data: Buffer | Uint8Array): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (stream.destroyed || !stream.writable) {
+      resolve();
+      return;
+    }
+    const ok = stream.write(data, (err) => {
+      if (err) reject(err);
+    });
+    if (ok) {
+      resolve();
+    } else {
+      stream.once("drain", resolve);
+    }
+  });
 }
 
 export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
@@ -51,14 +107,38 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     uiHost = "127.0.0.1",
     defaultBranch = "main",
     reaperIntervalMs = 5000,
+    mode = "multiplex",
+    tls: tlsEnabled = true,
+    authMode = "scram",
   } = opts;
 
-  const activeConns = new Map<string, number>();
+  const cert: SelfSignedCert | null = tlsEnabled ? (opts.tlsCert ?? getOrCreateSelfSignedCert()) : null;
+
+  const parkedConns = new Map<string, number>();
+  const activeTxns = new Map<string, number>();
   const lastActiveMs = new Map<string, number>();
   const inflightWakes = new Map<string, Promise<number>>();
   const inflightHibernates = new Set<string>();
   const eventLog: ProxyEvent[] = [];
   const sseClients = new Set<ServerResponse>();
+  const clientSockets = new Set<NodeDuplex>();
+
+  // Idle backend pool keyed by `${machineId}:${user}:${database}` -> PgBackendConnection[]
+  const idlePool = new Map<string, PgBackendConnection[]>();
+
+  // Per-branch drain gate for hibernate / promote / rollback
+  interface DrainGate {
+    promise: Promise<void>;
+    release: () => void;
+  }
+  const drainGates = new Map<string, DrainGate>();
+  const txnZeroWaiters = new Map<string, Array<() => void>>();
+
+  let nextClientId = 1000;
+  let tlsSessions = 0;
+  let totalQueriesRouted = 0;
+  let totalHibernatesPreservingClients = 0;
+  let totalPromotesPreservingClients = 0;
 
   const emit = (ev: Omit<ProxyEvent, "at">) => {
     const full: ProxyEvent = { at: new Date().toISOString(), ...ev };
@@ -72,6 +152,112 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         sseClients.delete(res);
       }
     }
+  };
+
+  const bumpMap = (m: Map<string, number>, key: string, delta: number): number => {
+    const next = Math.max(0, (m.get(key) ?? 0) + delta);
+    if (next === 0) m.delete(key);
+    else m.set(key, next);
+    lastActiveMs.set(key, Date.now());
+    return next;
+  };
+
+  const bumpActiveTxn = (branchName: string, delta: number): number => {
+    const next = bumpMap(activeTxns, branchName, delta);
+    if (next === 0) {
+      const waiters = txnZeroWaiters.get(branchName);
+      if (waiters) {
+        txnZeroWaiters.delete(branchName);
+        for (const fn of waiters) fn();
+      }
+    }
+    return next;
+  };
+
+  const waitDrainClear = async (branchName: string): Promise<void> => {
+    while (drainGates.has(branchName)) {
+      await drainGates.get(branchName)!.promise;
+    }
+  };
+
+  const acquireDrain = async (branchName: string, timeoutMs = 15_000): Promise<() => void> => {
+    await waitDrainClear(branchName);
+    let releaseFn!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      releaseFn = resolve;
+    });
+    drainGates.set(branchName, { promise, release: releaseFn });
+
+    // Wait for any in-flight SQL transactions on this branch to reach ReadyForQuery('I').
+    if ((activeTxns.get(branchName) ?? 0) > 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+        const list = txnZeroWaiters.get(branchName) ?? [];
+        list.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+        txnZeroWaiters.set(branchName, list);
+      });
+    }
+
+    return () => {
+      const gate = drainGates.get(branchName);
+      if (gate) {
+        drainGates.delete(branchName);
+        gate.release();
+      }
+    };
+  };
+
+  const closeIdleBackendsForMachine = async (machineId: string): Promise<void> => {
+    const toClose: PgBackendConnection[] = [];
+    for (const [key, list] of idlePool.entries()) {
+      if (key.startsWith(`${machineId}:`)) {
+        toClose.push(...list);
+        idlePool.delete(key);
+      }
+    }
+    await Promise.all(toClose.map((b) => b.close().catch(() => undefined)));
+  };
+
+  const closeAllIdleBackends = async (): Promise<void> => {
+    const toClose: PgBackendConnection[] = [];
+    for (const list of idlePool.values()) toClose.push(...list);
+    idlePool.clear();
+    await Promise.all(toClose.map((b) => b.close().catch(() => undefined)));
+  };
+
+  const checkoutIdleBackend = (machineId: string, user: string, database: string): PgBackendConnection | null => {
+    const key = `${machineId}:${user}:${database}`;
+    const list = idlePool.get(key);
+    if (!list) return null;
+    while (list.length > 0) {
+      const conn = list.pop()!;
+      if (conn.isAlive()) {
+        if (list.length === 0) idlePool.delete(key);
+        return conn;
+      }
+      conn.close().catch(() => undefined);
+    }
+    idlePool.delete(key);
+    return null;
+  };
+
+  const returnIdleBackend = (branchName: string, conn: PgBackendConnection): void => {
+    if (!conn.isAlive() || drainGates.has(branchName)) {
+      conn.close().catch(() => undefined);
+      return;
+    }
+    const key = `${conn.machineId}:${conn.user}:${conn.database}`;
+    const list = idlePool.get(key) ?? [];
+    if (list.length >= MAX_IDLE_BACKENDS_PER_KEY) {
+      conn.close().catch(() => undefined);
+      return;
+    }
+    list.push(conn);
+    idlePool.set(key, list);
   };
 
   const ensureAwake = async (branchName: string): Promise<number> => {
@@ -112,41 +298,90 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     return task;
   };
 
-  const bumpActive = (branchName: string, delta: number) => {
-    const next = Math.max(0, (activeConns.get(branchName) ?? 0) + delta);
-    activeConns.set(branchName, next);
-    lastActiveMs.set(branchName, Date.now());
+  const drainAndHibernate = async (branchName: string, auto = false): Promise<{ branch: ReturnType<StateStore["requireBranch"]>; durationMs: number }> => {
+    if (inflightHibernates.has(branchName)) {
+      throw new Error(`Branch "${branchName}" is already hibernating`);
+    }
+    inflightHibernates.add(branchName);
+    const release = await acquireDrain(branchName);
+    try {
+      store.reload();
+      const b = store.requireBranch(branchName);
+      await closeIdleBackendsForMachine(b.machineId);
+      const parked = parkedConns.get(branchName) ?? 0;
+      const result = await virtaxHibernateBranch(client, store, branchName);
+      if (parked > 0) totalHibernatesPreservingClients++;
+      emit({
+        type: "auto-hibernate",
+        branch: branchName,
+        durationMs: result.durationMs,
+        detail: `${auto ? "Auto-hibernated" : "Hibernated"} ${branchName} (${result.durationMs} ms; ${parked} client session${parked === 1 ? "" : "s"} parked alive)`,
+      });
+      return result;
+    } finally {
+      release();
+      inflightHibernates.delete(branchName);
+    }
   };
 
-  const pgServer = createTcpServer((socket: Socket) => {
+  const drainAndPromote = async (source: string, target = "main") => {
+    const release = await acquireDrain(target);
+    try {
+      store.reload();
+      const oldTarget = store.getBranch(target);
+      if (oldTarget) {
+        await closeIdleBackendsForMachine(oldTarget.machineId);
+      }
+      const parked = parkedConns.get(target) ?? 0;
+      const result = await virtaxPromoteBranch(client, store, source, target);
+      if (parked > 0) totalPromotesPreservingClients++;
+      emit({
+        type: "promote",
+        branch: result.targetName,
+        durationMs: result.promoteMs,
+        detail: `Promoted ${result.sourceName} -> ${result.targetName} (${parked} parked client${parked === 1 ? "" : "s"} seamlessly re-routed)`,
+      });
+      return result;
+    } finally {
+      release();
+    }
+  };
+
+  // ─── PostgreSQL v3 Connection Handler ───
+
+  const handlePassthroughClient = (rawSocket: Socket) => {
+    clientSockets.add(rawSocket);
+    let stream: NodeDuplex = rawSocket;
     let buffer = Buffer.alloc(0);
     let routed = false;
     let boundBranch: string | null = null;
     let tunnelClosed = false;
     let tunnelRef: { write(b: Uint8Array): Promise<void>; end(): Promise<void>; close(): Promise<void> } | null = null;
+
     const startupTimer = setTimeout(() => {
-      if (!routed && !socket.destroyed) {
-        socket.destroy();
-      }
+      if (!routed && !stream.destroyed) stream.destroy();
     }, 15_000);
     startupTimer.unref?.();
 
     const sendPgError = (msg: string, sqlState = "08006") => {
       clearTimeout(startupTimer);
-      if (!socket.destroyed) {
-        socket.write(encodeErrorResponse(msg, sqlState));
-        socket.end();
+      if (!stream.destroyed) {
+        stream.write(encodeErrorResponse(msg, sqlState));
+        stream.end();
       }
     };
 
     const cleanup = () => {
       clearTimeout(startupTimer);
+      clientSockets.delete(rawSocket);
+      clientSockets.delete(stream);
       if (boundBranch) {
-        bumpActive(boundBranch, -1);
+        bumpMap(parkedConns, boundBranch, -1);
+        bumpActiveTxn(boundBranch, -1);
         emit({
           type: "disconnect",
           branch: boundBranch,
-          detail: `Client disconnected (${activeConns.get(boundBranch) ?? 0} active)`,
+          detail: `Client disconnected (${parkedConns.get(boundBranch) ?? 0} active)`,
         });
         boundBranch = null;
       }
@@ -156,8 +391,11 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       }
     };
 
-    socket.on("error", cleanup);
-    socket.on("close", cleanup);
+    const bindLifecycle = (s: NodeDuplex) => {
+      s.on("error", cleanup);
+      s.on("close", cleanup);
+    };
+    bindLifecycle(rawSocket);
 
     const onStartupData = async (chunk: Buffer) => {
       if (routed) return;
@@ -167,9 +405,28 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         const inspected = inspectStartupPacket(buffer);
         if (inspected.kind === "incomplete") return;
 
-        if (inspected.kind === "ssl-request" || inspected.kind === "gssenc-request") {
+        if (inspected.kind === "gssenc-request") {
           buffer = buffer.subarray(inspected.consumed);
-          socket.write(SSL_DENY_BYTE);
+          stream.write(SSL_DENY_BYTE);
+          continue;
+        }
+
+        if (inspected.kind === "ssl-request") {
+          buffer = buffer.subarray(inspected.consumed);
+          if (cert && stream === rawSocket) {
+            rawSocket.write(SSL_ACCEPT_BYTE);
+            rawSocket.removeListener("data", onStartupData);
+            rawSocket.removeListener("error", cleanup);
+            rawSocket.removeListener("close", cleanup);
+            const tlsSock = new TLSSocket(rawSocket, { isServer: true, key: cert.key, cert: cert.cert });
+            tlsSessions++;
+            stream = tlsSock;
+            clientSockets.add(tlsSock);
+            bindLifecycle(tlsSock);
+            tlsSock.on("data", onStartupData);
+            return;
+          }
+          stream.write(SSL_DENY_BYTE);
           continue;
         }
 
@@ -178,11 +435,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           return;
         }
 
-        // Valid StartupMessage — pause incoming data while we wake & tunnel.
         routed = true;
         clearTimeout(startupTimer);
-        socket.pause();
-        socket.removeListener("data", onStartupData);
+        stream.pause();
+        stream.removeListener("data", onStartupData);
 
         const trailing = buffer.subarray(inspected.consumed);
         buffer = Buffer.alloc(0);
@@ -191,12 +447,16 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         const route = parseBranchRoute(inspected.params.database, defaultBranch);
         const branch = store.getBranch(route.branch);
         if (!branch) {
-          sendPgError(`vxpg branch "${route.branch}" does not exist. Available: ${store.listBranches().map((b) => b.name).join(", ") || "(none)"}`, "3D000");
+          sendPgError(
+            `vxpg branch "${route.branch}" does not exist. Available: ${store.listBranches().map((b) => b.name).join(", ") || "(none)"}`,
+            "3D000",
+          );
           return;
         }
 
         boundBranch = branch.name;
-        bumpActive(branch.name, 1);
+        bumpMap(parkedConns, branch.name, 1);
+        bumpActiveTxn(branch.name, 1);
 
         try {
           await ensureAwake(branch.name);
@@ -220,45 +480,37 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           tunnelRef = tunnel;
 
           const rewrittenParams = { ...inspected.params, database: route.database };
-          const startupBuf = encodeStartupMessage(rewrittenParams, inspected.protocolVersion);
-          await tunnel.write(startupBuf);
-          if (trailing.length > 0) {
-            await tunnel.write(trailing);
-          }
+          await tunnel.write(encodeStartupMessage(rewrittenParams, inspected.protocolVersion));
+          if (trailing.length > 0) await tunnel.write(trailing);
 
-          // Serialize client -> tunnel writes so framing order is preserved.
           let writeChain = Promise.resolve();
-          socket.on("data", (data: Buffer) => {
+          stream.on("data", (data: Buffer) => {
             lastActiveMs.set(freshBranch.name, Date.now());
             const copy = new Uint8Array(data);
             writeChain = writeChain
               .then(() => tunnel.write(copy))
               .catch(() => {
-                if (!socket.destroyed) socket.destroy();
+                if (!stream.destroyed) stream.destroy();
               });
           });
-          socket.on("end", () => {
+          stream.on("end", () => {
             writeChain.finally(() => {
               tunnel.end().catch(() => undefined);
             });
           });
-          socket.resume();
+          stream.resume();
 
-          // Stream tunnel -> client.
           (async () => {
             try {
               for await (const out of tunnel.output) {
-                if (socket.destroyed) break;
+                if (stream.destroyed) break;
                 lastActiveMs.set(freshBranch.name, Date.now());
-                const ok = socket.write(out);
-                if (!ok) {
-                  await new Promise<void>((resolve) => socket.once("drain", resolve));
-                }
+                await writeToStream(stream, out);
               }
             } catch {
-              // tunnel ended or reset
+              // tunnel ended
             } finally {
-              if (!socket.destroyed) socket.end();
+              if (!stream.destroyed) stream.end();
               cleanup();
             }
           })();
@@ -268,39 +520,476 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       }
     };
 
-    socket.on("data", onStartupData);
+    rawSocket.on("data", onStartupData);
+  };
+
+  const handleMultiplexClient = (rawSocket: Socket) => {
+    const clientId = nextClientId++;
+    clientSockets.add(rawSocket);
+    let stream: NodeDuplex = rawSocket;
+    let isTls = false;
+    let closed = false;
+    let boundBranch: string | null = null;
+    let user = "postgres";
+    let targetDb = "postgres";
+    let clientAppName = "vxpg-client";
+
+    // Startup buffer + frame queue
+    let rawBuf: Buffer = Buffer.alloc(0);
+    let stage: "startup" | "auth-first" | "auth-final" | "ready" = "startup";
+    let scramServer: ReturnType<typeof createScramServerSession> | null = null;
+
+    // Multiplexed backend state
+    let pinned: PgBackendConnection | null = null;
+    let pinnedFromPool = false;
+    let forwardedAnyInTurn = false;
+    let turnReplayBufs: Buffer[] = [];
+    let pendingSyncs = 0;
+    let hasUnsyncedExtended = false;
+    let txStatus: "I" | "T" | "E" = "I";
+    let backendPumpPromise: Promise<void> | null = null;
+
+    // Serialized frontend frame processing queue
+    const frameQueue: PgFrame[] = [];
+    let processingFrames = false;
+
+    const startupTimer = setTimeout(() => {
+      if (stage !== "ready" && !stream.destroyed) stream.destroy();
+    }, 15_000);
+    startupTimer.unref?.();
+
+    const releasePinned = (healthy: boolean) => {
+      const conn = pinned;
+      pinned = null;
+      pinnedFromPool = false;
+      forwardedAnyInTurn = false;
+      turnReplayBufs = [];
+      pendingSyncs = 0;
+      hasUnsyncedExtended = false;
+      txStatus = "I";
+      if (conn && boundBranch) {
+        if (healthy) {
+          returnIdleBackend(boundBranch, conn);
+        } else {
+          conn.close().catch(() => undefined);
+        }
+        bumpActiveTxn(boundBranch, -1);
+      } else if (conn) {
+        conn.close().catch(() => undefined);
+      }
+    };
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(startupTimer);
+      clientSockets.delete(rawSocket);
+      clientSockets.delete(stream);
+      if (pinned) {
+        // Never return an in-flight or mid-transaction backend to pool on client drop.
+        releasePinned(false);
+      }
+      if (boundBranch) {
+        const remaining = bumpMap(parkedConns, boundBranch, -1);
+        emit({
+          type: "disconnect",
+          branch: boundBranch,
+          detail: `Client disconnected (${remaining} parked)`,
+        });
+        boundBranch = null;
+      }
+    };
+
+    const sendFatalAndClose = (msg: string, sqlState = "08006") => {
+      clearTimeout(startupTimer);
+      if (!stream.destroyed) {
+        stream.write(encodeErrorResponse(msg, sqlState, "FATAL"));
+        stream.end();
+      }
+    };
+
+    const dialFreshBackend = async (branchName: string): Promise<PgBackendConnection> => {
+      await ensureAwake(branchName);
+      store.reload();
+      const freshBranch = store.requireBranch(branchName);
+      return openBackendConnection(client, freshBranch.machineId, user, targetDb, freshBranch.password, {
+        application_name: clientAppName,
+      });
+    };
+
+    const runBackendPump = async (initialConn: PgBackendConnection, branchName: string): Promise<void> => {
+      let conn = initialConn;
+      try {
+        while (!closed && pinned === conn) {
+          let frame: PgFrame | null = null;
+          let readErr: unknown = null;
+          try {
+            frame = await conn.readFrame();
+          } catch (err) {
+            readErr = err;
+          }
+
+          if (closed) return;
+
+          if (!frame || readErr) {
+            // Transparent retry if a pooled idle backend closed before sending any bytes in this turn.
+            if (!forwardedAnyInTurn && pinnedFromPool && turnReplayBufs.length > 0) {
+              conn.close().catch(() => undefined);
+              pinnedFromPool = false;
+              const fresh = await dialFreshBackend(branchName);
+              if (closed) {
+                fresh.close().catch(() => undefined);
+                return;
+              }
+              pinned = fresh;
+              conn = fresh;
+              for (const b of turnReplayBufs) {
+                await conn.write(b);
+              }
+              continue;
+            }
+            const errMsg = readErr instanceof Error ? readErr.message : "Backend tunnel closed unexpectedly";
+            await writeToStream(stream, encodeErrorResponse(errMsg, "08006", "ERROR"));
+            await writeToStream(stream, encodeReadyForQuery("I"));
+            releasePinned(false);
+            return;
+          }
+
+          forwardedAnyInTurn = true;
+          lastActiveMs.set(branchName, Date.now());
+          await writeToStream(stream, frame.raw);
+
+          if (frame.type === "Z") {
+            const st = parseReadyForQueryStatus(frame);
+            if (st) txStatus = st;
+            pendingSyncs = Math.max(0, pendingSyncs - 1);
+            if (pendingSyncs === 0) hasUnsyncedExtended = false;
+
+            if (pendingSyncs === 0 && !hasUnsyncedExtended && txStatus === "I") {
+              // Transaction boundary reached — park client & return backend to pool!
+              releasePinned(true);
+              return;
+            }
+          }
+        }
+      } catch (err) {
+        if (!closed && !stream.destroyed) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await writeToStream(stream, encodeErrorResponse(msg, "08006", "ERROR")).catch(() => undefined);
+          await writeToStream(stream, encodeReadyForQuery("I")).catch(() => undefined);
+        }
+        releasePinned(false);
+      }
+    };
+
+    const ensurePinnedBackend = async (branchName: string): Promise<PgBackendConnection> => {
+      if (pinned && pinned.isAlive()) return pinned;
+
+      await waitDrainClear(branchName);
+      if (closed) throw new Error("Client closed");
+
+      bumpActiveTxn(branchName, 1);
+      try {
+        await ensureAwake(branchName);
+        store.reload();
+        const freshBranch = store.requireBranch(branchName);
+
+        let conn = checkoutIdleBackend(freshBranch.machineId, user, targetDb);
+        let fromPool = true;
+        if (!conn) {
+          fromPool = false;
+          conn = await openBackendConnection(client, freshBranch.machineId, user, targetDb, freshBranch.password, {
+            application_name: clientAppName,
+          });
+        }
+        if (closed) {
+          conn.close().catch(() => undefined);
+          bumpActiveTxn(branchName, -1);
+          throw new Error("Client closed");
+        }
+
+        pinned = conn;
+        pinnedFromPool = fromPool;
+        forwardedAnyInTurn = false;
+        turnReplayBufs = [];
+        pendingSyncs = 0;
+        hasUnsyncedExtended = false;
+        txStatus = "I";
+
+        backendPumpPromise = runBackendPump(conn, branchName);
+        return conn;
+      } catch (err) {
+        bumpActiveTxn(branchName, -1);
+        throw err;
+      }
+    };
+
+    const processFrameQueue = async () => {
+      if (processingFrames) return;
+      processingFrames = true;
+      try {
+        while (frameQueue.length > 0 && !closed) {
+          const f = frameQueue.shift()!;
+
+          if (stage === "auth-first") {
+            if (f.type !== "p") {
+              sendFatalAndClose("Expected SASLInitialResponse", "08P01");
+              return;
+            }
+            const nul = f.payload.indexOf(0);
+            if (nul === -1 || f.payload.length < nul + 5) {
+              sendFatalAndClose("Malformed SASLInitialResponse", "08P01");
+              return;
+            }
+            const mech = f.payload.toString("utf8", 0, nul);
+            if (mech !== "SCRAM-SHA-256") {
+              sendFatalAndClose(`Unsupported SASL mechanism: ${mech}`, "0A000");
+              return;
+            }
+            const dataLen = f.payload.readInt32BE(nul + 1);
+            const clientFirst = f.payload.toString("utf8", nul + 5, nul + 5 + dataLen);
+            try {
+              const { serverFirstMsg } = scramServer!.handleClientFirst(clientFirst);
+              stage = "auth-final";
+              await writeToStream(stream, encodeAuthSASLContinue(serverFirstMsg));
+            } catch (err) {
+              sendFatalAndClose(err instanceof Error ? err.message : "SCRAM auth failed", "28P01");
+              return;
+            }
+            continue;
+          }
+
+          if (stage === "auth-final") {
+            if (f.type !== "p") {
+              sendFatalAndClose("Expected SASLResponse", "08P01");
+              return;
+            }
+            const clientFinal = f.payload.toString("utf8");
+            const res = scramServer!.handleClientFinal(clientFinal);
+            if (!res.ok || !res.serverFinalMsg) {
+              sendFatalAndClose(`password authentication failed for user "${user}"`, "28P01");
+              return;
+            }
+            await writeToStream(stream, encodeAuthSASLFinal(res.serverFinalMsg));
+            await completeClientReady();
+            continue;
+          }
+
+          // stage === "ready"
+          if (f.type === "X") {
+            stream.end();
+            cleanup();
+            return;
+          }
+
+          const branchName = boundBranch!;
+          lastActiveMs.set(branchName, Date.now());
+
+          // Wait if a previous turn is just finishing its unpin so we never split a drain gate.
+          if (!pinned && backendPumpPromise) {
+            await backendPumpPromise;
+            backendPumpPromise = null;
+          }
+
+          let conn: PgBackendConnection;
+          try {
+            conn = await ensurePinnedBackend(branchName);
+          } catch (err) {
+            if (closed) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            await writeToStream(stream, encodeErrorResponse(msg, "08006", "ERROR"));
+            await writeToStream(stream, encodeReadyForQuery("I"));
+            continue;
+          }
+
+          if (f.type === "Q" || f.type === "F") {
+            pendingSyncs++;
+            totalQueriesRouted++;
+          } else if (f.type === "S") {
+            pendingSyncs++;
+            hasUnsyncedExtended = false;
+            totalQueriesRouted++;
+          } else if (
+            f.type === "P" ||
+            f.type === "B" ||
+            f.type === "D" ||
+            f.type === "E" ||
+            f.type === "C" ||
+            f.type === "H"
+          ) {
+            hasUnsyncedExtended = true;
+          }
+
+          if (!forwardedAnyInTurn && turnReplayBufs.length < 32) {
+            turnReplayBufs.push(Buffer.from(f.raw));
+          }
+
+          try {
+            await conn.write(f.raw);
+          } catch {
+            // Backend pump will detect EOF and retry once if from pool, or report error.
+          }
+
+          // For Simple Query ('Q'), wait until the backend pump either unpins (Idle)
+          // or settles into an open transaction? Wait: if client sends COPY IN ('G'),
+          // client will send 'd'/'c' frames which MUST be forwarded right away, so do NOT
+          // block processFrameQueue waiting on backendPumpPromise here!
+        }
+      } finally {
+        processingFrames = false;
+      }
+    };
+
+    const completeClientReady = async () => {
+      clearTimeout(startupTimer);
+      stage = "ready";
+      const secret = Math.floor(Math.random() * 0x7fffffff);
+      const readyPayload = Buffer.concat([
+        encodeAuthOk(),
+        encodeParameterStatus("server_version", "17.4 (vxpg)"),
+        encodeParameterStatus("server_encoding", "UTF8"),
+        encodeParameterStatus("client_encoding", "UTF8"),
+        encodeParameterStatus("DateStyle", "ISO, MDY"),
+        encodeParameterStatus("TimeZone", "UTC"),
+        encodeParameterStatus("integer_datetimes", "on"),
+        encodeParameterStatus("standard_conforming_strings", "on"),
+        encodeBackendKeyData(clientId, secret),
+        encodeReadyForQuery("I"),
+      ]);
+      await writeToStream(stream, readyPayload);
+
+      const parked = bumpMap(parkedConns, boundBranch!, 1);
+      emit({
+        type: "connect",
+        branch: boundBranch!,
+        detail: `${isTls ? "TLS " : ""}client parked on ${boundBranch}/${targetDb} (${parked} parked)`,
+      });
+    };
+
+    const onData = (chunk: Buffer) => {
+      if (closed) return;
+      rawBuf = rawBuf.length === 0 ? chunk : Buffer.concat([rawBuf, chunk]);
+
+      if (stage === "startup") {
+        while (stage === "startup") {
+          const inspected = inspectStartupPacket(rawBuf);
+          if (inspected.kind === "incomplete") return;
+
+          if (inspected.kind === "gssenc-request") {
+            rawBuf = rawBuf.subarray(inspected.consumed);
+            stream.write(SSL_DENY_BYTE);
+            continue;
+          }
+
+          if (inspected.kind === "ssl-request") {
+            rawBuf = rawBuf.subarray(inspected.consumed);
+            if (cert && stream === rawSocket) {
+              rawSocket.write(SSL_ACCEPT_BYTE);
+              rawSocket.removeListener("data", onData);
+              rawSocket.removeListener("error", cleanup);
+              rawSocket.removeListener("close", cleanup);
+              const tlsSock = new TLSSocket(rawSocket, {
+                isServer: true,
+                key: cert.key,
+                cert: cert.cert,
+              });
+              isTls = true;
+              tlsSessions++;
+              stream = tlsSock;
+              clientSockets.add(tlsSock);
+              tlsSock.on("error", cleanup);
+              tlsSock.on("close", cleanup);
+              tlsSock.on("data", onData);
+              return;
+            }
+            stream.write(SSL_DENY_BYTE);
+            continue;
+          }
+
+          if (inspected.kind === "unknown") {
+            sendFatalAndClose("Unsupported PostgreSQL startup packet", "0A000");
+            return;
+          }
+
+          rawBuf = rawBuf.subarray(inspected.consumed);
+          store.reload();
+          const route = parseBranchRoute(inspected.params.database, defaultBranch);
+          const branch = store.getBranch(route.branch);
+          if (!branch) {
+            sendFatalAndClose(
+              `vxpg branch "${route.branch}" does not exist. Available: ${store.listBranches().map((b) => b.name).join(", ") || "(none)"}`,
+              "3D000",
+            );
+            return;
+          }
+
+          boundBranch = branch.name;
+          user = inspected.params.user || "postgres";
+          targetDb = route.database;
+          clientAppName = inspected.params.application_name || "vxpg-client";
+
+          if (authMode === "scram" && branch.password) {
+            scramServer = createScramServerSession(branch.password);
+            stage = "auth-first";
+            stream.write(encodeAuthSASL(["SCRAM-SHA-256"]));
+          } else {
+            void completeClientReady().then(() => {
+              if (frameQueue.length > 0) void processFrameQueue();
+            });
+          }
+          break;
+        }
+      }
+
+      if (stage !== "startup" && rawBuf.length > 0) {
+        try {
+          const { frames, rest } = extractPgMessages(rawBuf);
+          rawBuf = rest;
+          if (frames.length > 0) {
+            frameQueue.push(...frames);
+            void processFrameQueue();
+          }
+        } catch (err) {
+          sendFatalAndClose(err instanceof Error ? err.message : "Protocol framing error", "08P01");
+        }
+      }
+    };
+
+    rawSocket.on("error", cleanup);
+    rawSocket.on("close", cleanup);
+    rawSocket.on("data", onData);
+  };
+
+  const pgServer = createTcpServer((socket: Socket) => {
+    if (mode === "passthrough") {
+      handlePassthroughClient(socket);
+    } else {
+      handleMultiplexClient(socket);
+    }
   });
 
   // Auto-hibernate idle branches.
+  // In multiplex mode, branches with activeTxns === 0 auto-hibernate EVEN while client TCP/TLS sockets remain parked!
   const reaper = setInterval(async () => {
     store.reload();
     const now = Date.now();
     for (const b of store.listBranches()) {
       if (b.autoHibernateSec <= 0) continue;
       if (b.lastPhase !== "running") continue;
-      if ((activeConns.get(b.name) ?? 0) > 0) continue;
-      if (inflightWakes.has(b.name) || inflightHibernates.has(b.name)) continue;
+      if ((activeTxns.get(b.name) ?? 0) > 0) continue;
+      if (inflightWakes.has(b.name) || inflightHibernates.has(b.name) || drainGates.has(b.name)) continue;
 
       const lastMs = lastActiveMs.get(b.name) ?? Date.parse(b.lastActivityAt);
       if (now - lastMs < b.autoHibernateSec * 1000) continue;
 
-      inflightHibernates.add(b.name);
       try {
-        const { durationMs } = await hibernateBranch(client, store, b.name);
-        emit({
-          type: "auto-hibernate",
-          branch: b.name,
-          durationMs,
-          detail: `Auto-hibernated ${b.name} after ${b.autoHibernateSec}s idle (${durationMs} ms)`,
-        });
+        await drainAndHibernate(b.name, true);
       } catch (err) {
         emit({
           type: "error",
           branch: b.name,
           detail: `Auto-hibernate failed for ${b.name}: ${err instanceof Error ? err.message : String(err)}`,
         });
-      } finally {
-        inflightHibernates.delete(b.name);
       }
     }
   }, reaperIntervalMs);
@@ -327,6 +1016,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     const { password: _pw, ...rest } = t;
     return rest;
   }
+
+  const countIdleBackends = () => {
+    let n = 0;
+    for (const list of idlePool.values()) n += list.length;
+    return n;
+  };
 
   const uiServer = createHttpServer(async (req, res) => {
     try {
@@ -357,7 +1052,8 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         store.reload();
         const branches = store.listBranches().map((b) => ({
           ...sanitizeBranch(b),
-          activeConnections: activeConns.get(b.name) ?? 0,
+          activeConnections: parkedConns.get(b.name) ?? 0,
+          activeTransactions: activeTxns.get(b.name) ?? 0,
         }));
         json(res, 200, {
           template: sanitizeTemplate(store.getTemplate()),
@@ -365,6 +1061,11 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           points: store.listPoints(),
           events: eventLog.slice(-60),
           pgPort,
+          proxyMode: mode,
+          tlsEnabled,
+          idleBackends: countIdleBackends(),
+          tlsSessions,
+          totalQueriesRouted,
         });
         return;
       }
@@ -406,19 +1107,8 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           json(res, 409, { error: `Branch "${body.branch}" is already hibernating` });
           return;
         }
-        inflightHibernates.add(body.branch);
-        try {
-          const result = await hibernateBranch(client, store, body.branch);
-          emit({
-            type: "auto-hibernate",
-            branch: body.branch,
-            durationMs: result.durationMs,
-            detail: `Hibernated ${body.branch} (${result.durationMs} ms)`,
-          });
-          json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
-        } finally {
-          inflightHibernates.delete(body.branch);
-        }
+        const result = await drainAndHibernate(body.branch, false);
+        json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
         return;
       }
 
@@ -431,26 +1121,27 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
       if (req.method === "POST" && url.pathname === "/api/rollback") {
         const body = JSON.parse(await readBody(req)) as { branch: string; pointId?: string };
-        const result = await rollbackBranch(client, store, body.branch, body.pointId);
-        emit({
-          type: "rollback",
-          branch: body.branch,
-          durationMs: result.rollbackMs,
-          detail: `Rolled back ${body.branch} to ${result.pointId} (${result.rollbackMs} ms)`,
-        });
-        json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
+        const release = await acquireDrain(body.branch);
+        try {
+          const old = store.getBranch(body.branch);
+          if (old) await closeIdleBackendsForMachine(old.machineId);
+          const result = await rollbackBranch(client, store, body.branch, body.pointId);
+          emit({
+            type: "rollback",
+            branch: body.branch,
+            durationMs: result.rollbackMs,
+            detail: `Rolled back ${body.branch} to ${result.pointId} (${result.rollbackMs} ms)`,
+          });
+          json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
+        } finally {
+          release();
+        }
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/promote") {
         const body = JSON.parse(await readBody(req)) as { source: string; target?: string };
-        const result = await promoteBranch(client, store, body.source, body.target ?? "main");
-        emit({
-          type: "promote",
-          branch: result.targetName,
-          durationMs: result.promoteMs,
-          detail: `Promoted ${result.sourceName} -> ${result.targetName}${result.archivedOldAs ? ` (archived old as ${result.archivedOldAs})` : ""}`,
-        });
+        const result = await drainAndPromote(body.source, body.target ?? "main");
         json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
         return;
       }
@@ -484,8 +1175,37 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   return {
     pgPort: typeof pgAddr === "object" && pgAddr ? pgAddr.port : pgPort,
     uiPort: typeof uiAddr === "object" && uiAddr ? uiAddr.port : uiPort,
+    tlsEnabled,
+    mode,
+    async hibernateBranch(branchName: string) {
+      const r = await drainAndHibernate(branchName, false);
+      return { durationMs: r.durationMs };
+    },
+    async promoteBranch(source: string, target = "main") {
+      return drainAndPromote(source, target);
+    },
+    getMetrics() {
+      return {
+        parkedConnections: Object.fromEntries(parkedConns.entries()),
+        activeTransactions: Object.fromEntries(activeTxns.entries()),
+        idleBackends: countIdleBackends(),
+        tlsSessions,
+        totalQueriesRouted,
+        totalHibernatesPreservingClients,
+        totalPromotesPreservingClients,
+      };
+    },
     async close() {
       clearInterval(reaper);
+      for (const s of clientSockets) {
+        try {
+          s.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      clientSockets.clear();
+      await closeAllIdleBackends();
       for (const res of sseClients) res.end();
       sseClients.clear();
       await Promise.all([

@@ -1,13 +1,19 @@
 import { describe, expect, it } from "vitest";
+import { createScramClientSession, createScramServerSession } from "../src/pg-scram.js";
 import {
   encodeErrorResponse,
+  encodeReadyForQuery,
+  encodeSimpleQuery,
   encodeStartupMessage,
+  extractPgMessages,
   GSSENC_REQUEST_CODE,
   inspectStartupPacket,
   parseBranchRoute,
+  parseReadyForQueryStatus,
   PROTOCOL_VERSION_3,
   SSL_REQUEST_CODE,
 } from "../src/pg-wire.js";
+import { getOrCreateSelfSignedCert } from "../src/tls-cert.js";
 
 describe("pg-wire", () => {
   it("detects SSLRequest packet", () => {
@@ -76,5 +82,44 @@ describe("pg-wire", () => {
     expect(len).toBe(err.length - 1);
     expect(err.toString("utf8")).toContain("3D000");
     expect(err.toString("utf8")).toContain("branch not found");
+  });
+
+  it("extracts framed PG v3 messages across partial chunks and parses ReadyForQuery status", () => {
+    const q = encodeSimpleQuery("SELECT 1;");
+    const zI = encodeReadyForQuery("I");
+    const zT = encodeReadyForQuery("T");
+    const combined = Buffer.concat([q, zI, zT]);
+
+    const part1 = extractPgMessages(combined.subarray(0, q.length + 3));
+    expect(part1.frames).toHaveLength(1);
+    expect(part1.frames[0]!.type).toBe("Q");
+
+    const part2 = extractPgMessages(Buffer.concat([part1.rest, combined.subarray(q.length + 3)]));
+    expect(part2.frames).toHaveLength(2);
+    expect(parseReadyForQueryStatus(part2.frames[0]!)).toBe("I");
+    expect(parseReadyForQueryStatus(part2.frames[1]!)).toBe("T");
+    expect(part2.rest.length).toBe(0);
+  });
+
+  it("completes RFC 7677 SCRAM-SHA-256 handshake and rejects wrong passwords", () => {
+    const server = createScramServerSession("s3cr3t-pg-pass");
+    const client = createScramClientSession("s3cr3t-pg-pass");
+    const { serverFirstMsg } = server.handleClientFirst(client.clientFirstMsg());
+    const clientFinal = client.handleServerFirst(serverFirstMsg);
+    const verified = server.handleClientFinal(clientFinal);
+    expect(verified.ok).toBe(true);
+    expect(client.verifyServerFinal(verified.serverFinalMsg!)).toBe(true);
+
+    const badServer = createScramServerSession("s3cr3t-pg-pass");
+    const badClient = createScramClientSession("wrong-pass");
+    const sf2 = badServer.handleClientFirst(badClient.clientFirstMsg()).serverFirstMsg;
+    const cf2 = badClient.handleServerFirst(sf2);
+    expect(badServer.handleClientFinal(cf2).ok).toBe(false);
+  });
+
+  it("generates a valid self-signed PEM X.509v3 certificate", () => {
+    const cert = getOrCreateSelfSignedCert();
+    expect(cert.cert).toContain("-----BEGIN CERTIFICATE-----");
+    expect(cert.key).toContain("-----BEGIN PRIVATE KEY-----");
   });
 });

@@ -1,0 +1,319 @@
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { Client } from "virtax";
+import { reconcileCluster } from "../src/reconcile.js";
+import { StateStore } from "../src/store.js";
+
+interface MockClusterState {
+  machines: Map<string, { id: string; name: string; phase: string; labels?: Record<string, string>; tags?: string[] }>;
+  points: Map<string, { id: string; name: string; phase: string; bootDiskId: string }>;
+  disks: Map<string, { id: string; name: string }>;
+}
+
+async function startStatefulMockCluster(): Promise<{
+  url: string;
+  state: MockClusterState;
+  client: Client;
+  close(): Promise<void>;
+}> {
+  const state: MockClusterState = {
+    machines: new Map(),
+    points: new Map(),
+    disks: new Map(),
+  };
+  let seq = 1;
+
+  const server: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const body = chunks.length > 0 ? (JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>) : {};
+    const ok = (data: unknown) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+
+    switch (req.url) {
+      case "/machine/get": {
+        const m = state.machines.get(String(body.id));
+        if (!m) {
+          res.writeHead(404);
+          res.end("not found");
+          return;
+        }
+        return ok(m);
+      }
+      case "/machine/list":
+        return ok(Array.from(state.machines.values()));
+      case "/machine/capture": {
+        const id = `pnt_sigkill_${seq++}`;
+        const bootDiskId = `dsk_pt_${seq++}`;
+        const name = String(body.name ?? `vxpg-pt-${id}`);
+        const pt = { id, name, phase: "ready", bootDiskId, disks: { boot: { id: bootDiskId } } };
+        state.points.set(id, { id, name, phase: "ready", bootDiskId });
+        return ok({ arrived: pt, ...pt });
+      }
+      case "/machine/create": {
+        const id = `mch_sigkill_${seq++}`;
+        const m = {
+          id,
+          name: String(body.name ?? id),
+          phase: "running",
+          labels: body.labels as Record<string, string> | undefined,
+          tags: body.tags as string[] | undefined,
+        };
+        state.machines.set(id, m);
+        return ok({ arrived: m, ...m });
+      }
+      case "/machine/hibernate": {
+        const m = state.machines.get(String(body.id));
+        if (m) m.phase = "hibernated";
+        return ok({ arrived: m });
+      }
+      case "/machine/wake": {
+        const m = state.machines.get(String(body.id));
+        if (m) m.phase = "running";
+        return ok({ arrived: m });
+      }
+      case "/machine/stop": {
+        const m = state.machines.get(String(body.id));
+        if (m) m.phase = "stopped";
+        return ok({ arrived: m });
+      }
+      case "/machine/remove": {
+        state.machines.delete(String(body.id));
+        return ok({ removed: true });
+      }
+      case "/disk/copy": {
+        const id = `dsk_copy_${seq++}`;
+        const d = { id, name: String(body.name ?? id) };
+        state.disks.set(id, d);
+        return ok(d);
+      }
+      case "/point/list":
+        return ok(Array.from(state.points.values()));
+      case "/point/remove": {
+        state.points.delete(String(body.id));
+        return ok({ removed: true });
+      }
+      default:
+        res.writeHead(404);
+        res.end("unknown");
+    }
+  });
+
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  const url = `http://127.0.0.1:${port}`;
+
+  const client = {
+    machine: {
+      async list() {
+        return Array.from(state.machines.values());
+      },
+      async stop(id: string) {
+        const m = state.machines.get(id);
+        if (m) m.phase = "stopped";
+      },
+      async remove(id: string) {
+        state.machines.delete(id);
+      },
+    },
+    point: {
+      async list() {
+        return Array.from(state.points.values());
+      },
+      async remove(id: string) {
+        state.points.delete(id);
+      },
+    },
+  } as unknown as Client;
+
+  return {
+    url,
+    state,
+    client,
+    close: () => new Promise<void>((r) => server.close(() => r())),
+  };
+}
+
+function runWorkerAndSigkillAt(dbPath: string, apiUrl: string, opKind: "fork" | "promote", crashAtStep: string): Promise<void> {
+  const workerPath = resolve("test/helpers/crash-worker.mjs");
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, [workerPath, dbPath, apiUrl, opKind, crashAtStep], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    let killed = false;
+
+    const timer = setTimeout(() => {
+      if (!killed) {
+        child.kill("SIGKILL");
+        rejectPromise(new Error(`Timed out waiting for READY_FOR_SIGKILL:${crashAtStep}. stdout=${out} stderr=${err}`));
+      }
+    }, 10_000);
+
+    child.stdout.on("data", (d: Buffer) => {
+      out += d.toString("utf8");
+      if (!killed && out.includes(`READY_FOR_SIGKILL:${crashAtStep}`)) {
+        killed = true;
+        // Real uncatchable OS-level hard kill (SIGKILL / TerminateProcess)
+        child.kill("SIGKILL");
+      }
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      err += d.toString("utf8");
+    });
+    child.on("close", () => {
+      clearTimeout(timer);
+      if (!killed) {
+        rejectPromise(new Error(`Worker exited before SIGKILL at ${crashAtStep}. stdout=${out} stderr=${err}`));
+        return;
+      }
+      resolvePromise();
+    });
+  });
+}
+
+describe("SQLite WAL Crash-Atomic Recovery under real OS SIGKILL", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!();
+    }
+  });
+
+  async function setupClusterAndDb() {
+    const dir = mkdtempSync(join(tmpdir(), "vxpg-sigkill-"));
+    const dbPath = join(dir, "state.db");
+    const cluster = await startStatefulMockCluster();
+    cleanups.push(async () => {
+      await cluster.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    cluster.state.machines.set("mch_main", {
+      id: "mch_main",
+      name: "vxpg-main",
+      phase: "running",
+      labels: { "vxpg.branch": "main" },
+      tags: ["vxpg", "branch"],
+    });
+    cluster.state.machines.set("mch_release", {
+      id: "mch_release",
+      name: "vxpg-release",
+      phase: "running",
+      labels: { "vxpg.branch": "release" },
+      tags: ["vxpg", "branch"],
+    });
+
+    const now = new Date().toISOString();
+    const store = new StateStore(dbPath);
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: null,
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+    store.upsertBranch({
+      name: "release",
+      machineId: "mch_release",
+      networkId: "net_1",
+      parentBranch: "main",
+      sourcePointId: null,
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+
+    return { dbPath, cluster };
+  }
+
+  it("recovers cleanly with 0 leaked machines/points after SIGKILL mid-fork (after machine creation)", async () => {
+    const { dbPath, cluster } = await setupClusterAndDb();
+
+    await runWorkerAndSigkillAt(dbPath, cluster.url, "fork", "waiting-ready");
+
+    // Cluster now has an orphaned child VM and an orphaned capture Point.
+    expect(cluster.state.machines.size).toBe(3);
+
+    const store = new StateStore(dbPath);
+    expect(store.checkIntegrity()).toEqual({ ok: true, integrity: "ok", journalMode: "wal" });
+    expect(store.listPendingOps()).toHaveLength(1);
+    expect(store.listPendingOps()[0]!.step).toBe("waiting-ready");
+    expect(store.getBranch("dev")).toBeUndefined();
+
+    const report = await reconcileCluster(cluster.client, store, { apply: true });
+    expect(report.summary.orphanMachines).toBe(1);
+    expect(report.summary.pendingOps).toBe(1);
+    expect(cluster.state.machines.size).toBe(2); // only mch_main + mch_release remain!
+    expect(store.listPendingOps()).toHaveLength(0);
+
+    // Second reconcile must be 100% clean.
+    const verify = await reconcileCluster(cluster.client, store, { apply: false });
+    expect(verify.findings).toHaveLength(0);
+  });
+
+  it("preserves original main untouched after SIGKILL mid-promote (after safety Point capture, before atomic swap)", async () => {
+    const { dbPath, cluster } = await setupClusterAndDb();
+
+    await runWorkerAndSigkillAt(dbPath, cluster.url, "promote", "safety-point-captured");
+
+    const store = new StateStore(dbPath);
+    expect(store.checkIntegrity()).toEqual({ ok: true, integrity: "ok", journalMode: "wal" });
+    // Before the single ACID swap tx, main MUST still point to mch_main!
+    expect(store.getBranch("main")?.machineId).toBe("mch_main");
+    expect(store.getBranch("release")?.machineId).toBe("mch_release");
+    expect(store.listPendingOps()).toHaveLength(1);
+    expect(store.listPendingOps()[0]!.step).toBe("safety-point-captured");
+
+    const report = await reconcileCluster(cluster.client, store, { apply: true });
+    expect(report.summary.pendingOps).toBe(1);
+    expect(store.listPendingOps()).toHaveLength(0);
+    expect(cluster.state.machines.has("mch_main")).toBe(true);
+    expect(cluster.state.machines.has("mch_release")).toBe(true);
+  });
+
+  it("commits route swap + archive atomically even when SIGKILL hits immediately after route-swapped", async () => {
+    const { dbPath, cluster } = await setupClusterAndDb();
+
+    await runWorkerAndSigkillAt(dbPath, cluster.url, "promote", "route-swapped");
+
+    const store = new StateStore(dbPath);
+    expect(store.checkIntegrity()).toEqual({ ok: true, integrity: "ok", journalMode: "wal" });
+    // Single SQLite WAL transaction switched main -> mch_release AND archived old main atomically!
+    expect(store.getBranch("main")?.machineId).toBe("mch_release");
+    expect(store.getBranch("release")).toBeUndefined();
+    const archived = store.listBranches().find((b) => b.name.startsWith("main-prev-"));
+    expect(archived?.machineId).toBe("mch_main");
+    expect(store.listPendingOps()).toHaveLength(1);
+
+    // Reconcile clears the lingering pending op WITHOUT deleting either live VM!
+    const report = await reconcileCluster(cluster.client, store, { apply: true });
+    expect(report.summary.orphanMachines).toBe(0);
+    expect(report.summary.pendingOps).toBe(1);
+    expect(store.listPendingOps()).toHaveLength(0);
+    expect(cluster.state.machines.has("mch_main")).toBe(true);
+    expect(cluster.state.machines.has("mch_release")).toBe(true);
+  });
+});

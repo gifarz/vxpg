@@ -1,0 +1,39 @@
+syntax = "proto3";
+
+package virtax.cluster;
+
+option go_package = "vxpg/host/pb/hostedpb;hostedpb";
+
+// Matches Virtax 0.1.17-0.1.20 virtax.cluster.Hosted worker service over the worker Unix socket.
+service Hosted {
+  rpc WhoIs(WhoIsRequest) returns (Placed);
+  rpc Call(stream HostedCall) returns (stream HostedChunk);
+}
+
+message WhoIsRequest {
+  string ip = 1;
+}
+
+message Placed {
+  string id = 1;
+  string worker = 7;
+  uint64 phase = 8;
+  string name = 10;
+}
+
+message HostedStart {
+  string machine = 1;
+  string service = 2;
+  string method = 3;
+}
+
+message HostedChunk {
+  bytes data = 1;
+}
+
+message HostedCall {
+  oneof body {
+    HostedStart start = 1;
+    HostedChunk chunk = 2;
+  }
+}

@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package virtax.init;
+
+option go_package = "vxpg/guest/pb/initpb;initpb";
+
+// Matches Virtax 0.1.17-0.1.20 virtax.init.Guest lifecycle service over the guest Unix socket.
+service Guest {
+  rpc Configure(ConfigureRequest) returns (ConfigureResponse);
+  rpc Hook(HookRequest) returns (HookResponse);
+}
+
+message ConfigureRequest {
+  string config = 1;
+  string machine = 2;
+  uint64 why = 3;
+}
+
+message ConfigureResponse {
+  bool ok = 1;
+}
+
+message HookRequest {
+  // 0 = HOOK_BEFORE_CAPTURE, 1 = HOOK_AFTER_START_FROM_POINT, 2 = HOOK_AFTER_WAKE
+  uint64 moment = 1;
+}
+
+message HookResponse {
+  bool ok = 1;
+}

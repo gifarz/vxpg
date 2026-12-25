@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package vxpg;
+
+option go_package = "vxpg/guest/pb/vxpgpb;vxpgpb";
+
+// Custom guest gRPC service served by vxpg-guest over /run/virtax/services/vxpg-guest.sock.
+service Guest {
+  rpc Status(JsonPayload) returns (JsonPayload);
+  rpc Query(JsonPayload) returns (JsonPayload);
+  rpc Metrics(JsonPayload) returns (JsonPayload);
+  // Two-phase pre-checkpoint RPC called before client.machine.capture so bulk dirty
+  // shared_buffers flush outside Virtax's 5s before-capture hook cap.
+  rpc PrepareCapture(JsonPayload) returns (JsonPayload);
+}
+
+message JsonPayload {
+  string json = 1;
+}

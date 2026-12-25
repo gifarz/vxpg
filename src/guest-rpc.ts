@@ -97,3 +97,22 @@ export async function guestMetrics(
   if (!parsed.tables) parsed.tables = [];
   return parsed;
 }
+
+export interface GuestPrepareCaptureResponse {
+  ok: boolean;
+  machineId: string;
+  lsn: string;
+  durationMs: number;
+  error?: string;
+}
+
+export async function guestPrepareCapture(
+  client: Client,
+  machineId: string,
+): Promise<GuestPrepareCaptureResponse> {
+  const answer = await client.machine
+    .service(machineId as MachineId, GUEST_SERVICE_NAME)
+    .unary("/vxpg.Guest/PrepareCapture", new Uint8Array(0));
+  const json = decodeField1String(answer);
+  return JSON.parse(json) as GuestPrepareCaptureResponse;
+}

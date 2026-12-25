@@ -1,9 +1,13 @@
-// Pure TypeScript PostgreSQL v3 startup wire-protocol parser & encoder.
-// Supports SSLRequest ('N' response), StartupMessage branch routing, and ErrorResponse.
+// Pure TypeScript PostgreSQL v3 wire-protocol parser & encoder.
+// Supports SSLRequest ('S'/'N'), GSSENCRequest, StartupMessage branch routing,
+// SCRAM-SHA-256 SASL framing, message boundary extraction, ReadyForQuery state tracking, and ErrorResponse.
 
 export const SSL_REQUEST_CODE = 80877103; // 0x04d2162f
 export const GSSENC_REQUEST_CODE = 80877104; // 0x04d21630
 export const PROTOCOL_VERSION_3 = 196608; // 0x00030000
+
+export const SSL_ACCEPT_BYTE = Buffer.from("S", "ascii");
+export const SSL_DENY_BYTE = Buffer.from("N", "ascii");
 
 export type PacketInspectResult =
   | { kind: "incomplete" }
@@ -100,6 +104,14 @@ export function encodeStartupMessage(params: Record<string, string>, protocolVer
   return Buffer.concat([header, body]);
 }
 
+export function encodePgFrame(type: string, payload: Buffer): Buffer {
+  const out = Buffer.allocUnsafe(5 + payload.length);
+  out.write(type, 0, 1, "ascii");
+  out.writeInt32BE(4 + payload.length, 1);
+  payload.copy(out, 5);
+  return out;
+}
+
 export function encodeErrorResponse(message: string, sqlState = "08006", severity = "FATAL"): Buffer {
   const fields = Buffer.concat([
     Buffer.from("S", "ascii"),
@@ -116,10 +128,113 @@ export function encodeErrorResponse(message: string, sqlState = "08006", severit
     Buffer.from([0]),
     Buffer.from([0]),
   ]);
-  const header = Buffer.alloc(5);
-  header.write("E", 0, "ascii");
-  header.writeInt32BE(4 + fields.length, 1);
-  return Buffer.concat([header, fields]);
+  return encodePgFrame("E", fields);
 }
 
-export const SSL_DENY_BYTE = Buffer.from("N", "ascii");
+export function encodeAuthOk(): Buffer {
+  const b = Buffer.alloc(4);
+  b.writeInt32BE(0, 0);
+  return encodePgFrame("R", b);
+}
+
+export function encodeAuthSASL(mechanisms: string[] = ["SCRAM-SHA-256"]): Buffer {
+  const parts: Buffer[] = [Buffer.alloc(4)];
+  parts[0]!.writeInt32BE(10, 0); // AuthenticationSASL
+  for (const m of mechanisms) {
+    parts.push(Buffer.from(m, "utf8"), Buffer.from([0]));
+  }
+  parts.push(Buffer.from([0]));
+  return encodePgFrame("R", Buffer.concat(parts));
+}
+
+export function encodeAuthSASLContinue(serverFirst: string): Buffer {
+  const body = Buffer.from(serverFirst, "utf8");
+  const hdr = Buffer.alloc(4);
+  hdr.writeInt32BE(11, 0); // AuthenticationSASLContinue
+  return encodePgFrame("R", Buffer.concat([hdr, body]));
+}
+
+export function encodeAuthSASLFinal(serverFinal: string): Buffer {
+  const body = Buffer.from(serverFinal, "utf8");
+  const hdr = Buffer.alloc(4);
+  hdr.writeInt32BE(12, 0); // AuthenticationSASLFinal
+  return encodePgFrame("R", Buffer.concat([hdr, body]));
+}
+
+export function encodeParameterStatus(name: string, value: string): Buffer {
+  return encodePgFrame(
+    "S",
+    Buffer.concat([Buffer.from(name, "utf8"), Buffer.from([0]), Buffer.from(value, "utf8"), Buffer.from([0])]),
+  );
+}
+
+export function encodeBackendKeyData(pid: number, secretKey: number): Buffer {
+  const b = Buffer.alloc(8);
+  b.writeInt32BE(pid | 0, 0);
+  b.writeInt32BE(secretKey | 0, 4);
+  return encodePgFrame("K", b);
+}
+
+export function encodeReadyForQuery(txStatus: "I" | "T" | "E" = "I"): Buffer {
+  return encodePgFrame("Z", Buffer.from(txStatus, "ascii"));
+}
+
+export function encodeSASLInitialResponse(mechanism: string, clientFirst: string): Buffer {
+  const mechBuf = Buffer.from(mechanism, "utf8");
+  const dataBuf = Buffer.from(clientFirst, "utf8");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeInt32BE(dataBuf.length, 0);
+  return encodePgFrame("p", Buffer.concat([mechBuf, Buffer.from([0]), lenBuf, dataBuf]));
+}
+
+export function encodeSASLResponse(clientFinal: string): Buffer {
+  return encodePgFrame("p", Buffer.from(clientFinal, "utf8"));
+}
+
+export function encodePasswordMessage(password: string): Buffer {
+  return encodePgFrame("p", Buffer.concat([Buffer.from(password, "utf8"), Buffer.from([0])]));
+}
+
+export function encodeSimpleQuery(sql: string): Buffer {
+  return encodePgFrame("Q", Buffer.concat([Buffer.from(sql, "utf8"), Buffer.from([0])]));
+}
+
+export function encodeTerminate(): Buffer {
+  return encodePgFrame("X", Buffer.alloc(0));
+}
+
+export interface PgFrame {
+  type: string;
+  payload: Buffer;
+  raw: Buffer;
+}
+
+/**
+ * Extracts all complete length-prefixed PostgreSQL v3 frames from an incoming byte buffer.
+ * Returns the parsed frames and the remaining unconsumed tail buffer.
+ */
+export function extractPgMessages(buf: Buffer): { frames: PgFrame[]; rest: Buffer } {
+  const frames: PgFrame[] = [];
+  let offset = 0;
+  while (offset + 5 <= buf.length) {
+    const type = String.fromCharCode(buf[offset]!);
+    const len = buf.readInt32BE(offset + 1);
+    if (len < 4) {
+      throw new Error(`Invalid PostgreSQL frame length ${len} for type '${type}'`);
+    }
+    const total = 1 + len;
+    if (offset + total > buf.length) break;
+    const raw = buf.subarray(offset, offset + total);
+    const payload = buf.subarray(offset + 5, offset + total);
+    frames.push({ type, payload, raw });
+    offset += total;
+  }
+  return { frames, rest: offset === buf.length ? Buffer.alloc(0) : Buffer.from(buf.subarray(offset)) };
+}
+
+export function parseReadyForQueryStatus(frame: PgFrame): "I" | "T" | "E" | null {
+  if (frame.type !== "Z" || frame.payload.length !== 1) return null;
+  const ch = String.fromCharCode(frame.payload[0]!);
+  if (ch === "I" || ch === "T" || ch === "E") return ch;
+  return null;
+}

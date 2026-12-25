@@ -7,6 +7,7 @@ import { startProxy } from "./proxy.js";
 import type { StateStore } from "./store.js";
 import type { BranchRecord, ForkAudit } from "./types.js";
 import {
+  captureBranchPoint,
   DEFAULT_PG_IMAGE,
   DEFAULT_PG_PASSWORD,
   destroyBranch,
@@ -49,6 +50,7 @@ export interface LoadForkTrial {
   failedTxns: number;
   maxWriterCommitMs: number;
   maxWriterGapMs: number;
+  prepareMs?: number;
   captureMs: number;
   forkMs: number;
   totalForkReadyMs: number;
@@ -102,6 +104,49 @@ export interface DensityResult {
   independentPerBranchMiB: number;
   idleMemorySavingsPct: number;
   memorySavingsPct: number;
+}
+
+export interface TwoPhaseCapturePair {
+  pair: number;
+  order: "single-first" | "two-phase-first";
+  dirtyRowsUpdated: number;
+  singlePhaseCaptureMs: number;
+  singlePhaseHookMs: number;
+  twoPhasePrepareMs: number;
+  twoPhaseCaptureMs: number;
+  twoPhaseHookMs: number;
+  hookReductionRatio: number;
+}
+
+export interface TwoPhaseCaptureResult {
+  pairs: TwoPhaseCapturePair[];
+  dirtyRowsUpdated: number;
+  medianSinglePhaseHookMs: number;
+  medianTwoPhaseHookMs: number;
+  medianTwoPhasePrepareMs: number;
+  medianSinglePhaseCaptureMs: number;
+  medianTwoPhaseCaptureMs: number;
+  hookReductionRatio: number;
+  hookReductionPct: number;
+  allTwoPhaseWithinHookBudget: boolean;
+}
+
+export interface MultiplexedTlsContinuityResult {
+  clientCount: number;
+  tlsMode: string;
+  tlsSessionsVerified: number;
+  beforeHibernateAllOk: boolean;
+  hibernateMs: number;
+  hibernatedPhaseObserved: string;
+  afterWakeAllOk: boolean;
+  wakeQueryMs: number;
+  promoteMs: number;
+  promotedFromMachineId: string;
+  promotedToMachineId: string;
+  afterPromoteAllOk: boolean;
+  promoteQueryMs: number;
+  droppedConnections: number;
+  allSessionsSurvived: boolean;
 }
 
 export interface ProofReport {
@@ -159,6 +204,8 @@ export interface ProofReport {
     medianColdRepeatMs: number;
   };
   cowMemoryDensity?: DensityResult;
+  twoPhaseCaptureAB?: TwoPhaseCaptureResult;
+  multiplexedTlsContinuity?: MultiplexedTlsContinuityResult;
 }
 
 function median(values: number[]): number {
@@ -208,6 +255,94 @@ async function psqlExec(dsn: string, sql: string, timeoutMs = 60_000): Promise<s
     { timeout: timeoutMs },
   );
   return stdout.trim();
+}
+
+interface PersistentTlsPsql {
+  pid: number;
+  query(sql: string, timeoutMs?: number): Promise<string>;
+  isAlive(): boolean;
+  close(): void;
+}
+
+function openPersistentTlsPsql(dsn: string): PersistentTlsPsql {
+  const child = spawn("psql", ["-X", "-A", "-t", "-F", "|", "-v", "ON_ERROR_STOP=1", dsn], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let exited = false;
+  let exitErr: string | null = null;
+  let stdoutBuf = "";
+  let stderrBuf = "";
+  let seq = 0;
+
+  let pending: {
+    marker: string;
+    resolve: (v: string) => void;
+    reject: (e: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
+
+  const tryFinish = () => {
+    if (!pending) return;
+    const idx = stdoutBuf.indexOf(pending.marker);
+    if (idx === -1) return;
+    const before = stdoutBuf.slice(0, idx).trim();
+    const afterNl = stdoutBuf.indexOf("\n", idx);
+    stdoutBuf = afterNl === -1 ? "" : stdoutBuf.slice(afterNl + 1);
+    const p = pending;
+    pending = null;
+    clearTimeout(p.timer);
+    p.resolve(before);
+  };
+
+  child.stdout.on("data", (d: Buffer) => {
+    stdoutBuf += d.toString("utf8");
+    tryFinish();
+  });
+  child.stderr.on("data", (d: Buffer) => {
+    stderrBuf += d.toString("utf8");
+  });
+  child.on("close", (code) => {
+    exited = true;
+    exitErr = `psql exited with code ${code}: ${stderrBuf.trim()}`;
+    if (pending) {
+      const p = pending;
+      pending = null;
+      clearTimeout(p.timer);
+      p.reject(new Error(exitErr));
+    }
+  });
+
+  return {
+    pid: child.pid ?? 0,
+    isAlive: () => !exited && child.exitCode === null,
+    query(sql: string, timeoutMs = 45_000): Promise<string> {
+      if (exited) return Promise.reject(new Error(exitErr ?? "psql session already closed"));
+      if (pending) return Promise.reject(new Error("Overlapping query on persistent psql session"));
+      seq++;
+      const marker = `__VXPG_CONT_${seq}__`;
+      return new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (pending?.marker === marker) {
+            pending = null;
+            reject(new Error(`Persistent psql query timed out after ${timeoutMs}ms (stderr=${stderrBuf.trim()})`));
+          }
+        }, timeoutMs);
+        pending = { marker, resolve, reject, timer };
+        child.stdin.write(`${sql.replace(/;\s*$/, "")};\nSELECT '${marker}';\n`);
+        tryFinish();
+      });
+    },
+    close() {
+      try {
+        child.stdin.end("\\q\n");
+      } catch {
+        // ignore
+      }
+      setTimeout(() => {
+        if (!exited) child.kill("SIGKILL");
+      }, 500).unref?.();
+    },
+  };
 }
 
 async function psqlQueryExplainBuffers(
@@ -753,6 +888,7 @@ export async function runWorkloadProof(
         await new Promise((r) => setTimeout(r, 100));
       }
 
+      let prepareMs: number | undefined;
       let captureMs = 0;
       let forkMs = 0;
       let pointId = "";
@@ -766,6 +902,7 @@ export async function runWorkloadProof(
         const tf0 = Date.now();
         const forked = await forkBranch(client, store, mainName, forkName, { autoHibernateSec: 0 });
         const totalForkReadyMs = Date.now() - tf0;
+        prepareMs = forked.point.prepareMs;
         captureMs = forked.point.captureMs ?? 0;
         forkMs = forked.branch.forkMs ?? 0;
         pointId = forked.point.id;
@@ -1002,6 +1139,7 @@ export async function runWorkloadProof(
           failedTxns: writerStats.failed,
           maxWriterCommitMs: writerStats.maxCommitMs,
           maxWriterGapMs: writerStats.maxGapMs,
+          prepareMs,
           captureMs,
           forkMs,
           totalForkReadyMs,
@@ -1288,6 +1426,199 @@ export async function runWorkloadProof(
       }
     }
 
+    // ─── Experiment D: Two-Phase PrepareCapture vs Single-Phase Hook CHECKPOINT (A/B) ───
+    let twoPhaseCaptureAB: TwoPhaseCaptureResult | undefined;
+    if (guestEnabled) {
+      const abPairsCount = 3;
+      const dirtyRows = Math.min(rows, 150_000);
+      console.log(`[prove] Experiment D · ${abPairsCount} alternating A/B pairs (two-phase PrepareCapture vs single-phase hook on ${dirtyRows.toLocaleString()} dirty rows)...`);
+      const abPairs: TwoPhaseCapturePair[] = [];
+
+      const readLatestBeforeCaptureHookMs = async (): Promise<number> => {
+        const st = await getBranchStatus(client, store, mainName);
+        const hist = st.guest?.hookHistory ?? [];
+        for (let i = hist.length - 1; i >= 0; i--) {
+          if (hist[i]!.moment === "before-capture") {
+            return hist[i]!.durationMs;
+          }
+        }
+        return 0;
+      };
+
+      const runOneCaptureMode = async (twoPhase: boolean, tag: string) => {
+        // Dirty shared_buffers with a heavy bulk write burst immediately before capture.
+        await psqlExec(
+          mainDsn,
+          `UPDATE accounts SET balance = balance + 1 WHERE id <= ${dirtyRows};`,
+          90_000,
+        );
+        const cap = await captureBranchPoint(client, store, mainName, tag, { twoPhase });
+        const hookMs = await readLatestBeforeCaptureHookMs();
+        try {
+          await client.point.remove(cap.point.id);
+        } catch {
+          // ignore
+        }
+        store.deletePoint(cap.record.id);
+        return {
+          prepareMs: cap.prepareMs ?? 0,
+          captureMs: cap.record.captureMs ?? 0,
+          hookMs,
+        };
+      };
+
+      for (let p = 1; p <= abPairsCount; p++) {
+        const order: "single-first" | "two-phase-first" = p % 2 === 1 ? "single-first" : "two-phase-first";
+        let single!: { prepareMs: number; captureMs: number; hookMs: number };
+        let twoPhase!: { prepareMs: number; captureMs: number; hookMs: number };
+        if (order === "single-first") {
+          single = await runOneCaptureMode(false, `prove-ab-single-${p}`);
+          twoPhase = await runOneCaptureMode(true, `prove-ab-two-${p}`);
+        } else {
+          twoPhase = await runOneCaptureMode(true, `prove-ab-two-${p}`);
+          single = await runOneCaptureMode(false, `prove-ab-single-${p}`);
+        }
+        const ratio = round(single.hookMs / Math.max(1, twoPhase.hookMs), 2);
+        console.log(
+          `  -> A/B pair ${p} (${order}): single hook=${single.hookMs}ms (cap=${single.captureMs}ms) vs two-phase hook=${twoPhase.hookMs}ms (prep=${twoPhase.prepareMs}ms, cap=${twoPhase.captureMs}ms) => ${ratio}x lower hook time`,
+        );
+        abPairs.push({
+          pair: p,
+          order,
+          dirtyRowsUpdated: dirtyRows,
+          singlePhaseCaptureMs: single.captureMs,
+          singlePhaseHookMs: single.hookMs,
+          twoPhasePrepareMs: twoPhase.prepareMs,
+          twoPhaseCaptureMs: twoPhase.captureMs,
+          twoPhaseHookMs: twoPhase.hookMs,
+          hookReductionRatio: ratio,
+        });
+      }
+
+      const medianSinglePhaseHookMs = Math.round(median(abPairs.map((p) => p.singlePhaseHookMs)));
+      const medianTwoPhaseHookMs = Math.round(median(abPairs.map((p) => p.twoPhaseHookMs)));
+      const medianTwoPhasePrepareMs = Math.round(median(abPairs.map((p) => p.twoPhasePrepareMs)));
+      const medianSinglePhaseCaptureMs = Math.round(median(abPairs.map((p) => p.singlePhaseCaptureMs)));
+      const medianTwoPhaseCaptureMs = Math.round(median(abPairs.map((p) => p.twoPhaseCaptureMs)));
+      const hookReductionRatio = round(medianSinglePhaseHookMs / Math.max(1, medianTwoPhaseHookMs), 2);
+      const hookReductionPct = round((1 - medianTwoPhaseHookMs / Math.max(1, medianSinglePhaseHookMs)) * 100, 1);
+
+      twoPhaseCaptureAB = {
+        pairs: abPairs,
+        dirtyRowsUpdated: dirtyRows,
+        medianSinglePhaseHookMs,
+        medianTwoPhaseHookMs,
+        medianTwoPhasePrepareMs,
+        medianSinglePhaseCaptureMs,
+        medianTwoPhaseCaptureMs,
+        hookReductionRatio,
+        hookReductionPct,
+        allTwoPhaseWithinHookBudget: abPairs.every((p) => p.twoPhaseHookMs < 5000),
+      };
+    }
+
+    // ─── Experiment E: Multiplexed TLS Proxy Continuity Across Hibernate/Wake & Zero-DSN Promote ───
+    let multiplexedTlsContinuity: MultiplexedTlsContinuityResult | undefined;
+    const promotedCleanupMachineIds: string[] = [];
+    const promotedCleanupBranches: string[] = [];
+    const promotedCleanupPoints: string[] = [];
+    {
+      const clientCount = 4;
+      console.log(
+        `[prove] Experiment E · ${clientCount} persistent sslmode=require psql sessions surviving Hibernate->Wake AND zero-DSN Promote...`,
+      );
+      await psqlExec(
+        mainDsn,
+        `CREATE TABLE IF NOT EXISTS continuity_probe (id SERIAL PRIMARY KEY, tag TEXT NOT NULL);
+         TRUNCATE continuity_probe;
+         INSERT INTO continuity_probe (tag) VALUES ('before-hibernate');`,
+      );
+
+      const tlsDsn = `${mainDsn}?sslmode=require`;
+      const beforeTlsCount = proxy.getMetrics().tlsSessions;
+      const sessions = Array.from({ length: clientCount }, () => openPersistentTlsPsql(tlsDsn));
+      const probeSql = "SELECT (SELECT count(*) FROM continuity_probe)::text || '|' || (SELECT max(tag) FROM continuity_probe)";
+
+      try {
+        // Phase 1: Verify all 4 open TLS sessions read parent marker
+        const phase1 = await Promise.all(sessions.map((s) => s.query(probeSql)));
+        const beforeHibernateAllOk = phase1.every((v) => v === "1|before-hibernate") && sessions.every((s) => s.isAlive());
+        const tlsSessionsVerified = proxy.getMetrics().tlsSessions - beforeTlsCount;
+
+        // Phase 2: Hibernate main VM WHILE ALL 4 TLS psql processes stay OPEN!
+        const { durationMs: hibernateMs } = await proxy.hibernateBranch(mainName);
+        const hInfo = await client.machine.get(mainVm.id);
+        const hibernatedPhaseObserved = hInfo.phase;
+
+        // Fire queries on the EXACT SAME 4 open TLS sessions -> transparent single-flight wake!
+        const tw0 = Date.now();
+        const phase2 = await Promise.all(sessions.map((s) => s.query(probeSql, 60_000)));
+        const wakeQueryMs = Date.now() - tw0;
+        const afterWakeAllOk = phase2.every((v) => v === "1|before-hibernate") && sessions.every((s) => s.isAlive());
+
+        // Phase 3: Fork main -> release, write 'promoted-primary' ONLY on release, then promote while ALL 4 TLS sessions stay OPEN!
+        const relName = `prove-rel-${stamp}`;
+        const relFork = await forkBranch(client, store, mainName, relName, { autoHibernateSec: 0 });
+        promotedCleanupMachineIds.push(relFork.branch.machineId);
+        promotedCleanupPoints.push(relFork.point.id);
+
+        const relDsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${relName}?sslmode=require`;
+        await psqlExec(relDsn, "INSERT INTO continuity_probe (tag) VALUES ('promoted-primary');");
+
+        const promotedFromMachineId = mainVm.id;
+        const prom = await proxy.promoteBranch(relName, mainName);
+        if (prom.archivedOldAs) promotedCleanupBranches.push(prom.archivedOldAs);
+        if (prom.safetyPointId) promotedCleanupPoints.push(prom.safetyPointId);
+        const promotedToMachineId = prom.branch.machineId;
+
+        // Fire queries on the EXACT SAME 4 open TLS sessions -> must immediately read promoted primary with 0 disconnects!
+        const tp0 = Date.now();
+        const phase3 = await Promise.all(sessions.map((s) => s.query(probeSql, 45_000)));
+        const promoteQueryMs = Date.now() - tp0;
+        const afterPromoteAllOk = phase3.every((v) => v === "2|promoted-primary") && sessions.every((s) => s.isAlive());
+        const droppedConnections = sessions.filter((s) => !s.isAlive()).length;
+
+        multiplexedTlsContinuity = {
+          clientCount,
+          tlsMode: "sslmode=require",
+          tlsSessionsVerified,
+          beforeHibernateAllOk,
+          hibernateMs,
+          hibernatedPhaseObserved,
+          afterWakeAllOk,
+          wakeQueryMs,
+          promoteMs: prom.promoteMs,
+          promotedFromMachineId,
+          promotedToMachineId,
+          afterPromoteAllOk,
+          promoteQueryMs,
+          droppedConnections,
+          allSessionsSurvived:
+            beforeHibernateAllOk &&
+            afterWakeAllOk &&
+            afterPromoteAllOk &&
+            droppedConnections === 0 &&
+            tlsSessionsVerified >= clientCount &&
+            promotedFromMachineId !== promotedToMachineId,
+        };
+        console.log(
+          `  -> TLS continuity (${clientCount} sessions, sslmode=require): hibernate=${hibernateMs}ms (${hibernatedPhaseObserved}) -> wakeQuery=${wakeQueryMs}ms -> promote=${prom.promoteMs}ms (${promotedFromMachineId} -> ${promotedToMachineId}) -> promoteQuery=${promoteQueryMs}ms | dropped=${droppedConnections} survived=${multiplexedTlsContinuity.allSessionsSurvived}`,
+        );
+      } finally {
+        for (const s of sessions) s.close();
+        for (const b of promotedCleanupBranches) store.deleteBranch(b);
+        for (const mid of promotedCleanupMachineIds) await removeMachineSafe(client, mid);
+        for (const pid of promotedCleanupPoints) {
+          try {
+            await client.point.remove(pid as any);
+          } catch {
+            // ignore
+          }
+          store.deletePoint(pid);
+        }
+      }
+    }
+
     const passedChecks = loadTrials.reduce((acc, t) => acc + t.invariantsPassed, 0);
     const totalChecks = loadTrials.reduce((acc, t) => acc + t.invariantsTotal, 0);
     const totalCommittedTxns = loadTrials.reduce((acc, t) => acc + t.committedTxns, 0);
@@ -1354,6 +1685,8 @@ export async function runWorkloadProof(
         medianColdRepeatMs,
       },
       cowMemoryDensity: densityResult,
+      twoPhaseCaptureAB,
+      multiplexedTlsContinuity,
     };
   } finally {
     await proxy.close().catch(() => undefined);
@@ -1375,6 +1708,14 @@ export function formatProofMarkdown(r: ProofReport): string {
   if (r.cowMemoryDensity) {
     const d = r.cowMemoryDensity;
     lines.push(`- **${d.branchCount}-branch CoW RAM density (symmetric scan):** idle +${d.cowIdleAddedMiB} vs +${d.independentIdleAddedMiB} MiB (${d.idleMemorySavingsPct}%); post-query +${d.cowAddedMiB} vs +${d.independentAddedMiB} MiB (**${d.memorySavingsPct}% lower RAM**)`);
+  }
+  if (r.twoPhaseCaptureAB) {
+    const d = r.twoPhaseCaptureAB;
+    lines.push(`- **Two-phase PrepareCapture A/B (${d.dirtyRowsUpdated.toLocaleString()} dirty rows):** HOOK_BEFORE_CAPTURE **${d.medianTwoPhaseHookMs} ms** (pre-flush ${d.medianTwoPhasePrepareMs} ms outside 5s cap) vs single-phase **${d.medianSinglePhaseHookMs} ms** (**${d.hookReductionRatio}×** / ${d.hookReductionPct}% lower inside-hook time)`);
+  }
+  if (r.multiplexedTlsContinuity) {
+    const e = r.multiplexedTlsContinuity;
+    lines.push(`- **Zero-disconnect multiplexed TLS proxy (${e.clientCount} \`${e.tlsMode}\` sessions):** survived Hibernate (${e.hibernateMs} ms) -> Wake (${e.wakeQueryMs} ms) AND Promote (${e.promoteMs} ms, \`${e.promotedFromMachineId}\` -> \`${e.promotedToMachineId}\`) with **${e.droppedConnections} dropped connections**`);
   }
   return lines.join("\n");
 }

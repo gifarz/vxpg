@@ -15,6 +15,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+
+	"vxpg/guest/pb/initpb"
+	"vxpg/guest/pb/vxpgpb"
 )
 
 type guestConfig struct {
@@ -164,18 +167,18 @@ func (s *state) snapshotConfig() (string, guestConfig, []hookEvent, *forkAudit) 
 	return s.machineID, s.config, cp, auditCopy
 }
 
-type guestHandler struct {
+type initGuestServer struct {
+	initpb.UnimplementedGuestServer
 	st *state
 }
 
-func (h *guestHandler) handleConfigure(ctx context.Context, raw []byte) ([]byte, error) {
-	req := parseConfigureRequest(raw)
+func (s *initGuestServer) Configure(ctx context.Context, req *initpb.ConfigureRequest) (*initpb.ConfigureResponse, error) {
 	cfg := guestConfig{
 		Password:       "vxpg",
 		HostServiceURL: "http://169.254.169.254",
 	}
-	if req.Config != "" {
-		_ = json.Unmarshal([]byte(req.Config), &cfg)
+	if req.GetConfig() != "" {
+		_ = json.Unmarshal([]byte(req.GetConfig()), &cfg)
 		if cfg.Password == "" {
 			cfg.Password = "vxpg"
 		}
@@ -186,23 +189,23 @@ func (h *guestHandler) handleConfigure(ctx context.Context, raw []byte) ([]byte,
 	// On WHY_CONFIG_CHANGED after a fork, init's in-memory req.Machine still carries the parent Point's ID.
 	// Prefer WhoIs from vxpg-host whenever reachable so machineID is always the true running VM's ID.
 	verifiedID, _, _ := queryHostIdentity(ctx, cfg.HostServiceURL)
-	h.st.mu.Lock()
+	s.st.mu.Lock()
 	if verifiedID != "" {
-		h.st.machineID = verifiedID
-	} else if h.st.machineID == "" && req.Machine != "" {
-		h.st.machineID = req.Machine
+		s.st.machineID = verifiedID
+	} else if s.st.machineID == "" && req.GetMachine() != "" {
+		s.st.machineID = req.GetMachine()
 	}
-	h.st.config = cfg
-	curID := h.st.machineID
-	h.st.mu.Unlock()
-	log.Printf("vxpg-guest configured machine=%s why=%d branch=%s", curID, req.Why, cfg.BranchName)
-	return encodeBoolTrue(), nil
+	s.st.config = cfg
+	curID := s.st.machineID
+	s.st.mu.Unlock()
+	log.Printf("vxpg-guest configured machine=%s why=%d branch=%s", curID, req.GetWhy(), cfg.BranchName)
+	return &initpb.ConfigureResponse{Ok: true}, nil
 }
 
-func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, error) {
+func (s *initGuestServer) Hook(ctx context.Context, req *initpb.HookRequest) (*initpb.HookResponse, error) {
 	start := time.Now()
-	moment := parseHookRequest(raw)
-	machineID, cfg, _, _ := h.st.snapshotConfig()
+	moment := req.GetMoment()
+	machineID, cfg, _, _ := s.st.snapshotConfig()
 
 	// Always stay well under Virtax init's 5s per-hook deadline.
 	hctx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
@@ -220,7 +223,7 @@ func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, erro
 			ev.Error = err.Error()
 			ev.Detail = "checkpoint failed (pg may not be ready yet)"
 		} else {
-			ev.Detail = "CHECKPOINT flushed WAL"
+			ev.Detail = "CHECKPOINT flushed delta WAL"
 		}
 	case 1: // HOOK_AFTER_START_FROM_POINT
 		ev.Moment = "after-start-from-point"
@@ -229,24 +232,24 @@ func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, erro
 		whoIsVerified := whoIsErr == nil && newID != ""
 		if whoIsVerified {
 			machineID = newID
-			h.st.mu.Lock()
-			h.st.machineID = newID
-			if newName != "" && (h.st.config.BranchName == "" || h.st.config.BranchName == "__template__") {
+			s.st.mu.Lock()
+			s.st.machineID = newID
+			if newName != "" && (s.st.config.BranchName == "" || s.st.config.BranchName == "__template__") {
 				if len(newName) > 5 && newName[:5] == "vxpg-" {
-					h.st.config.BranchName = newName[5:]
+					s.st.config.BranchName = newName[5:]
 				} else {
-					h.st.config.BranchName = newName
+					s.st.config.BranchName = newName
 				}
 			}
-			h.st.mu.Unlock()
+			s.st.mu.Unlock()
 		}
 		audit, err := handleForkHookPG(hctx, cfg.Password, machineID, whoIsVerified)
 		ev.LSN = audit.LSN
 		ev.ForkAudit = &audit
-		h.st.mu.Lock()
+		s.st.mu.Lock()
 		a := audit
-		h.st.lastForkAudit = &a
-		h.st.mu.Unlock()
+		s.st.lastForkAudit = &a
+		s.st.mu.Unlock()
 		if err != nil {
 			ev.Error = err.Error()
 			ev.Detail = "post-fork hook error"
@@ -264,9 +267,9 @@ func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, erro
 		if machineID == "" {
 			if newID, _, err := queryHostIdentity(hctx, cfg.HostServiceURL); err == nil && newID != "" {
 				machineID = newID
-				h.st.mu.Lock()
-				h.st.machineID = newID
-				h.st.mu.Unlock()
+				s.st.mu.Lock()
+				s.st.machineID = newID
+				s.st.mu.Unlock()
 			}
 		}
 		lsn, err := handleWakeHookPG(hctx, cfg.Password, machineID)
@@ -282,13 +285,18 @@ func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, erro
 	}
 
 	ev.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
-	h.st.record(ev)
+	s.st.record(ev)
 	log.Printf("vxpg-guest hook=%s lsn=%s duration=%.2fms err=%s", ev.Moment, ev.LSN, ev.DurationMs, ev.Error)
-	return encodeBoolTrue(), nil
+	return &initpb.HookResponse{Ok: true}, nil
 }
 
-func (h *guestHandler) handleStatus(ctx context.Context, _ []byte) ([]byte, error) {
-	machineID, cfg, hooks, lastAudit := h.st.snapshotConfig()
+type vxpgGuestServer struct {
+	vxpgpb.UnimplementedGuestServer
+	st *state
+}
+
+func (s *vxpgGuestServer) Status(ctx context.Context, _ *vxpgpb.JsonPayload) (*vxpgpb.JsonPayload, error) {
+	machineID, cfg, hooks, lastAudit := s.st.snapshotConfig()
 	qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
@@ -307,30 +315,29 @@ func (h *guestHandler) handleStatus(ctx context.Context, _ []byte) ([]byte, erro
 		"lineageRows":         lineage,
 		"lastForkAudit":       lastAudit,
 	})
-	return encodePayloadString(string(payload)), nil
+	return &vxpgpb.JsonPayload{Json: string(payload)}, nil
 }
 
-func (h *guestHandler) handleQuery(ctx context.Context, raw []byte) ([]byte, error) {
-	_, cfg, _, _ := h.st.snapshotConfig()
-	reqJSON := parsePayloadString(raw)
-	var req struct {
+func (s *vxpgGuestServer) Query(ctx context.Context, req *vxpgpb.JsonPayload) (*vxpgpb.JsonPayload, error) {
+	_, cfg, _, _ := s.st.snapshotConfig()
+	var body struct {
 		SQL      string `json:"sql"`
 		Database string `json:"database"`
 	}
-	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+	if err := json.Unmarshal([]byte(req.GetJson()), &body); err != nil {
 		out, _ := json.Marshal(queryResult{Error: "invalid request json: " + err.Error()})
-		return encodePayloadString(string(out)), nil
+		return &vxpgpb.JsonPayload{Json: string(out)}, nil
 	}
 	qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	res := runSQLQuery(qctx, cfg.Password, req.Database, req.SQL)
+	res := runSQLQuery(qctx, cfg.Password, body.Database, body.SQL)
 	out, _ := json.Marshal(res)
-	return encodePayloadString(string(out)), nil
+	return &vxpgpb.JsonPayload{Json: string(out)}, nil
 }
 
-func (h *guestHandler) handleMetrics(ctx context.Context, _ []byte) ([]byte, error) {
-	machineID, cfg, _, _ := h.st.snapshotConfig()
+func (s *vxpgGuestServer) Metrics(ctx context.Context, _ *vxpgpb.JsonPayload) (*vxpgpb.JsonPayload, error) {
+	machineID, cfg, _, _ := s.st.snapshotConfig()
 	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -346,7 +353,43 @@ func (h *guestHandler) handleMetrics(ctx context.Context, _ []byte) ([]byte, err
 		m["error"] = err.Error()
 	}
 	out, _ := json.Marshal(m)
-	return encodePayloadString(string(out)), nil
+	return &vxpgpb.JsonPayload{Json: string(out)}, nil
+}
+
+// PrepareCapture implements phase 1 of two-phase checkpointing: it flushes bulk dirty
+// shared_buffers with a generous 30s timeout outside Virtax's 5s before-capture hook cap,
+// so HOOK_BEFORE_CAPTURE only needs to flush tiny delta WAL in milliseconds.
+func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, _ *vxpgpb.JsonPayload) (*vxpgpb.JsonPayload, error) {
+	start := time.Now()
+	machineID, cfg, _, _ := s.st.snapshotConfig()
+	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	lsn, err := runCheckpoint(pctx, cfg.Password)
+	durMs := float64(time.Since(start).Microseconds()) / 1000.0
+	ev := hookEvent{
+		Moment:     "prepare-capture",
+		At:         time.Now().UTC().Format(time.RFC3339Nano),
+		DurationMs: durMs,
+		LSN:        lsn,
+	}
+	resp := map[string]any{
+		"ok":         err == nil,
+		"machineId":  machineID,
+		"lsn":        lsn,
+		"durationMs": durMs,
+	}
+	if err != nil {
+		ev.Error = err.Error()
+		ev.Detail = "pre-capture CHECKPOINT failed"
+		resp["error"] = err.Error()
+	} else {
+		ev.Detail = "phase-1 pre-capture CHECKPOINT flushed bulk dirty buffers"
+	}
+	s.st.record(ev)
+	log.Printf("vxpg-guest prepare-capture lsn=%s duration=%.2fms err=%s", lsn, durMs, ev.Error)
+	out, _ := json.Marshal(resp)
+	return &vxpgpb.JsonPayload{Json: string(out)}, nil
 }
 
 func main() {
@@ -363,74 +406,12 @@ func main() {
 	}
 	_ = os.Chmod(sockPath, 0o660)
 
-	h := &guestHandler{st: &state{}}
-	srv := grpc.NewServer(grpc.ForceServerCodec(rawBytesCodec{}))
+	st := &state{}
+	srv := grpc.NewServer()
+	initpb.RegisterGuestServer(srv, &initGuestServer{st: st})
+	vxpgpb.RegisterGuestServer(srv, &vxpgGuestServer{st: st})
 
-	srv.RegisterService(&grpc.ServiceDesc{
-		ServiceName: "virtax.init.Guest",
-		HandlerType: (*any)(nil),
-		Methods: []grpc.MethodDesc{
-			{
-				MethodName: "Configure",
-				Handler: func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
-					var raw []byte
-					if err := dec(&raw); err != nil {
-						return nil, err
-					}
-					return h.handleConfigure(ctx, raw)
-				},
-			},
-			{
-				MethodName: "Hook",
-				Handler: func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
-					var raw []byte
-					if err := dec(&raw); err != nil {
-						return nil, err
-					}
-					return h.handleHook(ctx, raw)
-				},
-			},
-		},
-	}, struct{}{})
-
-	srv.RegisterService(&grpc.ServiceDesc{
-		ServiceName: "vxpg.Guest",
-		HandlerType: (*any)(nil),
-		Methods: []grpc.MethodDesc{
-			{
-				MethodName: "Status",
-				Handler: func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
-					var raw []byte
-					if err := dec(&raw); err != nil {
-						return nil, err
-					}
-					return h.handleStatus(ctx, raw)
-				},
-			},
-			{
-				MethodName: "Query",
-				Handler: func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
-					var raw []byte
-					if err := dec(&raw); err != nil {
-						return nil, err
-					}
-					return h.handleQuery(ctx, raw)
-				},
-			},
-			{
-				MethodName: "Metrics",
-				Handler: func(_ any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
-					var raw []byte
-					if err := dec(&raw); err != nil {
-						return nil, err
-					}
-					return h.handleMetrics(ctx, raw)
-				},
-			},
-		},
-	}, struct{}{})
-
-	log.Printf("vxpg-guest listening on %s", sockPath)
+	log.Printf("vxpg-guest listening on %s (protoc gRPC stubs)", sockPath)
 	if err := srv.Serve(lis); err != nil {
 		log.Fatalf("serve: %v", err)
 	}

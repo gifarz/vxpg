@@ -57,7 +57,7 @@ export async function reconcileCluster(
           kind: "orphan-machine",
           id: m.id,
           name: m.name,
-          detail: `Cluster machine "${m.name}" (${m.phase}) is labeled vxpg but untracked in state.json`,
+          detail: `Cluster machine "${m.name}" (${m.phase}) is labeled vxpg but untracked in SQLite WAL state`,
           cleaned: false,
         };
         if (apply) {
@@ -118,7 +118,7 @@ export async function reconcileCluster(
           kind: "orphan-point",
           id: p.id,
           name: p.name,
-          detail: `Cluster point "${p.name}" (${p.id}) is untracked in state.json`,
+          detail: `Cluster point "${p.name}" (${p.id}) is untracked in SQLite WAL state`,
           cleaned: false,
         };
         if (apply) {

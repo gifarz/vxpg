@@ -7,6 +7,7 @@ export interface PointRecord {
   parentMachineId: string;
   bootDiskId: string;
   createdAt: string;
+  prepareMs?: number;
   captureMs?: number;
   lsn?: string;
   note?: string;
