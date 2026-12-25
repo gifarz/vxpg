@@ -670,9 +670,15 @@ export async function runWorkloadProof(
 
     // Configure live logical publication -> subscription between pubVm and mainVm if enabled
     if (pubVm) {
-      const ipRes = await client.machine.exec(pubVm.id, ["sh", "-c", "ip -4 -o addr show dev eth0 | awk '{print $4}' | cut -d/ -f1"], { timeout: 10 });
-      const pubIp = new TextDecoder().decode(ipRes.output).trim().split(/\s+/)[0]!;
-      if (!pubIp) throw new Error("Could not resolve eth0 IPv4 of logical publisher VM");
+      const ipCmd =
+        `IP=$(ip -4 addr show dev eth0 2>/dev/null | awk '/inet /{sub(/\\/.*/,"",$2); print $2; exit}'); ` +
+        `[ -n "$IP" ] || IP=$(hostname -i 2>/dev/null | tr ' ' '\\n' | grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$' | grep -v '^127\\.' | head -n1); ` +
+        `printf '%s' "$IP"`;
+      const ipRes = await client.machine.exec(pubVm.id, ["sh", "-c", ipCmd], { timeout: 10 });
+      const pubIp = new TextDecoder().decode(ipRes.output).trim();
+      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(pubIp) || pubIp.startsWith("127.")) {
+        throw new Error(`Could not resolve valid eth0 IPv4 of logical publisher VM (got: ${JSON.stringify(pubIp)})`);
+      }
       await psqlExec(
         pubDsn,
         `CREATE TABLE sub_events (id SERIAL PRIMARY KEY, tag TEXT NOT NULL);
@@ -730,11 +736,11 @@ export async function runWorkloadProof(
       const localBackendProbe = client.machine
         .exec(
           mainVm.id,
-          ["psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres", "-c", `SELECT pg_sleep(20) AS ${sleepTag};`],
-          { env: { PGPASSWORD: DEFAULT_PG_PASSWORD }, timeout: 25 },
+          ["psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres", "-c", `SELECT pg_sleep(90) AS ${sleepTag};`],
+          { env: { PGPASSWORD: DEFAULT_PG_PASSWORD }, timeout: 120 },
         )
         .catch(() => undefined);
-      const sleepDeadline = Date.now() + 8_000;
+      const sleepDeadline = Date.now() + 18_000;
       let localBackendSeen = false;
       while (Date.now() < sleepDeadline) {
         const cnt = Number(
@@ -969,7 +975,11 @@ export async function runWorkloadProof(
         await psqlExec(restoreDsn, "DROP SCHEMA public CASCADE; CREATE SCHEMA public;", 30_000);
         const dumpPath = `/tmp/vxpg-prove-${stamp}-${t}.dump`;
         const td0 = Date.now();
-        await execFileAsync("pg_dump", ["-Fc", "--no-owner", "--no-privileges", "-f", dumpPath, mainDsn], { timeout: 180_000 });
+        await execFileAsync(
+          "pg_dump",
+          ["-Fc", "--no-owner", "--no-privileges", "--no-subscriptions", "--no-publications", "-f", dumpPath, mainDsn],
+          { timeout: 180_000 },
+        );
         await execFileAsync("pg_restore", ["--no-owner", "--no-privileges", "-j", "2", "-d", restoreDsn, dumpPath], { timeout: 180_000 });
         await psqlExec(restoreDsn, "SELECT count(*) FROM accounts;", 30_000);
         const dumpRestoreMs = Date.now() - td0;
@@ -1028,9 +1038,17 @@ export async function runWorkloadProof(
       "SELECT pg_drop_replication_slot('vxpg_probe') FROM pg_replication_slots WHERE slot_name = 'vxpg_probe';",
     ).catch(() => undefined);
     if (pubVm) {
-      await psqlExec(mainDsn, "ALTER SUBSCRIPTION vxpg_sub DISABLE; ALTER SUBSCRIPTION vxpg_sub SET (slot_name = NONE); DROP SUBSCRIPTION vxpg_sub;").catch(
-        () => undefined,
-      );
+      for (const stmt of [
+        "ALTER SUBSCRIPTION vxpg_sub DISABLE;",
+        "ALTER SUBSCRIPTION vxpg_sub SET (slot_name = NONE);",
+        "DROP SUBSCRIPTION vxpg_sub;",
+      ]) {
+        try {
+          await psqlExec(mainDsn, stmt, 30_000);
+        } catch (err) {
+          console.warn(`[prove] warning: subscription cleanup failed (${stmt}): ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
     }
     console.log(`[prove] Experiment B · ${cachePairs} alternating warm-vs-cold shared_buffers pairs...`);
     await psqlExec(mainDsn, "SELECT count(*), sum(balance), sum(length(payload)) FROM accounts; CHECKPOINT;", 60_000);
