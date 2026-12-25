@@ -124,7 +124,7 @@ npm run verify:evidence
 Measured with `vxpg bench --runs 3` (`n=3` on every metric) on **Virtax `0.1.20`** (build `d9ad17fef3331ffd`, rules `9`, runtime-recorded commit `6355a6c`, pinned GHCR tag `7e4e53d`), `docker.io/library/postgres:17-alpine` (1 vCPU, 512 MiB RAM).  
 Raw unedited output committed at [`docs/bench-results-virtax-0.1.20-l3.json`](docs/bench-results-virtax-0.1.20-l3.json).
 
-> **Environment & methodology note:** Recorded on a single-node cluster running inside **3rd-level nested KVM (L3)** (`6 vCPU / 22 GiB` nested Ubuntu 24.04 QEMU/KVM VM on an `8 vCPU / 32 GiB` boxd machine) — bare-metal hosts will be substantially faster. `client.image.oci(...)` is prefetched before timing, so cold boot measures a **cached OCI image boot** (`initdb` + WAL startup, excluding registry pull). Note that the `1,333 ms` micro-benchmark fork below measures an **idle template branch**; under-load fork latencies on a `212.8 MiB` database with 8 writers are reported separately in Experiment A above.
+> **Environment & methodology note:** Recorded on a single-node cluster running inside **3rd-level nested KVM (L3)** (`6 vCPU / 22 GiB` nested Ubuntu 24.04 QEMU/KVM VM on an `8 vCPU / 32 GiB` boxd machine) — bare-metal hosts will be substantially faster. `client.image.oci(...)` is prefetched before timing, so cold boot measures a **cached OCI image boot** (`initdb` + WAL startup, excluding registry pull). Note that the `1,333 ms` micro-benchmark fork below measures an **idle template branch**; under-load fork latencies on a `212.9 MiB` database with 8 writers are reported separately in Experiment A above.
 
 | Operation | Median | Min | Max | Notes |
 |---|---:|---:|---:|---|
@@ -139,7 +139,7 @@ Raw unedited output committed at [`docs/bench-results-virtax-0.1.20-l3.json`](do
 <details>
 <summary><b>Verified live <code>vxpg-host</code> <code>WhoIs</code>, <code>forkAudit</code>, <code>test-migration</code> &amp; <code>promote</code> output</b></summary>
 
-From the live Virtax `0.1.20` capture (`7e4e53d` services, featured in the 2:54 demo video):
+From the live Virtax `0.1.20` capture (`7e4e53d` services, featured in the 2:54 demo video; this single-DB walkthrough has no logical subscription, whereas the 76/76 Proof v2 run above proves `disabledSubscriptions: 1` on every trial):
 
 ```text
 [OK]   virtax-api      Connected (build d9ad17fef3331ffd, rules 9)
