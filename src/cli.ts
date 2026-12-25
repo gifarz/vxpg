@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { formatBenchmarkMarkdown, runBenchmarks } from "./bench.js";
 import { runDemo } from "./demo.js";
 import { diffBranches, formatDiffTable } from "./diff.js";
 import { runDoctor } from "./doctor.js";
+import { testMigrationOnBranch } from "./migrate.js";
+import { formatProofMarkdown, runWorkloadProof } from "./prove.js";
 import { startProxy } from "./proxy.js";
 import { StateStore } from "./store.js";
 import {
@@ -15,6 +17,7 @@ import {
   getBranchStatus,
   hibernateBranch,
   probeBranchViaHost,
+  promoteBranch,
   queryHostEventsFromBranch,
   rollbackBranch,
   runBranchSQL,
@@ -62,6 +65,8 @@ Usage:
   vxpg sql <name> "<SQL>" [--db postgres]
   vxpg diff <branchA> <branchB>
   vxpg rollback <name> [pointId] [--no-safety-point]
+  vxpg promote <source> [target] [--no-safety-point] [--destroy-old]
+  vxpg test-migration <parent> <sql-file-or-sql> [--verify "<SQL>"] [--db postgres] [--keep] [--json]
   vxpg hibernate <name>
   vxpg wake <name>
   vxpg host-events [name]
@@ -70,6 +75,7 @@ Usage:
   vxpg destroy <name>
   vxpg proxy [--port 5432] [--ui-port 7543] [--default main]
   vxpg bench [--runs 3] [--out bench-results.json]
+  vxpg prove [--rows 300000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.19.json]
   vxpg demo [--keep]
 `);
 }
@@ -197,6 +203,66 @@ async function main(): Promise<void> {
         console.log(
           `Rolled back "${name}" to point ${res.pointId} in ${res.rollbackMs} ms (old ${res.oldMachineId} -> new ${res.branch.machineId})${safetyMsg}`,
         );
+        break;
+      }
+
+      case "promote": {
+        const source = positional[1];
+        const target = positional[2] ?? "main";
+        if (!source) throw new Error("Usage: vxpg promote <source> [target] [--no-safety-point] [--destroy-old]");
+        const res = await promoteBranch(client, store, source, target, {
+          captureSafetyPoint: !flags["no-safety-point"],
+          destroyOld: Boolean(flags["destroy-old"]),
+        });
+        const extras: string[] = [];
+        if (res.safetyPointId) extras.push(`safety point ${res.safetyPointId}`);
+        if (res.archivedOldAs) extras.push(`archived old ${target} as "${res.archivedOldAs}"`);
+        console.log(
+          `Promoted "${res.sourceName}" -> "${res.targetName}" (${res.branch.machineId}) in ${res.promoteMs} ms${extras.length ? ` | ${extras.join(", ")}` : ""}`,
+        );
+        break;
+      }
+
+      case "test-migration": {
+        const parent = positional[1];
+        const sqlArg = positional[2];
+        if (!parent || !sqlArg) throw new Error('Usage: vxpg test-migration <parent> <sql-file-or-sql> [--verify "<SQL>"] [--keep]');
+        const sqlText = existsSync(sqlArg) ? readFileSync(sqlArg, "utf8") : sqlArg;
+        const res = await testMigrationOnBranch(client, store, parent, sqlText, {
+          database: typeof flags.db === "string" ? flags.db : "postgres",
+          verifySql: typeof flags.verify === "string" ? flags.verify : undefined,
+          keep: Boolean(flags.keep),
+        });
+        if (flags.json) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(
+            `${res.ok ? "[PASS]" : "[FAIL]"} migration on ephemeral branch "${res.ephemeralBranch}" (forked from "${res.parentName}" in ${res.captureMs}ms capture + ${res.forkMs}ms fork, sql ${res.migrationDurationMs}ms, kept=${res.kept})`,
+          );
+          if (res.error) console.error(`Migration error: ${res.error}`);
+          if (res.verifyError) console.error(`Verification error: ${res.verifyError}`);
+          if (res.diff) console.log(formatDiffTable(res.diff));
+        }
+        if (!res.ok) process.exitCode = 1;
+        break;
+      }
+
+      case "prove": {
+        const out = typeof flags.out === "string" ? flags.out : "docs/proof-virtax-0.1.19.json";
+        const report = await runWorkloadProof(client, store, {
+          rows: flags.rows ? Number(flags.rows) : undefined,
+          writers: flags.writers ? Number(flags.writers) : undefined,
+          trials: flags.trials ? Number(flags.trials) : undefined,
+          cachePairs: flags["cache-pairs"] ? Number(flags["cache-pairs"]) : undefined,
+          densityCount: flags["density-count"] !== undefined ? Number(flags["density-count"]) : undefined,
+          workerMemCmd: typeof flags["worker-mem-cmd"] === "string" ? flags["worker-mem-cmd"] : undefined,
+        });
+        writeFileSync(out, JSON.stringify(report, null, 2) + "\n", "utf8");
+        console.log("\n" + formatProofMarkdown(report));
+        console.log(`\nSaved workload proof JSON to ${out}`);
+        if (!report.concurrentWriterFork.allInvariantsPassed) {
+          process.exitCode = 1;
+        }
         break;
       }
 

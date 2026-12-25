@@ -11,7 +11,8 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsx src/cli.ts",
     "cli": "node dist/cli.js",
-    "test": "vitest run"
+    "test": "vitest run",
+    "verify:evidence": "node scripts/verify-evidence.mjs"
   },
   "engines": {
     "node": ">=22"

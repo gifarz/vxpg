@@ -23,19 +23,21 @@ type guestConfig struct {
 }
 
 type hookEvent struct {
-	Moment     string  `json:"moment"`
-	At         string  `json:"at"`
-	DurationMs float64 `json:"durationMs"`
-	LSN        string  `json:"lsn,omitempty"`
-	Detail     string  `json:"detail,omitempty"`
-	Error      string  `json:"error,omitempty"`
+	Moment     string     `json:"moment"`
+	At         string     `json:"at"`
+	DurationMs float64    `json:"durationMs"`
+	LSN        string     `json:"lsn,omitempty"`
+	Detail     string     `json:"detail,omitempty"`
+	Error      string     `json:"error,omitempty"`
+	ForkAudit  *forkAudit `json:"forkAudit,omitempty"`
 }
 
 type state struct {
-	mu        sync.Mutex
-	machineID string
-	config    guestConfig
-	hooks     []hookEvent
+	mu            sync.Mutex
+	machineID     string
+	config        guestConfig
+	hooks         []hookEvent
+	lastForkAudit *forkAudit
 }
 
 func (s *state) record(ev hookEvent) {
@@ -59,7 +61,7 @@ func (s *state) record(ev hookEvent) {
 	if hostURL == "" {
 		hostURL = "http://169.254.169.254"
 	}
-	go postHostEvent(hostURL+"/event", map[string]any{
+	body := map[string]any{
 		"machineId":  machineID,
 		"moment":     ev.Moment,
 		"at":         ev.At,
@@ -67,7 +69,11 @@ func (s *state) record(ev hookEvent) {
 		"lsn":        ev.LSN,
 		"detail":     ev.Detail,
 		"error":      ev.Error,
-	})
+	}
+	if ev.ForkAudit != nil {
+		body["forkAudit"] = ev.ForkAudit
+	}
+	go postHostEvent(hostURL+"/event", body)
 }
 
 func postHostEvent(url string, body map[string]any) {
@@ -144,12 +150,17 @@ func queryHostIdentity(ctx context.Context, hostURL string) (machineID, machineN
 	return "", "", lastErr
 }
 
-func (s *state) snapshotConfig() (string, guestConfig, []hookEvent) {
+func (s *state) snapshotConfig() (string, guestConfig, []hookEvent, *forkAudit) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cp := make([]hookEvent, len(s.hooks))
 	copy(cp, s.hooks)
-	return s.machineID, s.config, cp
+	var auditCopy *forkAudit
+	if s.lastForkAudit != nil {
+		a := *s.lastForkAudit
+		auditCopy = &a
+	}
+	return s.machineID, s.config, cp, auditCopy
 }
 
 type guestHandler struct {
@@ -190,7 +201,7 @@ func (h *guestHandler) handleConfigure(ctx context.Context, raw []byte) ([]byte,
 func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, error) {
 	start := time.Now()
 	moment := parseHookRequest(raw)
-	machineID, cfg, _ := h.st.snapshotConfig()
+	machineID, cfg, _, _ := h.st.snapshotConfig()
 
 	// Always stay well under Virtax init's 5s per-hook deadline.
 	hctx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
@@ -214,7 +225,8 @@ func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, erro
 		ev.Moment = "after-start-from-point"
 		// Refresh our true post-fork machine identity via vxpg-host WhoIs before stamping lineage.
 		newID, newName, whoIsErr := queryHostIdentity(hctx, cfg.HostServiceURL)
-		if whoIsErr == nil && newID != "" {
+		whoIsVerified := whoIsErr == nil && newID != ""
+		if whoIsVerified {
 			machineID = newID
 			h.st.mu.Lock()
 			h.st.machineID = newID
@@ -227,16 +239,21 @@ func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, erro
 			}
 			h.st.mu.Unlock()
 		}
-		terminated, lsn, err := handleForkHookPG(hctx, cfg.Password, machineID)
-		ev.LSN = lsn
+		audit, err := handleForkHookPG(hctx, cfg.Password, machineID, whoIsVerified)
+		ev.LSN = audit.LSN
+		ev.ForkAudit = &audit
+		h.st.mu.Lock()
+		a := audit
+		h.st.lastForkAudit = &a
+		h.st.mu.Unlock()
 		if err != nil {
 			ev.Error = err.Error()
 			ev.Detail = "post-fork hook error"
 		} else if whoIsErr != nil {
 			ev.Error = fmt.Sprintf("WhoIs identity refresh failed: %v", whoIsErr)
-			ev.Detail = fmt.Sprintf("WhoIs=unavailable (kept %s), terminated %d stale backend(s), stamped _vxpg_lineage", machineID, terminated)
+			ev.Detail = fmt.Sprintf("WhoIs=unavailable (kept %s), terminated=%d, slotsDropped=%d, subsDisabled=%d, inRecovery=%t, writeProbe=%t", machineID, audit.TerminatedBackends, audit.DroppedReplSlots, audit.DisabledSubscriptions, audit.InRecovery, audit.WriteProbeOK)
 		} else {
-			ev.Detail = fmt.Sprintf("WhoIs=%s, terminated %d stale backend(s), stamped _vxpg_lineage", machineID, terminated)
+			ev.Detail = fmt.Sprintf("WhoIs=%s, terminated=%d, slotsDropped=%d, subsDisabled=%d, inRecovery=%t, writeProbe=%t", machineID, audit.TerminatedBackends, audit.DroppedReplSlots, audit.DisabledSubscriptions, audit.InRecovery, audit.WriteProbeOK)
 		}
 	case 2: // HOOK_AFTER_WAKE
 		ev.Moment = "after-wake"
@@ -267,27 +284,30 @@ func (h *guestHandler) handleHook(ctx context.Context, raw []byte) ([]byte, erro
 }
 
 func (h *guestHandler) handleStatus(ctx context.Context, _ []byte) ([]byte, error) {
-	machineID, cfg, hooks := h.st.snapshotConfig()
+	machineID, cfg, hooks, lastAudit := h.st.snapshotConfig()
 	qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	ready, lsn, active, dbSize, lineage := pgStatusSnapshot(qctx, cfg.Password)
+	ready, lsn, postmasterStart, inRecovery, active, dbSize, lineage := pgStatusSnapshot(qctx, cfg.Password)
 	payload, _ := json.Marshal(map[string]any{
-		"machineId":      machineID,
-		"branchName":     cfg.BranchName,
-		"configured":     machineID != "",
-		"pgReady":        ready,
-		"lsn":            lsn,
-		"activeBackends": active,
-		"dbSizeBytes":    dbSize,
-		"hookHistory":    hooks,
-		"lineageRows":    lineage,
+		"machineId":           machineID,
+		"branchName":          cfg.BranchName,
+		"configured":          machineID != "",
+		"pgReady":             ready,
+		"lsn":                 lsn,
+		"postmasterStartTime": postmasterStart,
+		"inRecovery":          inRecovery,
+		"activeBackends":      active,
+		"dbSizeBytes":         dbSize,
+		"hookHistory":         hooks,
+		"lineageRows":         lineage,
+		"lastForkAudit":       lastAudit,
 	})
 	return encodePayloadString(string(payload)), nil
 }
 
 func (h *guestHandler) handleQuery(ctx context.Context, raw []byte) ([]byte, error) {
-	_, cfg, _ := h.st.snapshotConfig()
+	_, cfg, _, _ := h.st.snapshotConfig()
 	reqJSON := parsePayloadString(raw)
 	var req struct {
 		SQL      string `json:"sql"`
@@ -306,7 +326,7 @@ func (h *guestHandler) handleQuery(ctx context.Context, raw []byte) ([]byte, err
 }
 
 func (h *guestHandler) handleMetrics(ctx context.Context, _ []byte) ([]byte, error) {
-	machineID, cfg, _ := h.st.snapshotConfig()
+	machineID, cfg, _, _ := h.st.snapshotConfig()
 	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 

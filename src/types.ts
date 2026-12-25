@@ -32,6 +32,8 @@ export interface BranchRecord {
   lastHibernateMs?: number;
   password: string;
   guestServiceEnabled: boolean;
+  promotedFrom?: string;
+  previousMachineId?: string;
 }
 
 export interface TemplateRecord {
@@ -57,6 +59,18 @@ export interface ClusterState {
   points: Record<string, PointRecord>;
 }
 
+export interface ForkAudit {
+  machineId: string;
+  whoIsVerified: boolean;
+  terminatedBackends: number;
+  droppedReplicationSlots: number;
+  disabledSubscriptions: number;
+  inRecovery: boolean;
+  postmasterStartTime: string;
+  writeProbeOk: boolean;
+  lsn: string;
+}
+
 export interface HookEvent {
   moment: string;
   at: string;
@@ -64,6 +78,7 @@ export interface HookEvent {
   lsn?: string;
   detail?: string;
   error?: string;
+  forkAudit?: ForkAudit;
 }
 
 export interface LineageRow {
@@ -80,10 +95,13 @@ export interface GuestStatusResponse {
   configured: boolean;
   pgReady: boolean;
   lsn: string;
+  postmasterStartTime?: string;
+  inRecovery?: boolean;
   activeBackends: number;
   dbSizeBytes: number;
   hookHistory: HookEvent[] | null;
   lineageRows: LineageRow[] | null;
+  lastForkAudit?: ForkAudit | null;
   via?: "guest-service" | "exec-fallback";
 }
 
@@ -113,7 +131,7 @@ export interface GuestMetricsResponse {
 
 export interface ProxyEvent {
   at: string;
-  type: "connect" | "disconnect" | "wake-start" | "wake-done" | "wake-error" | "auto-hibernate" | "branch" | "rollback" | "error";
+  type: "connect" | "disconnect" | "wake-start" | "wake-done" | "wake-error" | "auto-hibernate" | "branch" | "rollback" | "promote" | "error";
   branch?: string;
   detail: string;
   durationMs?: number;

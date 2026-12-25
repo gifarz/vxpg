@@ -242,6 +242,7 @@ export function renderDashboardHtml(): string {
         <div class="mono muted">LSN \${esc(b.lastLsn || "-")}</div>
         <div style="display:flex;gap:4px">
           \${b.lastPhase === "running" ? \`<button data-action="hibernate" data-branch="\${esc(b.name)}">Hibernate</button>\` : \`<button data-action="wake" data-branch="\${esc(b.name)}">Wake</button>\`}
+          \${b.name !== "main" ? \`<button class="primary" data-action="promote" data-branch="\${esc(b.name)}">Promote</button>\` : ""}
           <button data-action="rollback" data-branch="\${esc(b.name)}">Rollback</button>
         </div>
       </div>\`).join("") || '<div class="muted">No branches yet.</div>';
@@ -265,6 +266,7 @@ export function renderDashboardHtml(): string {
     async function doHibernate(branch) { await api("/api/hibernate", { branch }); refresh(); }
     async function doWake(branch) { await api("/api/wake", { branch }); refresh(); }
     async function doRollback(branch) { await api("/api/rollback", { branch }); refresh(); }
+    async function doPromote(source) { await api("/api/promote", { source, target: "main" }); refresh(); }
     async function runSQL() {
       const branch = $("sql-branch").value;
       const sql = $("sql-input").value;
@@ -280,6 +282,7 @@ export function renderDashboardHtml(): string {
       if (!branch) return;
       if (action === "hibernate") doHibernate(branch);
       else if (action === "wake") doWake(branch);
+      else if (action === "promote") doPromote(branch);
       else if (action === "rollback") doRollback(branch);
     });
     async function loadHooks() {
@@ -297,7 +300,7 @@ export function renderDashboardHtml(): string {
       row.className = "ev";
       row.innerHTML = \`<span>[\${esc(e.type)}] \${esc(e.detail)}</span><span class="muted">\${esc(new Date(e.at).toLocaleTimeString())}</span>\`;
       $("events").prepend(row);
-      if (["wake-done","auto-hibernate","branch","rollback"].includes(e.type)) refresh();
+      if (["wake-done","auto-hibernate","branch","rollback","promote"].includes(e.type)) refresh();
     };
     refresh();
   </script>

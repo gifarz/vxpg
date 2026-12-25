@@ -7,11 +7,13 @@ import { control } from "virtax/testing";
 import type { Client } from "virtax";
 import { StateStore } from "../src/store.js";
 import { runDoctor } from "../src/doctor.js";
+import { testMigrationOnBranch } from "../src/migrate.js";
 import {
   createBranchFromTemplate,
   ensureBaseTemplate,
   forkBranch,
   hibernateBranch,
+  promoteBranch,
   rollbackBranch,
   runBranchSQL,
   wakeBranch,
@@ -156,5 +158,78 @@ describe("virtax fake control plane integration", () => {
     expect(execCalled).toBe(true);
     expect(res.rows).toEqual([["42"]]);
     expect(res.error).toBeUndefined();
+  });
+
+  it("promoteBranch switches main route, captures safety Point, and archives old main", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "vxpg-promote-"));
+    const store = new StateStore(join(tempDir, "state.json"));
+    const fake = await control({
+      exec: async ({ command }) => {
+        if (command.includes("pg_is_in_recovery")) {
+          return { code: 0, output: "f|0/2000000\n" };
+        }
+        if (command.includes("SELECT pg_current_wal_lsn()::text")) {
+          return { code: 0, output: "0/2000000\n" };
+        }
+        return { code: 0, output: "OK\n" };
+      },
+    });
+    const client = await connect({ endpoint: "fake.local", apiKey: "test-key" });
+    try {
+      await ensureBaseTemplate(client, store, { memoryMiB: 512, cpus: 1 });
+      const oldMain = await createBranchFromTemplate(client, store, "main");
+      const { branch: candidate } = await forkBranch(client, store, "main", "release");
+
+      const res = await promoteBranch(client, store, "release", "main");
+      expect(res.branch.name).toBe("main");
+      expect(res.branch.machineId).toBe(candidate.machineId);
+      expect(res.branch.promotedFrom).toBe("release");
+      expect(res.branch.previousMachineId).toBe(oldMain.machineId);
+      expect(res.safetyPointId).toMatch(/^pnt_/);
+      expect(res.archivedOldAs).toMatch(/^main-prev-/);
+      expect(store.getBranch("release")).toBeUndefined();
+      expect(store.getBranch(res.archivedOldAs!)?.machineId).toBe(oldMain.machineId);
+      expect(store.getBranch(res.archivedOldAs!)?.lastPhase).toBe("hibernated");
+    } finally {
+      await client.close();
+      await fake.close();
+    }
+  });
+
+  it("testMigrationOnBranch runs migration on ephemeral fork and cleans up automatically", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "vxpg-mig-"));
+    const store = new StateStore(join(tempDir, "state.json"));
+    const fake = await control({
+      exec: async ({ command }) => {
+        if (command.includes("SELECT pg_current_wal_lsn()::text")) {
+          return { code: 0, output: "0/1A2B3C4\n" };
+        }
+        if (command.includes("BAD SQL")) {
+          return { code: 1, output: "", errors: "syntax error at or near BAD" };
+        }
+        return { code: 0, output: "OK\n" };
+      },
+    });
+    const client = await connect({ endpoint: "fake.local", apiKey: "test-key" });
+    try {
+      await ensureBaseTemplate(client, store, { memoryMiB: 512, cpus: 1 });
+      await createBranchFromTemplate(client, store, "main");
+
+      const okRes = await testMigrationOnBranch(client, store, "main", "CREATE TABLE widgets (id int);", {
+        label: "mig-pass",
+      });
+      expect(okRes.ok).toBe(true);
+      expect(store.getBranch("mig-pass")).toBeUndefined();
+
+      const failRes = await testMigrationOnBranch(client, store, "main", "BAD SQL", {
+        label: "mig-fail",
+      });
+      expect(failRes.ok).toBe(false);
+      expect(failRes.error).toContain("syntax error");
+      expect(store.getBranch("mig-fail")).toBeUndefined();
+    } finally {
+      await client.close();
+      await fake.close();
+    }
   });
 });

@@ -22,6 +22,18 @@ type lineageRow struct {
 	CreatedAt string `json:"createdAt"`
 }
 
+type forkAudit struct {
+	MachineID             string `json:"machineId"`
+	WhoIsVerified         bool   `json:"whoIsVerified"`
+	TerminatedBackends    int64  `json:"terminatedBackends"`
+	DroppedReplSlots      int64  `json:"droppedReplicationSlots"`
+	DisabledSubscriptions int64  `json:"disabledSubscriptions"`
+	InRecovery            bool   `json:"inRecovery"`
+	PostmasterStartTime   string `json:"postmasterStartTime"`
+	WriteProbeOK          bool   `json:"writeProbeOk"`
+	LSN                   string `json:"lsn"`
+}
+
 type queryResult struct {
 	Columns    []string `json:"columns"`
 	Rows       [][]any  `json:"rows"`
@@ -86,15 +98,18 @@ func runCheckpoint(ctx context.Context, password string) (string, error) {
 	return lsn, nil
 }
 
-func handleForkHookPG(ctx context.Context, password, machineID string) (int64, string, error) {
+func handleForkHookPG(ctx context.Context, password, machineID string, whoIsVerified bool) (forkAudit, error) {
+	audit := forkAudit{
+		MachineID:     machineID,
+		WhoIsVerified: whoIsVerified,
+	}
 	conn, err := connectPG(ctx, password, "postgres")
 	if err != nil {
-		return 0, "", err
+		return audit, err
 	}
 	defer conn.Close(ctx)
 
 	// Terminate inherited client TCP backends from parent point so stale sockets cannot linger.
-	var terminated int64
 	_ = conn.QueryRow(ctx, `
 		SELECT count(*)::bigint FROM (
 			SELECT pg_terminate_backend(pid)
@@ -102,19 +117,60 @@ func handleForkHookPG(ctx context.Context, password, machineID string) (int64, s
 			WHERE pid <> pg_backend_pid()
 			  AND backend_type = 'client backend'
 		) t
-	`).Scan(&terminated)
+	`).Scan(&audit.TerminatedBackends)
 
-	var lsn string
-	if err := conn.QueryRow(ctx, "SELECT pg_current_wal_lsn()::text").Scan(&lsn); err != nil {
-		return terminated, "", err
+	// Drop inherited inactive replication slots best-effort so forks cannot collide with parent slots.
+	_ = conn.QueryRow(ctx, `
+		SELECT count(*)::bigint FROM (
+			SELECT pg_drop_replication_slot(slot_name)
+			FROM pg_replication_slots
+			WHERE NOT active
+		) s
+	`).Scan(&audit.DroppedReplSlots)
+
+	// Disable inherited logical replication subscriptions best-effort so forks do not pull from parent upstream.
+	subRows, subErr := conn.Query(ctx, `SELECT subname FROM pg_subscription WHERE subenabled`)
+	if subErr == nil {
+		var subs []string
+		for subRows.Next() {
+			var name string
+			if err := subRows.Scan(&name); err == nil {
+				subs = append(subs, name)
+			}
+		}
+		subRows.Close()
+		for _, sub := range subs {
+			if _, err := conn.Exec(ctx, "ALTER SUBSCRIPTION "+pgx.Identifier{sub}.Sanitize()+" DISABLE"); err == nil {
+				audit.DisabledSubscriptions++
+			}
+		}
 	}
+
+	if err := conn.QueryRow(ctx, `SELECT pg_is_in_recovery(), pg_postmaster_start_time()::text, pg_current_wal_lsn()::text`).Scan(
+		&audit.InRecovery,
+		&audit.PostmasterStartTime,
+		&audit.LSN,
+	); err != nil {
+		return audit, err
+	}
+
 	if err := ensureLineageTable(ctx, conn); err == nil {
+		// Atomic write-and-rollback probe to confirm the forked database accepts writes cleanly.
+		if tx, txErr := conn.Begin(ctx); txErr == nil {
+			_, wErr := tx.Exec(ctx,
+				"INSERT INTO _vxpg_lineage (machine_id, event, lsn) VALUES ($1, 'write-probe-rollback', $2)",
+				machineID, audit.LSN,
+			)
+			_ = tx.Rollback(ctx)
+			audit.WriteProbeOK = (wErr == nil && !audit.InRecovery)
+		}
+
 		_, _ = conn.Exec(ctx,
 			"INSERT INTO _vxpg_lineage (machine_id, event, lsn) VALUES ($1, $2, $3)",
-			machineID, "forked-from-point", lsn,
+			machineID, "forked-from-point", audit.LSN,
 		)
 	}
-	return terminated, lsn, nil
+	return audit, nil
 }
 
 func handleWakeHookPG(ctx context.Context, password, machineID string) (string, error) {
@@ -137,15 +193,15 @@ func handleWakeHookPG(ctx context.Context, password, machineID string) (string, 
 	return lsn, nil
 }
 
-func pgStatusSnapshot(ctx context.Context, password string) (ready bool, lsn string, activeBackends int64, dbSizeBytes int64, lineage []lineageRow) {
+func pgStatusSnapshot(ctx context.Context, password string) (ready bool, lsn string, postmasterStart string, inRecovery bool, activeBackends int64, dbSizeBytes int64, lineage []lineageRow) {
 	conn, err := connectPG(ctx, password, "postgres")
 	if err != nil {
-		return false, "", 0, 0, nil
+		return false, "", "", false, 0, 0, nil
 	}
 	defer conn.Close(ctx)
 
-	if err := conn.QueryRow(ctx, "SELECT pg_current_wal_lsn()::text").Scan(&lsn); err != nil {
-		return false, "", 0, 0, nil
+	if err := conn.QueryRow(ctx, "SELECT pg_current_wal_lsn()::text, pg_postmaster_start_time()::text, pg_is_in_recovery()").Scan(&lsn, &postmasterStart, &inRecovery); err != nil {
+		return false, "", "", false, 0, 0, nil
 	}
 	_ = conn.QueryRow(ctx, "SELECT count(*)::bigint FROM pg_stat_activity WHERE backend_type = 'client backend'").Scan(&activeBackends)
 	_ = conn.QueryRow(ctx, "SELECT pg_database_size(current_database())::bigint").Scan(&dbSizeBytes)
@@ -165,7 +221,7 @@ func pgStatusSnapshot(ctx context.Context, password string) (ready bool, lsn str
 			}
 		}
 	}
-	return true, lsn, activeBackends, dbSizeBytes, lineage
+	return true, lsn, postmasterStart, inRecovery, activeBackends, dbSizeBytes, lineage
 }
 
 func pgMetricsSnapshot(ctx context.Context, password string) (dbSizeBytes int64, activeBackends int64, lsn string, tables []tableMetric, err error) {

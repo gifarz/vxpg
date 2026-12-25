@@ -30,6 +30,7 @@ jobs:
           npm ci
           npm run build
           npm test
+          npm run verify:evidence
 
       - name: Vet, test, and build static Go guest service
         working-directory: services/guest

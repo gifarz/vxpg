@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -132,5 +133,30 @@ func TestQueryHostIdentityReturnsErrorWhenUnavailable(t *testing.T) {
 	}
 	if id != "" {
 		t.Fatalf("expected empty machineId on failure, got %q", id)
+	}
+}
+
+func TestForkAuditJSONSerialization(t *testing.T) {
+	in := forkAudit{
+		MachineID:             "mch_child",
+		WhoIsVerified:         true,
+		TerminatedBackends:    2,
+		DroppedReplSlots:      1,
+		DisabledSubscriptions: 1,
+		InRecovery:            false,
+		PostmasterStartTime:   "2026-12-25 01:00:00+00",
+		WriteProbeOK:          true,
+		LSN:                   "0/1A2B3C4",
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal forkAudit: %v", err)
+	}
+	var out forkAudit
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal forkAudit: %v", err)
+	}
+	if out != in {
+		t.Fatalf("round-trip mismatch: got %+v want %+v", out, in)
 	}
 }

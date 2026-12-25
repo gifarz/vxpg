@@ -149,3 +149,25 @@ func TestWhoIsAndHostedCallEmptyChunkFraming(t *testing.T) {
 		t.Fatalf("callerIP = %q, want 10.64.0.9", gotIP)
 	}
 }
+
+func TestVerifiedEventPreservesForkAudit(t *testing.T) {
+	audit := json.RawMessage(`{"machineId":"mch_child","whoIsVerified":true,"terminatedBackends":1,"inRecovery":false,"writeProbeOk":true}`)
+	ev := verifiedEvent{
+		Seq:          7,
+		VerifiedID:   "mch_child",
+		VerifiedName: "vxpg-dev",
+		Moment:       "after-start-from-point",
+		ForkAudit:    audit,
+	}
+	b, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal verifiedEvent: %v", err)
+	}
+	var out verifiedEvent
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal verifiedEvent: %v", err)
+	}
+	if !strings.Contains(string(out.ForkAudit), `"writeProbeOk":true`) {
+		t.Fatalf("forkAudit lost during round-trip: %s", string(out.ForkAudit))
+	}
+}

@@ -592,6 +592,146 @@ export async function rollbackBranch(
   return { branch, pointId: resolvedPointId, oldMachineId, safetyPointId, rollbackMs };
 }
 
+export async function promoteBranch(
+  client: Client,
+  store: StateStore,
+  sourceName: string,
+  targetName = "main",
+  options: { captureSafetyPoint?: boolean; archiveName?: string; destroyOld?: boolean } = {},
+): Promise<{
+  branch: BranchRecord;
+  targetName: string;
+  sourceName: string;
+  safetyPointId?: string;
+  archivedOldAs?: string;
+  promoteMs: number;
+}> {
+  if (sourceName === targetName) {
+    throw new Error(`Source and target branch cannot both be "${targetName}"`);
+  }
+  const source = store.requireBranch(sourceName);
+  const t0 = Date.now();
+
+  const phase = await syncBranchPhase(client, store, sourceName);
+  if (phase !== "running") {
+    await wakeBranch(client, store, sourceName);
+  }
+
+  // Preflight: ensure source is a writable primary (not in recovery).
+  const check = await runBranchSQL(
+    client,
+    store,
+    sourceName,
+    "SELECT pg_is_in_recovery()::text, pg_current_wal_lsn()::text",
+  );
+  if (check.error) {
+    throw new Error(`Promote preflight failed on "${sourceName}": ${check.error}`);
+  }
+  const firstRow = check.rows[0] ?? [];
+  const inRec = String(firstRow[0] ?? "").trim().toLowerCase();
+  if (inRec === "t" || inRec === "true") {
+    throw new Error(`Cannot promote "${sourceName}": PostgreSQL is still in recovery`);
+  }
+  const promoteLsn = String(firstRow[1] ?? "").trim() || source.lastLsn;
+
+  let safetyPointId: string | undefined;
+  let archivedOldAs: string | undefined;
+  const oldTarget = store.getBranch(targetName);
+  if (oldTarget) {
+    if (options.captureSafetyPoint !== false) {
+      try {
+        const m = await client.machine.get(oldTarget.machineId as MachineId);
+        if (m.phase === "running" || m.phase === "hibernated" || m.phase === "paused") {
+          const { record } = await captureBranchPoint(
+            client,
+            store,
+            targetName,
+            `pre-promote safety point before promoting ${sourceName}`,
+          );
+          safetyPointId = record.id;
+        }
+      } catch {
+        // Best-effort safety point if old target is unreachable.
+      }
+    }
+
+    if (options.destroyOld) {
+      try {
+        await client.machine.stop(oldTarget.machineId as MachineId, { force: true, wait: true });
+      } catch {
+        // ignore
+      }
+      try {
+        await client.machine.remove(oldTarget.machineId as MachineId, { disks: "all" });
+      } catch {
+        // ignore
+      }
+      store.deleteBranch(targetName);
+    } else {
+      archivedOldAs = options.archiveName ?? `${targetName}-prev-${Date.now().toString(36).slice(-4)}`;
+      store.deleteBranch(targetName);
+      store.upsertBranch({
+        ...oldTarget,
+        name: archivedOldAs,
+        lastActivityAt: new Date().toISOString(),
+      });
+      try {
+        await hibernateBranch(client, store, archivedOldAs);
+      } catch {
+        // Best-effort: leave archived record even if hibernate fails (e.g. fake client or already stopped).
+      }
+    }
+  }
+
+  // Atomically switch wire route targetName -> source's machineId.
+  const now = new Date().toISOString();
+  store.deleteBranch(sourceName);
+  const promoted: BranchRecord = {
+    ...source,
+    name: targetName,
+    promotedFrom: sourceName,
+    previousMachineId: oldTarget?.machineId,
+    lastPhase: "running",
+    lastActivityAt: now,
+    lastLsn: promoteLsn,
+  };
+  store.upsertBranch(promoted);
+
+  // Re-parent any child branches that pointed to sourceName.
+  for (const b of store.listBranches()) {
+    if (b.parentBranch === sourceName) {
+      store.upsertBranch({ ...b, parentBranch: targetName });
+    }
+  }
+
+  if (promoted.guestServiceEnabled) {
+    try {
+      await client.machine.configureService(promoted.machineId as MachineId, GUEST_SERVICE_NAME, {
+        password: promoted.password,
+        hostServiceUrl: HOST_SERVICE_URL,
+        branchName: targetName,
+      });
+    } catch {
+      // non-fatal
+    }
+  }
+
+  try {
+    const safeTarget = targetName.replace(/'/g, "''");
+    await runBranchSQL(
+      client,
+      store,
+      targetName,
+      `INSERT INTO _vxpg_lineage (machine_id, event, lsn) VALUES ('${promoted.machineId}', 'promoted-to-${safeTarget}', pg_current_wal_lsn()::text)`,
+    );
+  } catch {
+    // non-fatal lineage stamp
+  }
+
+  const promoteMs = Date.now() - t0;
+  return { branch: promoted, targetName, sourceName, safetyPointId, archivedOldAs, promoteMs };
+}
+
 export async function hibernateBranch(
   client: Client,
   store: StateStore,

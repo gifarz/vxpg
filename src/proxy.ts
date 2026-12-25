@@ -13,6 +13,7 @@ import {
   forkBranch,
   getBranchStatus,
   hibernateBranch,
+  promoteBranch,
   queryHostEventsFromBranch,
   rollbackBranch,
   runBranchSQL,
@@ -432,6 +433,19 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           branch: body.branch,
           durationMs: result.rollbackMs,
           detail: `Rolled back ${body.branch} to ${result.pointId} (${result.rollbackMs} ms)`,
+        });
+        json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/promote") {
+        const body = JSON.parse(await readBody(req)) as { source: string; target?: string };
+        const result = await promoteBranch(client, store, body.source, body.target ?? "main");
+        emit({
+          type: "promote",
+          branch: result.targetName,
+          durationMs: result.promoteMs,
+          detail: `Promoted ${result.sourceName} -> ${result.targetName}${result.archivedOldAs ? ` (archived old as ${result.archivedOldAs})` : ""}`,
         });
         json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
         return;

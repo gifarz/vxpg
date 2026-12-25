@@ -190,17 +190,18 @@ func decodeHostedChunk(data []byte) []byte {
 }
 
 type verifiedEvent struct {
-	Seq          uint64  `json:"seq"`
-	ReceivedAt   string  `json:"receivedAt"`
-	CallerIP     string  `json:"callerIp"`
-	VerifiedID   string  `json:"verifiedMachineId"`
-	VerifiedName string  `json:"verifiedMachineName"`
-	Moment       string  `json:"moment"`
-	At           string  `json:"at,omitempty"`
-	DurationMs   float64 `json:"durationMs,omitempty"`
-	LSN          string  `json:"lsn,omitempty"`
-	Detail       string  `json:"detail,omitempty"`
-	Error        string  `json:"error,omitempty"`
+	Seq          uint64          `json:"seq"`
+	ReceivedAt   string          `json:"receivedAt"`
+	CallerIP     string          `json:"callerIp"`
+	VerifiedID   string          `json:"verifiedMachineId"`
+	VerifiedName string          `json:"verifiedMachineName"`
+	Moment       string          `json:"moment"`
+	At           string          `json:"at,omitempty"`
+	DurationMs   float64         `json:"durationMs,omitempty"`
+	LSN          string          `json:"lsn,omitempty"`
+	Detail       string          `json:"detail,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	ForkAudit    json.RawMessage `json:"forkAudit,omitempty"`
 }
 
 type hostState struct {
@@ -359,12 +360,13 @@ func main() {
 			return
 		}
 		var body struct {
-			Moment     string  `json:"moment"`
-			At         string  `json:"at"`
-			DurationMs float64 `json:"durationMs"`
-			LSN        string  `json:"lsn"`
-			Detail     string  `json:"detail"`
-			Error      string  `json:"error"`
+			Moment     string          `json:"moment"`
+			At         string          `json:"at"`
+			DurationMs float64         `json:"durationMs"`
+			LSN        string          `json:"lsn"`
+			Detail     string          `json:"detail"`
+			Error      string          `json:"error"`
+			ForkAudit  json.RawMessage `json:"forkAudit"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -385,6 +387,7 @@ func main() {
 			LSN:          body.LSN,
 			Detail:       body.Detail,
 			Error:        body.Error,
+			ForkAudit:    body.ForkAudit,
 		}
 		st.events = append(st.events, ev)
 		if len(st.events) > 500 {

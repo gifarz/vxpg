@@ -88,6 +88,12 @@ export async function runDemo(
     console.log(
       `Post-fork guest identity verified via WhoIs: guest.machineId=${forkSt.guest?.machineId} (distinct from parent ${main.machineId})`,
     );
+    if (forkSt.guest?.lastForkAudit) {
+      const a = forkSt.guest.lastForkAudit;
+      console.log(
+        `forkAudit: whoIsVerified=${a.whoIsVerified}, terminated=${a.terminatedBackends}, slotsDropped=${a.droppedReplicationSlots}, subsDisabled=${a.disabledSubscriptions}, inRecovery=${a.inRecovery}, writeProbeOk=${a.writeProbeOk}, postmasterStart=${a.postmasterStartTime}`,
+      );
+    }
     if (forkSt.guest?.lineageRows?.length) {
       console.log("Latest _vxpg_lineage rows inside fork:");
       for (const row of forkSt.guest.lineageRows.slice(0, 3)) {
