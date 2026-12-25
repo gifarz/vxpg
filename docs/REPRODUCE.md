@@ -16,6 +16,8 @@ npm run verify:evidence
 - Every Experiment A trial: `0` failed writer transactions, postmaster start continuity, distinct `WhoIs` machine ID, `forkAudit` health (`terminatedBackends >= 1`, `droppedReplicationSlots >= 1`, `disabledSubscriptions >= 1` when logical subscription proof is enabled, zero `auditErrors`), recomputed medians/ratios/min/max/maxCommit/maxGap.
 - Every Experiment B pair: recomputed warm/cold first-query medians, ratio of medians, median per-pair speedup, zero/lower warm shared disk reads, and recomputed repeat-query medians.
 - Experiment C symmetry: `queryVerifiedBranches.cow === branchCount` and `queryVerifiedBranches.independent === branchCount`, recomputed idle and post-query worker RAM deltas and savings percentages.
+- Experiment D (`twoPhaseCaptureAB`): recomputed single-phase vs two-phase `HOOK_BEFORE_CAPTURE` medians, `PrepareCapture` pre-flush median, hook reduction ratio & percentage, and `allTwoPhaseWithinHookBudget === true`.
+- Experiment E (`multiplexedTlsContinuity`): `>= 4` verified `sslmode=require` TLS sessions surviving both Hibernate→Wake (`phase=hibernated`) and zero-DSN Promote (`promotedFromMachineId !== promotedToMachineId`) with `0` dropped connections.
 - Byte-for-byte mirror equality between `docs/bench-results-virtax-0.1.20-l3.json` ↔ `site/bench-results.json` and `docs/proof-virtax-0.1.20.json` ↔ `site/proof-results.json`.
 
 ## 2. Live Cluster Setup
@@ -97,9 +99,14 @@ Experiment A automatically exercises:
 - A live logical replication publisher VM (`prove-pub`, `wal_level=logical`) + `CREATE SUBSCRIPTION vxpg_sub` verifying `forkAudit.disabledSubscriptions >= 1`, `pg_subscription.subenabled = false`, and upstream write isolation (`--skip-subscription` disables if needed)
 - An open uncommitted parent transaction (`BEGIN; UPDATE uncommitted_probe ...`) held across capture and committed post-fork, verifying uncommitted rows are invisible in the fork and `SELECT ... FOR UPDATE NOWAIT` succeeds with zero inherited locks
 
-## 5. Crash-Safe Reconciliation Check
+Experiments D and E automatically run right after Experiment C on the same warm database:
+- **Experiment D (`twoPhaseCaptureAB`):** updates 150,000 accounts before each capture across 3 alternating pairs comparing single-phase `HOOK_BEFORE_CAPTURE` (`twoPhase: false`) against two-phase `/vxpg.Guest/PrepareCapture` (`twoPhase: true`)
+- **Experiment E (`multiplexedTlsContinuity`):** opens 4 persistent `psql "...?sslmode=require"` processes against the multiplexed TLS proxy, hibernates `main` while all 4 stay open, wakes via concurrent queries, forks + promotes a new primary while all 4 stay open, and asserts 0 dropped connections
+
+## 5. Crash-Safe SQLite WAL Reconciliation & OS `SIGKILL` Tests
 
 ```bash
-node dist/cli.js reconcile          # dry-run: lists orphan VMs/Points, stale records, pending ops
+npm test -- test/crash-wal.test.ts  # spawns real worker processes, sends OS SIGKILL mid-fork & mid-promote, verifies WAL integrity & 0 leaks
+node dist/cli.js reconcile          # dry-run: lists orphan VMs/Points, stale records, SQLite WAL pending ops
 node dist/cli.js reconcile --apply  # safely removes orphans and resolves interrupted journals
 ```

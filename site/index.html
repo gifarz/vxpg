@@ -167,32 +167,32 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
     <section class="container metric-section reveal" aria-label="Verified benchmark highlights">
       <div class="grid-4">
         <div class="card card-hover">
-          <div class="heading-4 metric-val metric-accent">76 / 76</div>
-          <p class="caption-2 metric-label">Under load invariants passed across 3,164 commits (0 failed; backend, slot, subscription, and uncommitted txn isolation)</p>
+          <div class="heading-4 metric-val metric-accent">0 Drops · 4/4</div>
+          <p class="caption-2 metric-label">Open TLS 1.3 psql sessions survive Hibernate to Wake and zero DSN Promote with zero disconnects</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">2.83×</div>
-          <p class="caption-2 metric-label">Faster warm first query (2.79× ratio of medians) with zero shared disk reads across 6 alternating pairs</p>
+          <div class="heading-4 metric-val">15.58×</div>
+          <p class="caption-2 metric-label">Lower inside hook capture time (225 ms vs 3,506 ms) via two phase PrepareCapture on 150k dirty rows</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">86.3% / 47.4%</div>
-          <p class="caption-2 metric-label">Lower worker RAM across 12 branches (idle / after identical full table scan)</p>
+          <div class="heading-4 metric-val">76 / 76 · 3.98×</div>
+          <p class="caption-2 metric-label">Under load invariants passed (0 failed txns) and 3.98× faster warm first query (0 vs 6,246 disk reads)</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">31 / 31</div>
-          <p class="caption-2 metric-label">Unit tests passing in CI (20 TS, 11 Go) plus offline evidence verification</p>
+          <div class="heading-4 metric-val">39 / 39</div>
+          <p class="caption-2 metric-label">CI tests passing (29 TS incl. real OS SIGKILL SQLite WAL recovery, 10 Go protoc stubs) + evidence verifier</p>
         </div>
       </div>
     </section>
 
     <section class="container section section-sep reveal" id="demo-video">
       <div class="section-head">
-        <span class="caption-3 badge badge-accent">Live walkthrough · 2:54</span>
+        <span class="caption-3 badge badge-accent">Live walkthrough · 2:55</span>
         <h2 class="heading-2">Watch vxpg live on Virtax 0.1.20</h2>
         <p class="body-3 section-sub">Narrated 1080p engineering demo covering cluster doctor, copy on write fork with WhoIs and forkAudit cleanup, destructive diff and safety Point rollback, zero DSN promote, Wake on Connect, and offline evidence verification.</p>
       </div>
       <div class="card" style="padding:12px">
-        <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg 2 minute 54 second live Virtax 0.1.20 engineering demo">
+        <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg 2 minute 55 second live Virtax 0.1.20 engineering demo">
           <source src="vxpg-demo.mp4" type="video/mp4" />
           Your browser does not support embedded MP4 playback. <a class="doc-link" href="vxpg-demo.mp4">Download vxpg-demo.mp4</a>.
         </video>
@@ -216,8 +216,8 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
               <path d="M184 112c0 36-44 36-104 56"/>
             </svg>
           </span>
-          <h3 class="title-1" style="margin-bottom:8px">Guest Service lifecycle hooks</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Static Go binary running inside every Postgres microVM. Flushes WAL via <code class="ic">CHECKPOINT</code> before capture, terminates inherited parent backends, refreshes true post fork identity via <code class="ic">WhoIs</code>, and serves <code class="ic">Status</code>, <code class="ic">Query</code>, and <code class="ic">Metrics</code> over Unix socket.</p>
+          <h3 class="title-1" style="margin-bottom:8px">Guest Service hooks &amp; PrepareCapture</h3>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Static Go binary built from official <code class="ic">protoc</code> gRPC stubs. Pre flushes dirty buffers via <code class="ic">PrepareCapture</code> outside Virtax's 5s hook cap, runs full post fork <code class="ic">forkAudit</code> (WhoIs refresh, backend kill, slot drop, subscription disable), and serves <code class="ic">Status</code>, <code class="ic">Query</code>, and <code class="ic">Metrics</code>.</p>
         </article>
         <article class="card card-hover">
           <span class="icon-tile" aria-hidden="true">
@@ -247,8 +247,8 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
               <path d="M84 124l-36 36 36 36"/>
             </svg>
           </span>
-          <h3 class="title-1" style="margin-bottom:8px">Wake on Connect wire proxy</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Pure TypeScript PostgreSQL v3 proxy routes <code class="ic">psql .../branch</code> over <code class="ic">client.machine.tunnel</code>, handles <code class="ic">GSSENCRequest</code> and <code class="ic">SSLRequest</code>, coalesces concurrent wakes, and hibernates idle branches.</p>
+          <h3 class="title-1" style="margin-bottom:8px">Multiplexed TLS wire proxy</h3>
+          <p class="body-6" style="color:var(--ink-3);margin:0">PgBouncer style PostgreSQL v3 proxy terminates real TLS (<code class="ic">SSLRequest</code> to <code class="ic">'S'</code>), authenticates via SCRAM SHA 256, parks idle clients at <code class="ic">ReadyForQuery 'I'</code>, and drain gates Hibernate, Wake, and Promote with zero dropped TCP sessions.</p>
         </article>
       </div>
     </section>
@@ -311,19 +311,31 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
       <div class="card" style="margin-bottom:24px">
         <div class="grid-3">
           <div class="card-inner">
-            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">8 concurrent writers</div>
-            <div class="title-1" style="margin-bottom:8px">212.9 MiB DB · 76/76 pass</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">3,164 committed double entry transfers with 0 failures (max gap 1,660 ms) plus live proven backend termination, slot drop, logical subscription disable, and uncommitted txn isolation. Median fork 12,142 ms vs 31,569 ms for <code class="ic">pg_dump</code> and <code class="ic">pg_restore</code> (3.03× median per trial, 2.60× ratio of medians, range 1.53× to 3.42×).</p>
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">8 concurrent writers · 212.7 MiB</div>
+            <div class="title-1" style="margin-bottom:8px">76/76 pass · 3.70× faster</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">968 committed double entry transfers with 0 failures (max gap 2,080 ms) plus live proven backend termination, slot drop, logical subscription disable, and uncommitted txn isolation. Median fork 7,845 ms vs 43,811 ms for <code class="ic">pg_dump</code> and <code class="ic">pg_restore</code> (3.70× median per trial, 5.58× ratio of medians, range 1.99× to 10.27×).</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Warm shared buffers</div>
-            <div class="title-1" style="margin-bottom:8px">0 vs 6,255 disk reads</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Across 6 alternating pairs, warm forks answered first queries in 2,530.52 ms vs 7,053.34 ms cold (2.83× median per pair, 2.79× ratio of medians, 20,044 cache hits). Cold wins repeat queries (31.35 ms vs 64.61 ms warm); the gain is first query only.</p>
+            <div class="title-1" style="margin-bottom:8px">0 vs 6,246 disk reads · 3.98×</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Across 6 alternating pairs, warm forks answered first queries in 1,997.10 ms vs 7,969.52 ms cold (3.98× median per pair, 3.99× ratio of medians, 20,024 cache hits). Cold wins repeat queries (39.63 ms vs 57.88 ms warm); the gain is first query only.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">12 branches · symmetric scan</div>
-            <div class="title-1" style="margin-bottom:8px">86.3% idle · 47.4% post query</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Idle CoW forks added 265.03 MiB vs 1,934.96 MiB. After all 12 branches on both sides ran the identical full table scan, CoW added 1,344.76 MiB vs 2,554.48 MiB (47.4% lower RAM).</p>
+            <div class="title-1" style="margin-bottom:8px">85.4% idle · 51.8% post query</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Idle CoW forks added 284.95 MiB vs 1,950.25 MiB. After all 12 branches on both sides ran the identical full table scan, CoW added 1,332.62 MiB vs 2,765.53 MiB (51.8% lower RAM).</p>
+          </div>
+        </div>
+        <div class="grid-2" style="margin-top:16px">
+          <div class="card-inner">
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Two phase PrepareCapture A/B · 150k dirty rows</div>
+            <div class="title-1" style="margin-bottom:8px">225 ms vs 3,506 ms hook (15.58×)</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Single phase saturated the 3,500 ms hook budget on every trial (3,502 to 3,522 ms). Pre flushing dirty buffers via <code class="ic">/vxpg.Guest/PrepareCapture</code> outside the 5s cap slashed <code class="ic">HOOK_BEFORE_CAPTURE</code> by 93.6% (51 to 778 ms).</p>
+          </div>
+          <div class="card-inner">
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Multiplexed TLS continuity · 4 psql clients</div>
+            <div class="title-1" style="margin-bottom:8px">4/4 survived · 0 dropped sessions</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Four persistent <code class="ic">sslmode=require</code> sessions stayed open across Hibernate (8,172 ms) to Wake (5,686 ms) and zero DSN Promote (4,226 ms, 97 ms first query on new primary) with zero disconnects.</p>
           </div>
         </div>
       </div>
@@ -332,37 +344,37 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
           <div class="bench-row">
             <span class="body-5">Cold OCI Postgres boot</span>
             <div class="bench-track"><div class="bench-fill" style="width:100%"></div></div>
-            <span class="bench-ms body-4">11,200 ms</span>
+            <span class="bench-ms body-4">12,027 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Warm pinned template</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:13.2%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,479 ms</span>
-          </div>
-          <div class="bench-row">
-            <span class="body-5">Hibernate (CHECKPOINT)</span>
-            <div class="bench-track"><div class="bench-fill" style="width:12.0%"></div></div>
-            <span class="bench-ms body-4">1,347 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:13.8%"></div></div>
+            <span class="bench-ms body-4 metric-accent">1,664 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Idle template branch fork</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:11.9%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,333 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:13.8%"></div></div>
+            <span class="bench-ms body-4 metric-accent">1,661 ms</span>
           </div>
           <div class="bench-row">
-            <span class="body-5">Wake on Connect (psql)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:10.8%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,215 ms</span>
+            <span class="body-5">Wake on Connect (TLS psql)</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:13.6%"></div></div>
+            <span class="bench-ms body-4 metric-accent">1,633 ms</span>
+          </div>
+          <div class="bench-row">
+            <span class="body-5">Hibernate (CHECKPOINT)</span>
+            <div class="bench-track"><div class="bench-fill" style="width:12.5%"></div></div>
+            <span class="bench-ms body-4">1,500 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Wake (API to running)</span>
-            <div class="bench-track"><div class="bench-fill" style="width:10.6%"></div></div>
-            <span class="bench-ms body-4">1,186 ms</span>
+            <div class="bench-track"><div class="bench-fill" style="width:11.1%"></div></div>
+            <span class="bench-ms body-4">1,338 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Point capture (CHECKPOINT)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:9.4%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,057 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:8.3%"></div></div>
+            <span class="bench-ms body-4 metric-accent">1,001 ms</span>
           </div>
         </div>
       </div>
@@ -398,23 +410,23 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
         </details>
         <details class="faq-item">
           <summary class="title-2">What happens if CHECKPOINT exceeds the 5 second hook timeout?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">The guest service enforces a 3.5 second internal context budget to finish inside Virtax init limits. On write heavy workloads with large dirty buffers, Virtax proceeds with the capture even if the hook times out. Machines resumed from a Point retain RAM and disk together; cold disk boots rely on standard PostgreSQL WAL recovery.</p>
+          <p class="faq-body body-6">By default vxpg runs a two phase capture: it calls <code class="ic">/vxpg.Guest/PrepareCapture</code> over <code class="ic">client.machine.service</code> outside Virtax's 5s hook cap to flush bulk dirty pages first, then <code class="ic">HOOK_BEFORE_CAPTURE</code> only flushes tiny delta WAL (225 ms vs 3,506 ms on 150k dirty rows, 15.58× lower). Single phase remains as fallback.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">Does vxpg work on a single server Virtax cluster?<span class="faq-plus">+</span></summary>
           <p class="faq-body body-6">Yes. All published tests and benchmarks ran on a single node cluster (control, worker, and ingress on one Ubuntu host). Multi node clusters gain Point pinning across workers automatically.</p>
         </details>
         <details class="faq-item">
-          <summary class="title-2">Why do the Go services use a manual protobuf wire codec?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">Virtax currently ships official SDKs for TypeScript and Rust, not Go. Using a focused wire codec keeps both images as zero dependency scratch containers with no protoc toolchain. Both codecs are covered by Go unit tests in CI, including unknown fixed width fields and empty HostedChunk framing.</p>
+          <summary class="title-2">How are the Go services wired to Virtax gRPC?<span class="faq-plus">+</span></summary>
+          <p class="faq-body body-6">Both <code class="ic">vxpg-guest</code> and <code class="ic">vxpg-host</code> compile against official <code class="ic">protoc</code> generated Go gRPC stubs from <code class="ic">proto/</code> (<code class="ic">initpb</code>, <code class="ic">hostedpb</code>, <code class="ic">vxpgpb</code>) with zero hand rolled protobuf wire bytes, verified by 10 Go tests in CI.</p>
         </details>
         <details class="faq-item">
-          <summary class="title-2">What happens when five clients connect to a hibernated branch at once?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">The proxy coalesces concurrent connections behind a single flight wake promise. Exactly one wake call reaches Virtax, and all five connections wait cleanly before attaching tunnels. This invariant is verified in <code class="ic">test/proxy.test.ts</code>.</p>
+          <summary class="title-2">Do open psql connections survive Hibernate and Promote?<span class="faq-plus">+</span></summary>
+          <p class="faq-body body-6">Yes. The multiplexed proxy terminates TLS (<code class="ic">sslmode=require</code>), authenticates with SCRAM SHA 256, parks idle clients at SQL transaction boundaries (<code class="ic">ReadyForQuery 'I'</code>), and drain gates Hibernate and Promote. Experiment E proved 4 of 4 persistent TLS sessions survive both transitions with 0 dropped connections.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">Is vxpg hardened for multi tenant production yet?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">Not yet. It is built for developer evaluation and the hackathon. Branches default to password <code class="ic">vxpg</code>, localhost proxy connections run plaintext, and the local dashboard API has no authentication. Read the full security boundaries in Docs before exposing anything publicly.</p>
+          <p class="faq-body body-6">Not yet. It is built for developer evaluation and the hackathon. Branches default to password <code class="ic">vxpg</code>, localhost TLS uses an auto generated self signed certificate, and the local dashboard API has no authentication. Read the full security boundaries in Docs before exposing anything publicly.</p>
         </details>
       </div>
     </section>

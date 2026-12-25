@@ -190,8 +190,46 @@ function verifyProof(path) {
     assert(d.cowAddedMiB < d.independentAddedMiB, `${path}: CoW post-query memory must be lower than independent`);
   }
 
+  // 4. Two-phase PrepareCapture A/B verification (Experiment D)
+  assert(Boolean(data.twoPhaseCaptureAB), `${path}: missing twoPhaseCaptureAB (Experiment D)`);
+  if (data.twoPhaseCaptureAB) {
+    const ab = data.twoPhaseCaptureAB;
+    assert(Array.isArray(ab.pairs) && ab.pairs.length >= 3, `${path}: expected >= 3 twoPhaseCaptureAB pairs`);
+    const expSingleHook = Math.round(median(ab.pairs.map((p) => p.singlePhaseHookMs)));
+    const expTwoHook = Math.round(median(ab.pairs.map((p) => p.twoPhaseHookMs)));
+    const expPrep = Math.round(median(ab.pairs.map((p) => p.twoPhasePrepareMs)));
+    const expSingleCap = Math.round(median(ab.pairs.map((p) => p.singlePhaseCaptureMs)));
+    const expTwoCap = Math.round(median(ab.pairs.map((p) => p.twoPhaseCaptureMs)));
+    const expRatio = round(expSingleHook / Math.max(1, expTwoHook), 2);
+    const expPct = round((1 - expTwoHook / Math.max(1, expSingleHook)) * 100, 1);
+    assert(ab.medianSinglePhaseHookMs === expSingleHook, `${path}: medianSinglePhaseHookMs mismatch`);
+    assert(ab.medianTwoPhaseHookMs === expTwoHook, `${path}: medianTwoPhaseHookMs mismatch`);
+    assert(ab.medianTwoPhasePrepareMs === expPrep, `${path}: medianTwoPhasePrepareMs mismatch`);
+    assert(ab.medianSinglePhaseCaptureMs === expSingleCap, `${path}: medianSinglePhaseCaptureMs mismatch`);
+    assert(ab.medianTwoPhaseCaptureMs === expTwoCap, `${path}: medianTwoPhaseCaptureMs mismatch`);
+    assert(ab.hookReductionRatio === expRatio, `${path}: hookReductionRatio mismatch`);
+    assert(ab.hookReductionPct === expPct, `${path}: hookReductionPct mismatch`);
+    assert(ab.allTwoPhaseWithinHookBudget === true, `${path}: two-phase hook exceeded 5s budget`);
+    assert(ab.medianTwoPhaseHookMs < ab.medianSinglePhaseHookMs, `${path}: expected two-phase hook < single-phase hook`);
+  }
+
+  // 5. Multiplexed TLS continuity across Hibernate/Wake & Promote (Experiment E)
+  assert(Boolean(data.multiplexedTlsContinuity), `${path}: missing multiplexedTlsContinuity (Experiment E)`);
+  if (data.multiplexedTlsContinuity) {
+    const e = data.multiplexedTlsContinuity;
+    assert(e.clientCount >= 4, `${path}: expected >= 4 persistent TLS clients`);
+    assert(e.tlsSessionsVerified >= e.clientCount, `${path}: tlsSessionsVerified < clientCount`);
+    assert(e.beforeHibernateAllOk === true, `${path}: beforeHibernateAllOk failed`);
+    assert(e.hibernatedPhaseObserved === "hibernated", `${path}: expected hibernated phase`);
+    assert(e.afterWakeAllOk === true, `${path}: afterWakeAllOk failed`);
+    assert(e.afterPromoteAllOk === true, `${path}: afterPromoteAllOk failed`);
+    assert(e.promotedFromMachineId !== e.promotedToMachineId, `${path}: promote must switch machineId`);
+    assert(e.droppedConnections === 0, `${path}: expected 0 dropped connections`);
+    assert(e.allSessionsSurvived === true, `${path}: allSessionsSurvived must be true`);
+  }
+
   console.log(
-    `[OK]   ${path} (${totalPassed}/${totalChecks} invariants, ${cwf.medianSpeedupVsDumpRestore}x median / ${cwf.ratioOfMedians}x ratio-of-medians vs pg_dump/restore, ${wsb.medianFirstQuerySpeedup}x median / ${wsbRatioOfMedians}x ratio warm first query, repeat ${warmRepeatMed}ms warm vs ${coldRepeatMed}ms cold, ${data.cowMemoryDensity.idleMemorySavingsPct}% idle / ${data.cowMemoryDensity.memorySavingsPct}% post-query RAM saved, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (${totalPassed}/${totalChecks} invariants, ${cwf.medianSpeedupVsDumpRestore}x median / ${cwf.ratioOfMedians}x ratio vs pg_dump/restore, ${wsb.medianFirstQuerySpeedup}x warm first query, repeat ${warmRepeatMed}ms warm vs ${coldRepeatMed}ms cold, ${data.cowMemoryDensity.idleMemorySavingsPct}% idle / ${data.cowMemoryDensity.memorySavingsPct}% post-query RAM saved, PrepareCapture ${data.twoPhaseCaptureAB.medianTwoPhaseHookMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseHookMs}ms (${data.twoPhaseCaptureAB.hookReductionRatio}x), TLS ${data.multiplexedTlsContinuity.clientCount}/${data.multiplexedTlsContinuity.clientCount} survived hibernate+promote with 0 drops, sha256=${sha256(raw)})`,
   );
   return raw;
 }
