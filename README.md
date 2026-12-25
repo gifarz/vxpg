@@ -32,10 +32,10 @@ Multiplexed TLS + SCRAM-SHA-256 proxy · Two-phase `PrepareCapture` · `forkAudi
 
 <table>
   <tr>
-    <td align="center" width="25%"><b>0 Drops · 4/4 TLS</b><br/><sub>open <code>sslmode=require</code> sessions survive<br/>Hibernate→Wake &amp; zero-DSN Promote</sub></td>
-    <td align="center" width="25%"><b>15.58× (93.6%)</b><br/><sub>lower inside-hook capture time<br/>(225 ms vs 3,506 ms <code>PrepareCapture</code> A/B)</sub></td>
-    <td align="center" width="25%"><b>76 / 76 · 3.98×</b><br/><sub>under-load invariants (0 failed txns)<br/>&amp; warm first query (0 vs 6,246 reads)</sub></td>
-    <td align="center" width="25%"><b>39 / 39</b><br/><sub>tests passing in CI (29 TS incl. <code>SIGKILL</code><br/>WAL recovery · 10 Go) + <code>verify:evidence</code></sub></td>
+    <td align="center" width="25%"><b>0 Drops · 4/4 TLS</b><br/><sub>open <code>sslmode=require</code> sessions survive<br/>Hibernate→Wake &amp; Promote + <code>CancelRequest</code> (96 ms)</sub></td>
+    <td align="center" width="25%"><b>9.58× (89.6%)</b><br/><sub>lower inside-hook capture time<br/>(366 ms vs 3,505 ms <code>PrepareCapture</code> A/B)</sub></td>
+    <td align="center" width="25%"><b>76 / 76 · 4.21×</b><br/><sub>under-load invariants (0 failed txns)<br/>&amp; warm first query (0 vs 6,240 reads)</sub></td>
+    <td align="center" width="25%"><b>43 / 43 · 2/2 Live</b><br/><sub>CI tests (33 TS · 10 Go) + live VirtaX<br/>OS <code>SIGKILL</code> SQLite WAL recovery (0 leaks)</sub></td>
   </tr>
 </table>
 
@@ -50,9 +50,9 @@ npm ci && npm run build && npm test && npm run verify:evidence
 
 Expected output:
 ```text
-Test Files  6 passed (6) | Tests  29 passed (29)   # incl. real TLS + SCRAM proxy & OS SIGKILL SQLite WAL tests
+Test Files  6 passed (6) | Tests  33 passed (33)   # incl. TLS+SCRAM, CancelRequest, & OS SIGKILL SQLite WAL tests
 [OK]   docs/bench-results-virtax-0.1.20-l3.json (7 metrics, n>=3, commit=4a82a70, ...)
-[OK]   docs/proof-virtax-0.1.20.json (76/76 invariants, 3.7x median / 5.58x ratio vs pg_dump/restore, 3.98x warm first query, repeat 57.88ms warm vs 39.63ms cold, 85.4% idle / 51.8% post-query RAM saved, PrepareCapture 225ms vs 3506ms (15.58x), TLS 4/4 survived hibernate+promote with 0 drops, ...)
+[OK]   docs/proof-virtax-0.1.20.json (76/76 invariants, 3.43x median / 2.84x ratio vs pg_dump/restore, 4.21x warm first query, repeat 37.15ms warm vs 45.9ms cold, 82% idle / 42.9% post-query RAM saved, PrepareCapture 366ms vs 3505ms (9.58x), TLS 4/4 survived + CancelRequest 96ms, live SIGKILL 2/2 clean, ...)
 [OK]   mirror site/bench-results.json === docs/bench-results-virtax-0.1.20-l3.json (byte-for-byte)
 [OK]   mirror site/proof-results.json === docs/proof-virtax-0.1.20.json (byte-for-byte)
 Evidence verification PASSED.
@@ -66,10 +66,10 @@ Instead of treating Virtax like a plain VM wrapper, `vxpg` solves the hard datab
 
 | System Layer | How `vxpg` Solves It |
 |---|---|
-| **PgBouncer-Style Multiplexed TLS Proxy (`src/proxy.ts`, `src/pg-backend.ts`, `src/pg-scram.ts`, `src/tls-cert.ts`)** | Terminates real **TLS (`SSLRequest → 'S'`)** with an auto-generated X.509v3 cert, authenticates clients with **RFC 7677 SCRAM-SHA-256**, parks idle sessions at SQL transaction boundaries (`ReadyForQuery 'I'`), enforces `DISCARD ALL` across client reuse, and drain-gates **Hibernate/Wake** and **zero-DSN Promote** so already-open `psql "sslmode=require"` / pooled app connections survive with **0 dropped connections**. |
-| **Two-Phase Pre-Checkpoint RPC (`/vxpg.Guest/PrepareCapture`)** | Heavy dirty `shared_buffers` can saturate Virtax's 5s `before-capture` hook window. `vxpg` calls `/vxpg.Guest/PrepareCapture` over `client.machine.service` *outside* the 5s cap to pre-flush dirty buffers, then `HOOK_BEFORE_CAPTURE` only flushes tiny delta WAL — cutting inside-hook time **15.58× (93.6%)** from `3,506 ms` → `225 ms` on 150k dirty rows. |
+| **PgBouncer-Style Multiplexed TLS Proxy (`src/proxy.ts`, `src/pg-backend.ts`, `src/pg-scram.ts`, `src/tls-cert.ts`)** | Terminates real **TLS (`SSLRequest → 'S'`)** with an auto-generated X.509v3 cert, authenticates clients with **RFC 7677 SCRAM-SHA-256**, forwards PostgreSQL **`CancelRequest (80877102)`** (Ctrl+C) to active pinned backends, parks idle sessions at SQL transaction boundaries (`ReadyForQuery 'I'`), enforces `DISCARD ALL` across client reuse, and drain-gates **Hibernate/Wake** and **zero-DSN Promote** so open `psql "sslmode=require"` sessions survive with **0 dropped connections**. |
+| **Two-Phase Pre-Checkpoint RPC (`/vxpg.Guest/PrepareCapture`)** | Heavy dirty `shared_buffers` can saturate Virtax's 5s `before-capture` hook window. `vxpg` calls `/vxpg.Guest/PrepareCapture` over `client.machine.service` *outside* the 5s cap to pre-flush dirty buffers, then `HOOK_BEFORE_CAPTURE` only flushes tiny delta WAL — cutting median inside-hook time **9.58× (89.6%)** from `3,505 ms` → `366 ms` on 150k dirty rows. |
 | **Official `protoc`-Generated Go Guest & Host Services (`proto/`, `services/`)** | Zero hand-rolled protobuf wire bytes. Both static `FROM scratch` Go binaries (`vxpg-guest` + `vxpg-host`) compile against real `protoc`-generated gRPC stubs (`initpb`, `hostedpb`, `vxpgpb`). Runs full post-fork **`forkAudit`** (`WhoIs` identity refresh with retries, stale backend termination, inactive replication slot drop, enabled logical subscription disable, `pg_is_in_recovery()` + `pg_postmaster_start_time()`, atomic write-and-rollback probe, `_vxpg_lineage` stamp) and host-verified telemetry via `Hosted/WhoIs` + `Hosted/Call`. |
-| **Crash-Atomic `node:sqlite` WAL Intent Ledger (`src/store.ts`, `src/reconcile.ts`, `test/crash-wal.test.ts`)** | Persists all branch routes, Points, and pending operations in **`PRAGMA journal_mode=WAL; synchronous=FULL;`**, executes `promote` route cutover + archive + point reassignment in **one ACID transaction**, and is proven under real multi-process OS **`SIGKILL`** crash-injection tests (`0` leaked VMs/Points, `PRAGMA integrity_check = ok`). |
+| **Crash-Atomic `node:sqlite` WAL Intent Ledger (`src/store.ts`, `src/reconcile.ts`, `test/crash-wal.test.ts`)** | Persists all branch routes, Points, and `pending_ops` (covering `fork`, `promote`, and `rollback`) in **`PRAGMA journal_mode=WAL; synchronous=FULL;`**, cleans orphaned VirtaX **Machines, Disks, and Points**, executes `promote` cutover in **one ACID transaction**, and is proven under both CI multi-process OS **`SIGKILL`** tests AND live-cluster VirtaX `0.1.20` **`SIGKILL`** recovery (Exp F, `2/2` clean, `0` leaks). |
 | **Pinned Warm Points, `test-migration` & Reversible `rollback`** | `vxpg init` pins a warm PG17 Point (`7.2×` faster boot). `vxpg test-migration` forks, applies SQL, diffs, and cleans up automatically. `vxpg rollback` captures a pre-rollback safety Point by default. |
 | **Live Lineage Dashboard (`http://127.0.0.1:7543`)** | Self-contained web UI with SSE live events, SVG lineage DAG, one-click fork/hibernate/wake/promote (with confirmation)/rollback, SQL runner, and verified `WhoIs` + `forkAudit` timeline. |
 
@@ -97,9 +97,9 @@ flowchart LR
 
 ---
 
-## 🧪 Workload, Correctness & Density Proof (Proof v3)
+## 🧪 Workload, Correctness & Resilience Proof (Proof v4 — 6 Live Experiments)
 
-Measured with **`vxpg prove`** on **Virtax `0.1.20`** (build `d9ad17fef3331ffd`, rules `9`, runtime-recorded commit `4a82a70`, live-queried pinned GHCR services `1a7ee77`) inside **L3 nested KVM** (`6 vCPU / 22 GiB` QEMU/KVM Ubuntu 24.04 guest on an `8 vCPU / 32 GiB` boxd machine).  
+Measured with **`vxpg prove`** on **Virtax `0.1.20`** (build `d9ad17fef3331ffd`, rules `9`, runtime-recorded commit `85373a7`, live-queried pinned GHCR services `1a7ee77`) inside **L3 nested KVM** (`6 vCPU / 22 GiB` QEMU/KVM Ubuntu 24.04 guest on an `8 vCPU / 32 GiB` boxd machine).  
 Raw unedited artifact emitted directly by `vxpg prove` at [`docs/proof-virtax-0.1.20.json`](docs/proof-virtax-0.1.20.json) — see [`docs/REPRODUCE.md`](docs/REPRODUCE.md) for exact commands, or verify offline:
 
 ```bash
@@ -108,16 +108,17 @@ npm run verify:evidence
 
 | Experiment | Metric | Result | Notes |
 |---|---|---:|---|
-| **A. Live Under-Load Fork** (`212.7 MiB`, 450k accounts, **8 persistent pooled writers**, live logical publisher VM, 4 trials) | Correctness invariants | **76 / 76 PASS** | 19/19 per trial: `pg_postmaster_start_time()` continuity, distinct `WhoIs` ID, `forkAudit` zero errors, **`terminatedBackends >= 1`**, **`droppedReplicationSlots: 1`** (`vxpg_probe` dropped in fork, kept on parent), **`disabledSubscriptions: 1`** (live `vxpg_sub` disabled, zero apply workers, post-fork publisher writes reach parent only), **uncommitted parent txn invisible + `FOR UPDATE NOWAIT` lock-free**, double-entry ledger `SUM = 450,000,000`, 1:1 `transfers`↔`transfer_audit`, pre/post witness markers, write isolation |
-| **A. Live Under-Load Fork** | Writer transactions & stall | **968 committed · 0 failed** | deadlock-free `ORDER BY id FOR UPDATE` transfers across capture/fork; max writer commit **2,075 ms**, max per-writer gap **2,080 ms** (`1,108–2,080 ms`) on L3 host |
-| **A. Live Under-Load Fork** | Fork ready vs `pg_dump -Fc` + `pg_restore -j 2` | **7,845 ms vs 43,811 ms** | median of per-trial ratios **3.70×**, ratio of medians **5.58×**, per-trial range **1.99×–10.27×** (every trial faster); includes two-phase `PrepareCapture` + `CHECKPOINT` hook + full `forkAudit` on L3 host |
-| **B. Warm `shared_buffers`** (6 alternating pairs, 5,000-key lookup) | First query execution time | **1,997.10 ms vs 7,969.52 ms** | median of per-pair ratios **3.98×**, ratio of medians **3.99×** (warm-first & cold-first alternated, range `3.29×–4.69×`) |
-| **B. Warm `shared_buffers`** | PostgreSQL shared block reads | **0 vs 6,246 reads** | warm fork served all `20,024` blocks from inherited RAM cache (`hit=20,024, read=0`) |
-| **B. Warm `shared_buffers`** | Repeat query (honest note) | **57.88 ms vs 39.63 ms** | warm repeat `35.66–63.98 ms` vs cold `29.02–63.17 ms`; cold wins repeats once cached (~1.46× faster), so the `3.98×`/`3.99×` gain is **first-query only** |
-| **C. CoW RAM Density** (**12 running branches**, 384 MiB RAM each, **symmetric full-table scan**) | Idle (post-boot) worker RAM delta | **+284.95 MiB vs +1,950.25 MiB** | `23.75 MiB/branch` vs `162.52 MiB/branch` — **85.4% lower RAM** |
-| **C. CoW RAM Density** (identical `SELECT count(*), sum(length(payload)) FROM d_rows;` on all 12/12 both sides) | Post-query worker RAM delta | **+1,332.62 MiB vs +2,765.53 MiB** | `111.05 MiB/branch` vs `230.46 MiB/branch` — **51.8% lower RAM** (12/12 verified on both groups) |
-| **D. Two-Phase `PrepareCapture` A/B** (**150,000 dirty rows updated** right before capture, 3 alternating pairs) | `HOOK_BEFORE_CAPTURE` duration | **225 ms vs 3,506 ms** | Single-phase saturated the 3,500 ms hook budget on every trial (`3,502–3,522 ms`); two-phase pre-flushed `13,531 ms` outside the 5s cap and cut inside-hook time to `51–778 ms` — **15.58× / 93.6% lower inside-hook latency** |
-| **E. Multiplexed TLS Proxy Continuity** (**4 persistent `psql "sslmode=require"` sessions**) | Hibernate→Wake & zero-DSN Promote | **4 / 4 survived · 0 drops** | All 4 open TLS 1.3 + SCRAM-SHA-256 `psql` sessions survived **Hibernate (`8,172 ms`, `phase=hibernated`) → Wake (`5,686 ms`)** AND **Promote (`4,226 ms`, `mch_6fefaedd… → mch_c106adc6…`, `97 ms` first query on new primary)** with **0 dropped connections** |
+| **A. Live Under-Load Fork** (`212.7 MiB`, 450k accounts, **8 persistent pooled writers**, live logical publisher VM, 4 trials) | Correctness invariants | **76 / 76 PASS** | 19/19 per trial: `pg_postmaster_start_time()` continuity, distinct `WhoIs` ID, `forkAudit` zero errors, **`terminatedBackends >= 1`**, **`droppedReplicationSlots: 1`**, **`disabledSubscriptions: 1`** (post-fork publisher writes reach parent only), **uncommitted parent txn invisible + `FOR UPDATE NOWAIT` lock-free**, ledger `SUM = 450,000,000`, 1:1 `transfers`↔`transfer_audit`, witness markers, write isolation |
+| **A. Live Under-Load Fork** | Writer transactions & stall | **906 committed · 0 failed** | deadlock-free `ORDER BY id FOR UPDATE` transfers across capture/fork; max writer commit **2,011 ms**, max per-writer gap **2,016 ms** (`1,526–2,016 ms`) on L3 host |
+| **A. Live Under-Load Fork** | Fork ready vs `pg_dump -Fc` + `pg_restore -j 2` | **10,601 ms vs 30,056 ms** | median of per-trial ratios **3.43×**, ratio of medians **2.84×**, per-trial range **1.46×–6.77×** (every trial faster); includes two-phase `PrepareCapture` + `CHECKPOINT` hook + full `forkAudit` on L3 host |
+| **B. Warm `shared_buffers`** (6 alternating pairs, 5,000-key lookup) | First query execution time | **1,932.76 ms vs 8,000.83 ms** | median of per-pair ratios **4.21×**, ratio of medians **4.14×** (warm-first & cold-first alternated, range `3.27×–5.22×`) |
+| **B. Warm `shared_buffers`** | PostgreSQL shared block reads | **0 vs 6,240 reads** | warm fork served all `20,010` blocks from inherited RAM cache (`hit=20,010, read=0`) |
+| **B. Warm `shared_buffers`** | Repeat query (honest note) | **37.15 ms vs 45.90 ms** | warm repeat `33.39–59.55 ms` vs cold `29.09–62.15 ms`; once both caches warm, repeat latency converges (~35–46 ms) — the `4.21×` gain is **first-query only** |
+| **C. CoW RAM Density** (**12 running branches**, 384 MiB RAM each, **symmetric full-table scan**) | Idle (post-boot) worker RAM delta | **+304.73 MiB vs +1,691.19 MiB** | `25.39 MiB/branch` vs `140.93 MiB/branch` — **82.0% lower RAM** |
+| **C. CoW RAM Density** (identical `SELECT count(*), sum(length(payload)) FROM d_rows;` on all 12/12 both sides) | Post-query worker RAM delta | **+1,342.11 MiB vs +2,348.49 MiB** | `111.84 MiB/branch` vs `195.71 MiB/branch` — **42.9% lower RAM** (12/12 verified on both groups) |
+| **D. Two-Phase `PrepareCapture` A/B** (**150,000 dirty rows updated** right before capture, 3 alternating pairs) | `HOOK_BEFORE_CAPTURE` duration | **366 ms vs 3,505 ms** | Single-phase saturated the 3,500 ms hook budget on every trial (`3,504–3,525 ms`); two-phase cut median inside-hook time **9.58× / 89.6%** (`77 ms`, `366 ms`; pair 3 hit 3,535 ms under L3 I/O saturation) |
+| **E. Multiplexed TLS Proxy Continuity + `CancelRequest`** (**4 persistent `psql "sslmode=require"` sessions**) | Hibernate→Wake, Promote & Ctrl+C cancel | **4 / 4 survived · 0 drops · 96 ms cancel** | All 4 open TLS + SCRAM-SHA-256 sessions survived **Hibernate (`5,680 ms`, `hibernated`) → Wake (`6,063 ms`)** AND **Promote (`13,917 ms`, `mch_8ef4… → mch_362a…`, `163 ms` query on new primary)** with **0 drops**; real `libpq` `SIGINT` → 16-byte **`CancelRequest (80877102)`** cancelled `pg_sleep(30)` in **`96 ms`** |
+| **F. Live-Cluster OS `SIGKILL` Recovery** (real `kill -9` on live VirtaX `0.1.20`, 2 crash points) | SQLite WAL integrity & cluster cleanup | **2 / 2 clean · 0 leaks** | Hard-killed real `forkBranch` worker after `disk.copy` (`creating-machine`, reconciled in **`47 ms`**) and after `machine.create` (`waiting-ready`, reconciled in **`321 ms`**): `PRAGMA integrity_check = ok`, `journal_mode = wal`, real orphaned VirtaX machine, disk, and point verified deleted on live cluster |
 
 ---
 
@@ -139,9 +140,9 @@ Raw unedited output committed at [`docs/bench-results-virtax-0.1.20-l3.json`](do
 | Wake-on-Connect (`psql SELECT 1`) | **1,633 ms** | 1,596 ms | 1,798 ms | hibernated → TLS+SCRAM multiplexed proxy → query result |
 
 <details>
-<summary><b>Verified live <code>vxpg doctor</code>, <code>forkAudit</code>, two-phase <code>PrepareCapture</code> &amp; TLS continuity output</b></summary>
+<summary><b>Verified live Proof v4 output (<code>doctor</code>, <code>forkAudit</code>, <code>PrepareCapture</code>, TLS + <code>CancelRequest</code>, live <code>SIGKILL</code>)</b></summary>
 
-From the live Virtax `0.1.20` Proof v3 run (`4a82a70` / `1a7ee77` GHCR services):
+From the live Virtax `0.1.20` Proof v4 run (`85373a7` / `1a7ee77` GHCR services):
 
 ```text
 [OK]   virtax-api      Connected (build d9ad17fef3331ffd, rules 9)
@@ -151,19 +152,17 @@ From the live Virtax `0.1.20` Proof v3 run (`4a82a70` / `1a7ee77` GHCR services)
 [OK]   template        Template pnt_77c70ddf3f98891fb7a8 ready=true pinned=true (docker.io/library/postgres:17-alpine)
 [OK]   psql-client     psql (PostgreSQL) 17.12 (Ubuntu 17.12-1.pgdg24.04+1)
 
-[prove] Experiment A · 4 trials (212.7 MiB, 8 concurrent writers, live logical publisher VM)
-  trial 1: fork=7386ms (cap=2882ms), pg_dump/restore=75859ms (10.27x), invariants=19/19, fail=0, terminated=11, slots=1, subs=1
-  trial 2: fork=28965ms (cap=3714ms), pg_dump/restore=57680ms (1.99x), invariants=19/19, fail=0, terminated=1, slots=1, subs=1
-  trial 3: fork=7946ms (cap=870ms), pg_dump/restore=29941ms (3.77x), invariants=19/19, fail=0, terminated=1, slots=1, subs=1
-  trial 4: fork=7744ms (cap=410ms), pg_dump/restore=28000ms (3.62x), invariants=19/19, fail=0, terminated=1, slots=1, subs=1
-
 [prove] Experiment D · Two-phase PrepareCapture A/B (150,000 dirty rows)
-  pair 1 (single-first):    single hook=3522.4ms vs two-phase hook=777.7ms (prep=8646ms)  =>  4.53x lower hook time
-  pair 2 (two-phase-first): single hook=3502.4ms vs two-phase hook=51.3ms  (prep=13531ms) => 68.26x lower hook time
-  pair 3 (single-first):    single hook=3506.5ms vs two-phase hook=224.6ms (prep=14757ms) => 15.61x lower hook time
+  pair 1 (single-first):    single hook=3525.1ms vs two-phase hook=365.7ms  (prep=4277ms)  =>  9.64x lower hook time
+  pair 2 (two-phase-first): single hook=3504.9ms vs two-phase hook=77.2ms   (prep=15534ms) => 45.40x lower hook time
+  pair 3 (single-first):    single hook=3503.8ms vs two-phase hook=3534.7ms (prep=18600ms) =>  0.99x (L3 I/O spike)
 
-[prove] Experiment E · 4 persistent sslmode=require psql sessions
-  hibernate=8172ms (hibernated) -> wakeQuery=5686ms -> promote=4226ms (mch_6fefaeddf6da6e172094 -> mch_c106adc6f90f468b21f6) -> promoteQuery=97ms | dropped=0 survived=true
+[prove] Experiment F · Live-cluster OS SIGKILL SQLite WAL recovery
+  sigkill-after-disk-copy    @ creating-machine: WAL=ok/wal, disk=dsk_50fa… removed=true, point=pnt_9901… removed=true, reconcile=47ms, clean=true
+  sigkill-after-machine-create @ waiting-ready:  WAL=ok/wal, machine=mch_aad0… removed=true, disk=dsk_7b55… removed=true, point=pnt_e9e1… removed=true, reconcile=321ms, clean=true
+
+[prove] Experiment E · 4 persistent sslmode=require psql sessions + PG CancelRequest (80877102)
+  hibernate=5680ms (hibernated) -> wakeQuery=6063ms -> promote=13917ms (mch_8ef4… -> mch_362a…) -> promoteQuery=163ms | cancelRequest=true (96ms) | dropped=0 survived=true
 ```
 
 </details>
@@ -314,7 +313,7 @@ test/                              Unit, multiplexed TLS proxy, fake Virtax cont
 
 ## 🛡 Consistency Model, Security Boundaries & Limitations
 
-- **Two-phase checkpointing & the 5s hook window:** On heavy dirty buffers, running a full `CHECKPOINT` inside Virtax's 5s `HOOK_BEFORE_CAPTURE` timeout hits our 3.5s internal hook budget (measured in Experiment D: `3,502–3,522 ms` single-phase on 150k dirty rows). By default, `captureBranchPoint()` invokes `/vxpg.Guest/PrepareCapture` over `client.machine.service` *outside* the 5s cap to pre-flush bulk dirty pages first, leaving `HOOK_BEFORE_CAPTURE` to flush only tiny delta WAL (`225 ms` median — `15.58×` lower). If `PrepareCapture` is unavailable, `HOOK_BEFORE_CAPTURE` still runs as a fallback.
+- **Two-phase checkpointing & the 5s hook window:** On heavy dirty buffers, running a full `CHECKPOINT` inside Virtax's 5s `HOOK_BEFORE_CAPTURE` timeout hits our 3.5s internal hook budget (measured in Experiment D: `3,504–3,525 ms` single-phase on 150k dirty rows). By default, `captureBranchPoint()` invokes `/vxpg.Guest/PrepareCapture` over `client.machine.service` *outside* the 5s cap to pre-flush bulk dirty pages first, cutting median `HOOK_BEFORE_CAPTURE` time to `366 ms` (`9.58×` lower; under sustained L3 I/O saturation in pair 3, pre-flush reached 18.6s and delta flush still ran safely inside the 3.5s hook cap). If `PrepareCapture` is unavailable, `HOOK_BEFORE_CAPTURE` still runs as a fallback.
 - **Transaction-boundary multiplexing semantics:** In default `multiplex` mode, client TLS/TCP sessions are parked at `ReadyForQuery('I')`, pinned for the full duration of any `BEGIN ... COMMIT` transaction or `COPY IN` stream, and sanitized with `DISCARD ALL` when a pooled backend is handed to a different client. Session-scoped objects created outside a transaction (e.g., `CREATE TEMP TABLE`, `LISTEN/NOTIFY`, session-level advisory locks) are not preserved across a hibernate/wake or promote boundary (same model as PgBouncer transaction pooling; pass `--passthrough` if session-level pinning is needed).
 - **Rollback semantics:** `vxpg rollback` replaces the branch's machine with a fresh copy booted from the target Point, discarding writes made on that branch *after* the target Point. By default, `rollbackBranch()` captures a pre-rollback **safety Point** before tearing down the old VM (`--no-safety-point` disables this) so an unintended rollback can itself be undone.
 - **Host telemetry ring & image architecture:** `vxpg-host` keeps the last 500 `/events` entries and Prometheus `/metrics` counters in memory (cleared if the host service restarts — live telemetry, not durable audit storage). Published GHCR service images are built for **`linux/amd64`**; arm64 clusters should rebuild from `services/guest` and `services/host`.

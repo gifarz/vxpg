@@ -225,11 +225,29 @@ function verifyProof(path) {
     assert(e.afterPromoteAllOk === true, `${path}: afterPromoteAllOk failed`);
     assert(e.promotedFromMachineId !== e.promotedToMachineId, `${path}: promote must switch machineId`);
     assert(e.droppedConnections === 0, `${path}: expected 0 dropped connections`);
+    assert(e.cancelRequestVerified === true, `${path}: cancelRequestVerified must be true`);
+    assert(e.cancelRequestsForwarded >= 1, `${path}: expected cancelRequestsForwarded >= 1`);
     assert(e.allSessionsSurvived === true, `${path}: allSessionsSurvived must be true`);
   }
 
+  // 6. Live-cluster OS SIGKILL SQLite WAL recovery (Experiment F)
+  assert(Boolean(data.liveSigkillRecovery), `${path}: missing liveSigkillRecovery (Experiment F)`);
+  if (data.liveSigkillRecovery) {
+    const f = data.liveSigkillRecovery;
+    assert(Array.isArray(f.scenarios) && f.scenarios.length >= 2, `${path}: expected >= 2 live SIGKILL scenarios`);
+    assert(f.allPassed === true, `${path}: liveSigkillRecovery.allPassed must be true`);
+    for (const sc of f.scenarios) {
+      assert(sc.walIntegrity === "ok" && sc.walJournalMode === "wal", `${path} [${sc.scenario}]: WAL integrity failed`);
+      assert(sc.pendingOpsBeforeReconcile >= 1 && sc.pendingOpsAfterReconcile === 0, `${path} [${sc.scenario}]: pending op not resolved`);
+      assert(
+        sc.machineRemovedOnCluster && sc.diskRemovedOnCluster && sc.pointRemovedOnCluster && sc.cleanAfterReconcile,
+        `${path} [${sc.scenario}]: cluster resource not cleaned after SIGKILL`,
+      );
+    }
+  }
+
   console.log(
-    `[OK]   ${path} (${totalPassed}/${totalChecks} invariants, ${cwf.medianSpeedupVsDumpRestore}x median / ${cwf.ratioOfMedians}x ratio vs pg_dump/restore, ${wsb.medianFirstQuerySpeedup}x warm first query, repeat ${warmRepeatMed}ms warm vs ${coldRepeatMed}ms cold, ${data.cowMemoryDensity.idleMemorySavingsPct}% idle / ${data.cowMemoryDensity.memorySavingsPct}% post-query RAM saved, PrepareCapture ${data.twoPhaseCaptureAB.medianTwoPhaseHookMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseHookMs}ms (${data.twoPhaseCaptureAB.hookReductionRatio}x), TLS ${data.multiplexedTlsContinuity.clientCount}/${data.multiplexedTlsContinuity.clientCount} survived hibernate+promote with 0 drops, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (${totalPassed}/${totalChecks} invariants, ${cwf.medianSpeedupVsDumpRestore}x median / ${cwf.ratioOfMedians}x ratio vs pg_dump/restore, ${wsb.medianFirstQuerySpeedup}x warm first query, repeat ${warmRepeatMed}ms warm vs ${coldRepeatMed}ms cold, ${data.cowMemoryDensity.idleMemorySavingsPct}% idle / ${data.cowMemoryDensity.memorySavingsPct}% post-query RAM saved, PrepareCapture ${data.twoPhaseCaptureAB.medianTwoPhaseHookMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseHookMs}ms (${data.twoPhaseCaptureAB.hookReductionRatio}x), TLS ${data.multiplexedTlsContinuity.clientCount}/${data.multiplexedTlsContinuity.clientCount} survived + CancelRequest ${data.multiplexedTlsContinuity.cancelLatencyMs}ms, live SIGKILL ${data.liveSigkillRecovery.scenarios.length}/${data.liveSigkillRecovery.scenarios.length} clean, sha256=${sha256(raw)})`,
   );
   return raw;
 }

@@ -17,7 +17,8 @@ npm run verify:evidence
 - Every Experiment B pair: recomputed warm/cold first-query medians, ratio of medians, median per-pair speedup, zero/lower warm shared disk reads, and recomputed repeat-query medians.
 - Experiment C symmetry: `queryVerifiedBranches.cow === branchCount` and `queryVerifiedBranches.independent === branchCount`, recomputed idle and post-query worker RAM deltas and savings percentages.
 - Experiment D (`twoPhaseCaptureAB`): recomputed single-phase vs two-phase `HOOK_BEFORE_CAPTURE` medians, `PrepareCapture` pre-flush median, hook reduction ratio & percentage, and `allTwoPhaseWithinHookBudget === true`.
-- Experiment E (`multiplexedTlsContinuity`): `>= 4` verified `sslmode=require` TLS sessions surviving both Hibernate→Wake (`phase=hibernated`) and zero-DSN Promote (`promotedFromMachineId !== promotedToMachineId`) with `0` dropped connections.
+- Experiment E (`multiplexedTlsContinuity`): `>= 4` verified `sslmode=require` TLS sessions surviving both Hibernate→Wake (`phase=hibernated`) and zero-DSN Promote (`promotedFromMachineId !== promotedToMachineId`) with `0` dropped connections, plus live PG `CancelRequest (80877102)` forwarding verified (`cancelRequestVerified === true`).
+- Experiment F (`liveSigkillRecovery`): `>= 2` real OS `SIGKILL` (`kill -9`) scenarios against the live VirtaX cluster (`creating-machine` after `disk.copy` and `waiting-ready` after `machine.create`), verifying `PRAGMA integrity_check = ok`, `journal_mode = wal`, and 0 leaked VirtaX machines, disks, or points after `reconcile --apply`.
 - Byte-for-byte mirror equality between `docs/bench-results-virtax-0.1.20-l3.json` ↔ `site/bench-results.json` and `docs/proof-virtax-0.1.20.json` ↔ `site/proof-results.json`.
 
 ## 2. Live Cluster Setup
@@ -101,7 +102,8 @@ Experiment A automatically exercises:
 
 Experiments D and E automatically run right after Experiment C on the same warm database:
 - **Experiment D (`twoPhaseCaptureAB`):** updates 150,000 accounts before each capture across 3 alternating pairs comparing single-phase `HOOK_BEFORE_CAPTURE` (`twoPhase: false`) against two-phase `/vxpg.Guest/PrepareCapture` (`twoPhase: true`)
-- **Experiment E (`multiplexedTlsContinuity`):** opens 4 persistent `psql "...?sslmode=require"` processes against the multiplexed TLS proxy, hibernates `main` while all 4 stay open, wakes via concurrent queries, forks + promotes a new primary while all 4 stay open, and asserts 0 dropped connections
+- **Experiment E (`multiplexedTlsContinuity`):** opens 4 persistent `psql "...?sslmode=require"` processes against the multiplexed TLS proxy, hibernates `main` while all 4 stay open, wakes via concurrent queries, forks + promotes a new primary while all 4 stay open, asserts 0 dropped connections, and verifies live `libpq` `SIGINT` → 16-byte `CancelRequest (80877102)` query cancellation
+- **Experiment F (`liveSigkillRecovery`):** spawns real `dist/live-sigkill-worker.js` child processes running `forkBranch` against the live VirtaX cluster, sends OS `SIGKILL` after `disk.copy` and after `machine.create`, verifies SQLite WAL integrity, runs `reconcileCluster({ apply: true })`, and verifies zero leaked VirtaX machines, disks, or points directly via the live VirtaX API
 
 ## 5. Crash-Safe SQLite WAL Reconciliation & OS `SIGKILL` Tests
 
