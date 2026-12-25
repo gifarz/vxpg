@@ -60,7 +60,7 @@
         <a class="btn btn-ghost button-md" href="/tutorial">Start the tutorial</a>
         <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
-      <p class="caption-4 hero-proof">56 of 56 live invariants · 2.17× / 2.23× faster warm first query · 87% idle / 46.6% post query RAM saved · 31 of 31 CI unit tests</p>
+      <p class="caption-4 hero-proof">76 of 76 live invariants · 2.83× / 2.79× faster warm first query · 86.3% idle / 47.4% post query RAM saved · 31 of 31 CI unit tests</p>
 
       <div class="showcase" role="region" aria-label="Live Virtax execution preview">
         <div class="showcase-grid">
@@ -167,15 +167,15 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
     <section class="container metric-section reveal" aria-label="Verified benchmark highlights">
       <div class="grid-4">
         <div class="card card-hover">
-          <div class="heading-4 metric-val metric-accent">56 / 56</div>
-          <p class="caption-2 metric-label">Under load invariants passed across 3,930 commits (0 failed, proven slot and backend cleanup)</p>
+          <div class="heading-4 metric-val metric-accent">76 / 76</div>
+          <p class="caption-2 metric-label">Under load invariants passed across 3,164 commits (0 failed; backend, slot, subscription, and uncommitted txn isolation)</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">2.17×</div>
-          <p class="caption-2 metric-label">Faster warm first query with zero shared disk reads across 6 alternating pairs</p>
+          <div class="heading-4 metric-val">2.83×</div>
+          <p class="caption-2 metric-label">Faster warm first query (2.79× ratio of medians) with zero shared disk reads across 6 alternating pairs</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">87% / 46.6%</div>
+          <div class="heading-4 metric-val">86.3% / 47.4%</div>
           <p class="caption-2 metric-label">Lower worker RAM across 12 branches (idle / after identical full table scan)</p>
         </div>
         <div class="card card-hover">
@@ -312,18 +312,18 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
         <div class="grid-3">
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">8 concurrent writers</div>
-            <div class="title-1" style="margin-bottom:8px">212.8 MiB DB · 56/56 pass</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">3,930 committed double entry transfers with 0 failures plus proven backend termination and replication slot cleanup. Median fork 13,429 ms vs 23,516 ms for <code class="ic">pg_dump</code> and <code class="ic">pg_restore</code> (1.64× median per trial, 1.75× ratio of medians, range 0.91× to 2.05×).</p>
+            <div class="title-1" style="margin-bottom:8px">212.9 MiB DB · 76/76 pass</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">3,164 committed double entry transfers with 0 failures (max gap 1,660 ms) plus live proven backend termination, slot drop, logical subscription disable, and uncommitted txn isolation. Median fork 12,142 ms vs 31,569 ms for <code class="ic">pg_dump</code> and <code class="ic">pg_restore</code> (3.03× median per trial, 2.60× ratio of medians, range 1.53× to 3.42×).</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Warm shared buffers</div>
-            <div class="title-1" style="margin-bottom:8px">0 vs 6,257 disk reads</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Across 6 alternating pairs, warm forks answered first queries in 2,930.65 ms vs 6,545.47 ms cold (2.17× median per pair, 2.23× ratio of medians, 20,048 cache hits). Cold wins repeat queries (35.43 ms vs 95.10 ms warm); the gain is first query only.</p>
+            <div class="title-1" style="margin-bottom:8px">0 vs 6,255 disk reads</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Across 6 alternating pairs, warm forks answered first queries in 2,530.52 ms vs 7,053.34 ms cold (2.83× median per pair, 2.79× ratio of medians, 20,044 cache hits). Cold wins repeat queries (31.35 ms vs 64.61 ms warm); the gain is first query only.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">12 branches · symmetric scan</div>
-            <div class="title-1" style="margin-bottom:8px">87.0% idle · 46.6% post query</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Idle CoW forks added 247.98 MiB vs 1,909.92 MiB. After all 12 branches on both sides ran the identical full table scan, CoW added 1,342.96 MiB vs 2,516.46 MiB (46.6% lower RAM).</p>
+            <div class="title-1" style="margin-bottom:8px">86.3% idle · 47.4% post query</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Idle CoW forks added 265.03 MiB vs 1,934.96 MiB. After all 12 branches on both sides ran the identical full table scan, CoW added 1,344.76 MiB vs 2,554.48 MiB (47.4% lower RAM).</p>
           </div>
         </div>
       </div>

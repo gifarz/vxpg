@@ -67,6 +67,17 @@ function verifyProof(path) {
   let totalChecks = 0;
   let totalCommitted = 0;
   let totalFailed = 0;
+  assert(
+    data.config?.logicalSubscriptionEnabled === true,
+    `${path}: config.logicalSubscriptionEnabled must be true for full Proof v2`,
+  );
+  const requiredNewInvariants = [
+    "inherited_subscription_disabled",
+    "parent_subscription_still_active",
+    "fork_does_not_pull_upstream",
+    "fork_excludes_uncommitted_parent_txn",
+    "fork_has_no_inherited_txn_locks",
+  ];
   for (const t of cwf.trials) {
     assert(t.failedTxns === 0, `${path} trial ${t.trial}: failedTxns=${t.failedTxns}`);
     assert(t.committedTxns > 0, `${path} trial ${t.trial}: committedTxns must be > 0`);
@@ -85,9 +96,17 @@ function verifyProof(path) {
       `${path} trial ${t.trial}: expected droppedReplicationSlots >= 1, got ${t.forkAudit?.droppedReplicationSlots}`,
     );
     assert(
+      t.forkAudit && t.forkAudit.disabledSubscriptions >= 1,
+      `${path} trial ${t.trial}: expected disabledSubscriptions >= 1, got ${t.forkAudit?.disabledSubscriptions}`,
+    );
+    assert(
       !t.forkAudit?.auditErrors || t.forkAudit.auditErrors.length === 0,
       `${path} trial ${t.trial}: unexpected forkAudit errors: ${JSON.stringify(t.forkAudit?.auditErrors)}`,
     );
+    for (const reqInv of requiredNewInvariants) {
+      const found = t.invariants.find((i) => i.name === reqInv);
+      assert(Boolean(found && found.ok), `${path} trial ${t.trial}: required invariant "${reqInv}" missing or failed`);
+    }
     const expectedTrialSpeedup = round(t.dumpRestoreMs / Math.max(1, t.totalForkReadyMs), 2);
     assert(
       t.speedupVsDumpRestore === expectedTrialSpeedup,
@@ -121,18 +140,9 @@ function verifyProof(path) {
   assert(cwf.maxSpeedupVsDumpRestore === expectedMaxSpeedup, `${path}: maxSpeedupVsDumpRestore mismatch`);
   assert(cwf.maxWriterCommitMs === expectedMaxCommit, `${path}: maxWriterCommitMs mismatch`);
 
-  if (typeof cwf.maxWriterGapMs === "number") {
-    const expectedMaxGap = Math.max(...cwf.trials.map((t) => t.maxWriterGapMs ?? 0));
-    assert(cwf.maxWriterGapMs === expectedMaxGap, `${path}: maxWriterGapMs ${cwf.maxWriterGapMs} != ${expectedMaxGap}`);
-  }
-  if (data.config?.logicalSubscriptionEnabled) {
-    for (const t of cwf.trials) {
-      assert(
-        t.forkAudit && t.forkAudit.disabledSubscriptions >= 1,
-        `${path} trial ${t.trial}: expected disabledSubscriptions >= 1, got ${t.forkAudit?.disabledSubscriptions}`,
-      );
-    }
-  }
+  assert(typeof cwf.maxWriterGapMs === "number" && cwf.maxWriterGapMs > 0, `${path}: missing maxWriterGapMs`);
+  const expectedMaxGap = Math.max(...cwf.trials.map((t) => t.maxWriterGapMs ?? 0));
+  assert(cwf.maxWriterGapMs === expectedMaxGap, `${path}: maxWriterGapMs ${cwf.maxWriterGapMs} != ${expectedMaxGap}`);
 
   // 2. Warm shared_buffers continuity (recomputed medians including repeat queries)
   const wsb = data.warmSharedBuffers;
@@ -153,15 +163,9 @@ function verifyProof(path) {
   assert(wsb.medianWarmSharedReadBlocks < wsb.medianColdSharedReadBlocks, `${path}: expected fewer warm shared reads`);
   assert(wsb.medianFirstQuerySpeedup > 1, `${path}: expected warm first-query speedup > 1`);
   assert(warmRepeatMed > 0 && coldRepeatMed > 0, `${path}: expected positive repeat query medians`);
-  if (typeof wsb.medianWarmRepeatMs === "number") {
-    assert(wsb.medianWarmRepeatMs === warmRepeatMed, `${path}: medianWarmRepeatMs mismatch`);
-  }
-  if (typeof wsb.medianColdRepeatMs === "number") {
-    assert(wsb.medianColdRepeatMs === coldRepeatMed, `${path}: medianColdRepeatMs mismatch`);
-  }
-  if (typeof wsb.ratioOfMedians === "number") {
-    assert(wsb.ratioOfMedians === wsbRatioOfMedians, `${path}: warm ratioOfMedians mismatch`);
-  }
+  assert(wsb.medianWarmRepeatMs === warmRepeatMed, `${path}: medianWarmRepeatMs mismatch`);
+  assert(wsb.medianColdRepeatMs === coldRepeatMed, `${path}: medianColdRepeatMs mismatch`);
+  assert(wsb.ratioOfMedians === wsbRatioOfMedians, `${path}: warm ratioOfMedians mismatch`);
 
   // 3. CoW memory density (symmetric idle + post-query verification)
   assert(Boolean(data.cowMemoryDensity), `${path}: missing cowMemoryDensity`);

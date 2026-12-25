@@ -32,9 +32,9 @@ Copy-on-write database forks · Checkpoint-coordinated Points · Reversible roll
 
 <table>
   <tr>
-    <td align="center" width="25%"><b>56 / 56</b><br/><sub>under-load invariants passed<br/>(3,930 txns · 0 failed · slot+backend cleanup)</sub></td>
-    <td align="center" width="25%"><b>2.17× / 2.23×</b><br/><sub>faster warm first query<br/>(0 vs 6,257 shared disk reads)</sub></td>
-    <td align="center" width="25%"><b>87% / 46.6%</b><br/><sub>lower worker RAM (12 branches)<br/>(idle / post-identical-scan)</sub></td>
+    <td align="center" width="25%"><b>76 / 76</b><br/><sub>under-load invariants passed<br/>(all 3 <code>forkAudit</code> hazards + uncommitted txn)</sub></td>
+    <td align="center" width="25%"><b>2.83× / 2.79×</b><br/><sub>faster warm first query<br/>(0 vs 6,255 shared disk reads)</sub></td>
+    <td align="center" width="25%"><b>86.3% / 47.4%</b><br/><sub>lower worker RAM (12 branches)<br/>(idle / post-identical-scan)</sub></td>
     <td align="center" width="25%"><b>31 / 31</b><br/><sub>unit tests passing in CI<br/>(20 TS · 11 Go) + <code>verify:evidence</code></sub></td>
   </tr>
 </table>
@@ -52,7 +52,7 @@ Expected output:
 ```text
 Test Files  5 passed (5) | Tests  20 passed (20)
 [OK]   docs/bench-results-virtax-0.1.20-l3.json (7 metrics, n>=3, commit=6355a6c, ...)
-[OK]   docs/proof-virtax-0.1.20.json (56/56 invariants, 1.64x median / 1.75x ratio-of-medians vs pg_dump/restore, 2.17x median / 2.23x ratio warm first query, repeat 95.1ms warm vs 35.43ms cold, 87% idle / 46.6% post-query RAM saved, ...)
+[OK]   docs/proof-virtax-0.1.20.json (76/76 invariants, 3.03x median / 2.6x ratio-of-medians vs pg_dump/restore, 2.83x median / 2.79x ratio warm first query, repeat 64.61ms warm vs 31.35ms cold, 86.3% idle / 47.4% post-query RAM saved, ...)
 [OK]   mirror site/bench-results.json === docs/bench-results-virtax-0.1.20-l3.json (byte-for-byte)
 [OK]   mirror site/proof-results.json === docs/proof-virtax-0.1.20.json (byte-for-byte)
 Evidence verification PASSED.
@@ -99,8 +99,8 @@ flowchart LR
 
 ## 🧪 Workload, Correctness & Density Proof
 
-Measured with **`vxpg prove`** on **Virtax `0.1.20`** (build `d9ad17fef3331ffd`, rules `9`, runtime-recorded commit `6355a6c`, live-queried pinned GHCR services `7e4e53d`) inside **L3 nested KVM** (`6 vCPU / 22 GiB` QEMU/KVM Ubuntu 24.04 guest on an `8 vCPU / 32 GiB` boxd machine).  
-Raw unedited artifact emitted directly by `vxpg prove` at [`docs/proof-virtax-0.1.20.json`](docs/proof-virtax-0.1.20.json) — verify all invariants, recomputed medians/ratios, and byte-for-byte `site/` mirrors offline:
+Measured with **`vxpg prove`** on **Virtax `0.1.20`** (build `d9ad17fef3331ffd`, rules `9`, runtime-recorded commit `2b564c7`, live-queried pinned GHCR services `7e4e53d`) inside **L3 nested KVM** (`6 vCPU / 22 GiB` QEMU/KVM Ubuntu 24.04 guest on an `8 vCPU / 32 GiB` boxd machine).  
+Raw unedited artifact emitted directly by `vxpg prove` at [`docs/proof-virtax-0.1.20.json`](docs/proof-virtax-0.1.20.json) — see [`docs/REPRODUCE.md`](docs/REPRODUCE.md) for exact commands, or verify offline:
 
 ```bash
 npm run verify:evidence
@@ -108,14 +108,14 @@ npm run verify:evidence
 
 | Experiment | Metric | Result | Notes |
 |---|---|---:|---|
-| **A. Live Under-Load Fork** (`212.8 MiB`, 450k accounts, **8 persistent pooled writers**, 4 trials) | Correctness invariants | **56 / 56 PASS** | 14/14 per trial: `pg_postmaster_start_time()` continuity, distinct `WhoIs` ID, `forkAudit` zero errors, **`terminatedBackends: 1`** (inherited local session killed), **`droppedReplicationSlots: 1`** (`vxpg_probe` dropped in fork, kept on parent), double-entry ledger `SUM = 450,000,000`, 1:1 `transfers`↔`transfer_audit`, pre/post witness markers, write isolation |
-| **A. Live Under-Load Fork** | Writer transactions | **3,930 committed · 0 failed** | deadlock-free `ORDER BY id FOR UPDATE` transfers across capture/fork; max writer commit latency **5,852 ms** on L3 host |
-| **A. Live Under-Load Fork** | Fork ready vs `pg_dump -Fc` + `pg_restore -j 2` | **13,429 ms vs 23,516 ms** | median of per-trial ratios **1.64×**, ratio of medians **1.75×**, per-trial range **0.91×–2.05×** (trial 4 dump/restore hit page cache); includes `CHECKPOINT` hook + full `forkAudit` on L3 host |
-| **B. Warm `shared_buffers`** (6 alternating pairs, 5,000-key lookup) | First query execution time | **2,930.65 ms vs 6,545.47 ms** | median of per-pair ratios **2.17×**, ratio of medians **2.23×** (warm-first & cold-first alternated, range `2.01×–2.37×`) |
-| **B. Warm `shared_buffers`** | PostgreSQL shared block reads | **0 vs 6,257 reads** | warm fork served all `20,048` blocks from inherited RAM cache (`hit=20,048, read=0`) |
-| **B. Warm `shared_buffers`** | Repeat query (honest note) | **95.10 ms vs 35.43 ms** | warm repeat `47.95–110.73 ms` vs cold `31.14–82.46 ms`; cold wins repeats once cached (~2.7× faster), so the `2.17×`/`2.23×` gain is **first-query only** |
-| **C. CoW RAM Density** (**12 running branches**, 384 MiB RAM each, **symmetric full-table scan**) | Idle (post-boot) worker RAM delta | **+247.98 MiB vs +1,909.92 MiB** | `20.67 MiB/branch` vs `159.16 MiB/branch` — **87.0% lower RAM** |
-| **C. CoW RAM Density** (identical `SELECT count(*), sum(length(payload)) FROM d_rows;` on all 12/12 both sides) | Post-query worker RAM delta | **+1,342.96 MiB vs +2,516.46 MiB** | `111.91 MiB/branch` vs `209.71 MiB/branch` — **46.6% lower RAM** (12/12 verified on both groups) |
+| **A. Live Under-Load Fork** (`212.9 MiB`, 450k accounts, **8 persistent pooled writers**, live logical publisher VM, 4 trials) | Correctness invariants | **76 / 76 PASS** | 19/19 per trial: `pg_postmaster_start_time()` continuity, distinct `WhoIs` ID, `forkAudit` zero errors, **`terminatedBackends: 1`** (in-guest session killed), **`droppedReplicationSlots: 1`** (`vxpg_probe` dropped in fork, kept on parent), **`disabledSubscriptions: 1`** (live `vxpg_sub` disabled, zero apply workers, post-fork publisher writes reach parent only), **uncommitted parent txn invisible + `FOR UPDATE NOWAIT` lock-free**, double-entry ledger `SUM = 450,000,000`, 1:1 `transfers`↔`transfer_audit`, pre/post witness markers, write isolation |
+| **A. Live Under-Load Fork** | Writer transactions & stall | **3,164 committed · 0 failed** | deadlock-free `ORDER BY id FOR UPDATE` transfers across capture/fork; max writer commit **1,655 ms**, max per-writer gap **1,660 ms** (`1,031–1,660 ms`) on L3 host |
+| **A. Live Under-Load Fork** | Fork ready vs `pg_dump -Fc` + `pg_restore -j 2` | **12,142 ms vs 31,569 ms** | median of per-trial ratios **3.03×**, ratio of medians **2.60×**, per-trial range **1.53×–3.42×** (every trial faster); includes `CHECKPOINT` hook + full `forkAudit` on L3 host |
+| **B. Warm `shared_buffers`** (6 alternating pairs, 5,000-key lookup) | First query execution time | **2,530.52 ms vs 7,053.34 ms** | median of per-pair ratios **2.83×**, ratio of medians **2.79×** (warm-first & cold-first alternated, range `2.23×–3.22×`) |
+| **B. Warm `shared_buffers`** | PostgreSQL shared block reads | **0 vs 6,255 reads** | warm fork served all `20,044` blocks from inherited RAM cache (`hit=20,044, read=0`) |
+| **B. Warm `shared_buffers`** | Repeat query (honest note) | **64.61 ms vs 31.35 ms** | warm repeat `44.14–90.74 ms` vs cold `29.90–61.69 ms`; cold wins repeats once cached (~2.1× faster), so the `2.83×`/`2.79×` gain is **first-query only** |
+| **C. CoW RAM Density** (**12 running branches**, 384 MiB RAM each, **symmetric full-table scan**) | Idle (post-boot) worker RAM delta | **+265.03 MiB vs +1,934.96 MiB** | `22.09 MiB/branch` vs `161.25 MiB/branch` — **86.3% lower RAM** |
+| **C. CoW RAM Density** (identical `SELECT count(*), sum(length(payload)) FROM d_rows;` on all 12/12 both sides) | Post-query worker RAM delta | **+1,344.76 MiB vs +2,554.48 MiB** | `112.06 MiB/branch` vs `212.87 MiB/branch` — **47.4% lower RAM** (12/12 verified on both groups) |
 
 ---
 
@@ -139,7 +139,7 @@ Raw unedited output committed at [`docs/bench-results-virtax-0.1.20-l3.json`](do
 <details>
 <summary><b>Verified live <code>vxpg-host</code> <code>WhoIs</code>, <code>forkAudit</code>, <code>test-migration</code> &amp; <code>promote</code> output</b></summary>
 
-From the live Virtax `0.1.20` capture (`7e4e53d` services, featured in the 2:55 demo video):
+From the live Virtax `0.1.20` capture (`7e4e53d` services, featured in the 2:54 demo video):
 
 ```text
 [OK]   virtax-api      Connected (build d9ad17fef3331ffd, rules 9)
@@ -318,7 +318,7 @@ test/                              Unit, TCP wake-proxy, and virtax/testing fake
 
 - **Checkpoint-coordinated snapshots & the 5s hook window:** `HOOK_BEFORE_CAPTURE` runs `CHECKPOINT` inside a **3.5s context budget** so it finishes within Virtax init's **5s per-hook timeout** (10s worker cap). On write-heavy workloads with large dirty `shared_buffers`, `CHECKPOINT` can exceed 3.5s; Virtax still proceeds with the capture. Because a Virtax Point snapshots *both* VM RAM and disks at the same instant, a machine resumed or forked from that Point continues with its buffer pool intact, while a cold boot from disk alone relies on standard PostgreSQL WAL crash recovery.
 - **Rollback semantics:** `vxpg rollback` replaces the branch's machine with a fresh copy booted from the target Point, discarding writes made on that branch *after* the target Point. By default, `rollbackBranch()` captures a pre-rollback **safety Point** before tearing down the old VM (`--no-safety-point` disables this) so an unintended rollback can itself be undone.
-- **Host telemetry ring, image architecture & subscriptions:** `vxpg-host` keeps the last 500 `/events` entries and Prometheus `/metrics` counters in memory (cleared if the host service restarts — live telemetry, not durable audit storage). Published GHCR service images are built for **`linux/amd64`**; arm64 clusters should rebuild from `services/guest` and `services/host`. In `forkAudit`, inherited client backend termination and inactive physical replication slot cleanup are live-proven on every Experiment A trial; logical subscription disabling (`ALTER SUBSCRIPTION ... DISABLE`) is implemented and error-surfaced in `services/guest/pg.go` but code-only in the single-node suite because testing it requires a separate upstream publisher.
+- **Host telemetry ring & image architecture:** `vxpg-host` keeps the last 500 `/events` entries and Prometheus `/metrics` counters in memory (cleared if the host service restarts — live telemetry, not durable audit storage). Published GHCR service images are built for **`linux/amd64`**; arm64 clusters should rebuild from `services/guest` and `services/host`. All three `forkAudit` hazards (`terminatedBackends`, `droppedReplicationSlots`, and `disabledSubscriptions`) plus uncommitted parent transaction isolation are live-proven on every Experiment A trial.
 - **Manual protobuf wire codec in Go services:** Virtax currently ships official SDKs for TypeScript and Rust (`virtax`), not Go. To keep `vxpg-guest` and `vxpg-host` as tiny zero-dependency `FROM scratch` binaries without requiring `protoc`, they use a focused protobuf wire codec (`services/guest/proto_wire.go`, `services/host/main.go`, covered by `go test` in CI) matching `guest.proto`, `init.proto`, `hosted.proto`, and `cluster.proto` in Virtax `0.1.17`. Breaking changes to those internal protos in future Virtax releases would require updating the wire helpers.
 - **Prototype security boundaries:** Built for single-tenant developer/hackathon evaluation — branches default to password `vxpg`, the local wire proxy (`127.0.0.1:5432`) declines `GSSENCRequest`/`SSLRequest` with `'N'` (plaintext on localhost), the local dashboard (`127.0.0.1:7543`, including `/api/sql`) is unauthenticated (API responses omit branch passwords and escape rendered HTML), and `vxpg-host` (`169.254.169.254`) authenticates `POST /event` callers via `Hosted/WhoIs` while allowing cluster-local VMs to read `/events` and `/probe`. Production deployments should terminate TLS at the proxy, inject per-branch passwords via Virtax Secret Stores (`client.secret`), authenticate dashboard APIs, and restrict machine network egress.
 
