@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type OciMachine, type OciPoint } from "virtax";
-import { bisectPoints, type BisectStep } from "./bisect.js";
+import { bisectPoints, type BisectReport, type BisectStep } from "./bisect.js";
 import { GUEST_SERVICE_NAME } from "./guest-rpc.js";
 import { collectProvenance } from "./provenance.js";
 import { startProxy } from "./proxy.js";
@@ -120,6 +120,7 @@ export interface TwoPhaseCapturePair {
   singlePhaseHookMs: number;
   twoPhasePrepareMs: number;
   twoPhaseCaptureMs: number;
+  twoPhaseTotalMs: number;
   twoPhaseHookMs: number;
   hookReductionRatio: number;
 }
@@ -132,6 +133,7 @@ export interface TwoPhaseCaptureResult {
   medianTwoPhasePrepareMs: number;
   medianSinglePhaseCaptureMs: number;
   medianTwoPhaseCaptureMs: number;
+  medianTwoPhaseTotalMs: number;
   hookReductionRatio: number;
   hookReductionPct: number;
   allTwoPhaseWithinHookBudget: boolean;
@@ -229,6 +231,7 @@ export interface LivePointBisectResult {
   captureAllPointsMs: number;
   bisectTotalMs: number;
   leakedMachines: number;
+  culpritDiff?: BisectReport["culpritDiff"];
   steps: BisectStep[];
   allPassed: boolean;
 }
@@ -1579,8 +1582,9 @@ export async function runWorkloadProof(
           single = await runOneCaptureMode(false, `prove-ab-single-${p}`);
         }
         const ratio = round(single.hookMs / Math.max(1, twoPhase.hookMs), 2);
+        const twoPhaseTotalMs = twoPhase.prepareMs + twoPhase.captureMs;
         console.log(
-          `  -> A/B pair ${p} (${order}): single hook=${single.hookMs}ms (cap=${single.captureMs}ms) vs two-phase hook=${twoPhase.hookMs}ms (prep=${twoPhase.prepareMs}ms, cap=${twoPhase.captureMs}ms) => ${ratio}x lower hook time`,
+          `  -> A/B pair ${p} (${order}): single hook=${single.hookMs}ms (cap=${single.captureMs}ms) vs two-phase hook=${twoPhase.hookMs}ms (prep=${twoPhase.prepareMs}ms, cap=${twoPhase.captureMs}ms, total=${twoPhaseTotalMs}ms) => ${ratio}x lower in-hook time`,
         );
         abPairs.push({
           pair: p,
@@ -1590,6 +1594,7 @@ export async function runWorkloadProof(
           singlePhaseHookMs: single.hookMs,
           twoPhasePrepareMs: twoPhase.prepareMs,
           twoPhaseCaptureMs: twoPhase.captureMs,
+          twoPhaseTotalMs,
           twoPhaseHookMs: twoPhase.hookMs,
           hookReductionRatio: ratio,
         });
@@ -1600,6 +1605,7 @@ export async function runWorkloadProof(
       const medianTwoPhasePrepareMs = Math.round(median(abPairs.map((p) => p.twoPhasePrepareMs)));
       const medianSinglePhaseCaptureMs = Math.round(median(abPairs.map((p) => p.singlePhaseCaptureMs)));
       const medianTwoPhaseCaptureMs = Math.round(median(abPairs.map((p) => p.twoPhaseCaptureMs)));
+      const medianTwoPhaseTotalMs = Math.round(median(abPairs.map((p) => p.twoPhaseTotalMs)));
       const hookReductionRatio = round(medianSinglePhaseHookMs / Math.max(1, medianTwoPhaseHookMs), 2);
       const hookReductionPct = round((1 - medianTwoPhaseHookMs / Math.max(1, medianSinglePhaseHookMs)) * 100, 1);
 
@@ -1611,6 +1617,7 @@ export async function runWorkloadProof(
         medianTwoPhasePrepareMs,
         medianSinglePhaseCaptureMs,
         medianTwoPhaseCaptureMs,
+        medianTwoPhaseTotalMs,
         hookReductionRatio,
         hookReductionPct,
         allTwoPhaseWithinHookBudget: abPairs.every((p) => p.twoPhaseHookMs < 5000),
@@ -2214,6 +2221,7 @@ export async function runWorkloadProof(
           captureAllPointsMs,
           bisectTotalMs: rep.totalMs,
           leakedMachines: totalLeaked,
+          ...(rep.culpritDiff ? { culpritDiff: rep.culpritDiff } : {}),
           steps: rep.steps,
           allPassed,
         };
@@ -2328,7 +2336,7 @@ export function formatProofMarkdown(r: ProofReport): string {
   }
   if (r.twoPhaseCaptureAB) {
     const d = r.twoPhaseCaptureAB;
-    lines.push(`- **Two-phase PrepareCapture A/B (${d.dirtyRowsUpdated.toLocaleString()} dirty rows):** HOOK_BEFORE_CAPTURE **${d.medianTwoPhaseHookMs} ms** (pre-flush ${d.medianTwoPhasePrepareMs} ms outside 5s cap) vs single-phase **${d.medianSinglePhaseHookMs} ms** (**${d.hookReductionRatio}×** / ${d.hookReductionPct}% lower inside-hook time)`);
+    lines.push(`- **Two-phase PrepareCapture A/B (${d.dirtyRowsUpdated.toLocaleString()} dirty rows):** HOOK_BEFORE_CAPTURE **${d.medianTwoPhaseHookMs} ms** vs single-phase **${d.medianSinglePhaseHookMs} ms** (**${d.hookReductionRatio}×** / ${d.hookReductionPct}% lower in-hook time, avoiding 3.5 s hook cancellation; end-to-end median **${d.medianTwoPhaseTotalMs} ms** vs ${d.medianSinglePhaseCaptureMs} ms)`);
   }
   if (r.multiplexedTlsContinuity) {
     const e = r.multiplexedTlsContinuity;

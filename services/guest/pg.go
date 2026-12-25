@@ -83,6 +83,17 @@ func ensureLineageTable(ctx context.Context, conn *pgx.Conn) error {
 	return err
 }
 
+func shouldSkipCheckpoint(prepLSN string, prepAt, now time.Time, maxAge time.Duration, walDelta int64) bool {
+	if prepLSN == "" || prepAt.IsZero() {
+		return false
+	}
+	age := now.Sub(prepAt)
+	if age < 0 || age > maxAge {
+		return false
+	}
+	return walDelta == 0
+}
+
 func runCheckpoint(ctx context.Context, password string) (string, error) {
 	conn, err := connectPG(ctx, password, "postgres")
 	if err != nil {
@@ -98,6 +109,37 @@ func runCheckpoint(ctx context.Context, password string) (string, error) {
 		return "", err
 	}
 	return lsn, nil
+}
+
+// runCheckpointIfDirty checks whether any WAL bytes were generated since a recent PrepareCapture
+// CHECKPOINT. When walDelta == 0 within maxAge, it skips the redundant second CHECKPOINT cleanly;
+// whenever new WAL arrived (e.g. active concurrent writers), it executes a delta CHECKPOINT.
+func runCheckpointIfDirty(ctx context.Context, password, prepLSN string, prepAt time.Time, maxAge time.Duration) (lsn string, skipped bool, err error) {
+	conn, err := connectPG(ctx, password, "postgres")
+	if err != nil {
+		return "", false, err
+	}
+	defer conn.Close(ctx)
+
+	if prepLSN != "" && !prepAt.IsZero() && time.Since(prepAt) <= maxAge {
+		var curLSN string
+		var walDelta int64
+		qErr := conn.QueryRow(ctx,
+			"SELECT pg_current_wal_lsn()::text, pg_wal_lsn_diff(pg_current_wal_lsn(), $1::pg_lsn)::bigint",
+			prepLSN,
+		).Scan(&curLSN, &walDelta)
+		if qErr == nil && shouldSkipCheckpoint(prepLSN, prepAt, time.Now(), maxAge, walDelta) {
+			return curLSN, true, nil
+		}
+	}
+
+	if _, err := conn.Exec(ctx, "CHECKPOINT"); err != nil {
+		return "", false, err
+	}
+	if err := conn.QueryRow(ctx, "SELECT pg_current_wal_lsn()::text").Scan(&lsn); err != nil {
+		return "", false, err
+	}
+	return lsn, false, nil
 }
 
 func handleForkHookPG(ctx context.Context, password, machineID string, whoIsVerified bool) (forkAudit, error) {

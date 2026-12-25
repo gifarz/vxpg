@@ -37,11 +37,37 @@ type hookEvent struct {
 }
 
 type state struct {
-	mu            sync.Mutex
-	machineID     string
-	config        guestConfig
-	hooks         []hookEvent
-	lastForkAudit *forkAudit
+	mu              sync.Mutex
+	machineID       string
+	config          guestConfig
+	hooks           []hookEvent
+	lastForkAudit   *forkAudit
+	lastPreparedLSN string
+	lastPreparedAt  time.Time
+}
+
+func (s *state) setPrepared(lsn string, at time.Time) {
+	s.mu.Lock()
+	s.lastPreparedLSN = lsn
+	s.lastPreparedAt = at
+	s.mu.Unlock()
+}
+
+func (s *state) takePrepared() (string, time.Time) {
+	s.mu.Lock()
+	lsn := s.lastPreparedLSN
+	at := s.lastPreparedAt
+	s.lastPreparedLSN = ""
+	s.lastPreparedAt = time.Time{}
+	s.mu.Unlock()
+	return lsn, at
+}
+
+func (s *state) clearPrepared() {
+	s.mu.Lock()
+	s.lastPreparedLSN = ""
+	s.lastPreparedAt = time.Time{}
+	s.mu.Unlock()
 }
 
 func (s *state) record(ev hookEvent) {
@@ -217,16 +243,20 @@ func (s *initGuestServer) Hook(ctx context.Context, req *initpb.HookRequest) (*i
 	switch moment {
 	case 0: // HOOK_BEFORE_CAPTURE
 		ev.Moment = "before-capture"
-		lsn, err := runCheckpoint(hctx, cfg.Password)
+		prepLSN, prepAt := s.st.takePrepared()
+		lsn, skipped, err := runCheckpointIfDirty(hctx, cfg.Password, prepLSN, prepAt, 15*time.Second)
 		ev.LSN = lsn
 		if err != nil {
 			ev.Error = err.Error()
 			ev.Detail = "checkpoint failed (pg may not be ready yet)"
+		} else if skipped {
+			ev.Detail = "skipped redundant CHECKPOINT (0 WAL bytes since PrepareCapture)"
 		} else {
 			ev.Detail = "CHECKPOINT flushed delta WAL"
 		}
 	case 1: // HOOK_AFTER_START_FROM_POINT
 		ev.Moment = "after-start-from-point"
+		s.st.clearPrepared()
 		// Refresh our true post-fork machine identity via vxpg-host WhoIs before stamping lineage.
 		newID, newName, whoIsErr := queryHostIdentity(hctx, cfg.HostServiceURL)
 		whoIsVerified := whoIsErr == nil && newID != ""
@@ -264,6 +294,7 @@ func (s *initGuestServer) Hook(ctx context.Context, req *initpb.HookRequest) (*i
 		}
 	case 2: // HOOK_AFTER_WAKE
 		ev.Moment = "after-wake"
+		s.st.clearPrepared()
 		if machineID == "" {
 			if newID, _, err := queryHostIdentity(hctx, cfg.HostServiceURL); err == nil && newID != "" {
 				machineID = newID
@@ -384,6 +415,7 @@ func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, _ *vxpgpb.JsonPayl
 		ev.Detail = "pre-capture CHECKPOINT failed"
 		resp["error"] = err.Error()
 	} else {
+		s.st.setPrepared(lsn, time.Now())
 		ev.Detail = "phase-1 pre-capture CHECKPOINT flushed bulk dirty buffers"
 	}
 	s.st.record(ev)

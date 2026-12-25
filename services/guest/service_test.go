@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -184,5 +185,45 @@ func TestForkAuditJSONSerialization(t *testing.T) {
 	}
 	if !reflect.DeepEqual(out, in) {
 		t.Fatalf("round-trip mismatch: got %+v want %+v", out, in)
+	}
+}
+
+func TestShouldSkipCheckpointLSNLogic(t *testing.T) {
+	now := time.Now()
+	maxAge := 15 * time.Second
+
+	if !shouldSkipCheckpoint("0/1A00000", now.Add(-2*time.Second), now, maxAge, 0) {
+		t.Fatalf("expected skip when walDelta==0 within maxAge")
+	}
+	if shouldSkipCheckpoint("0/1A00000", now.Add(-2*time.Second), now, maxAge, 64) {
+		t.Fatalf("must NOT skip when new WAL bytes were written (walDelta > 0)")
+	}
+	if shouldSkipCheckpoint("0/1A00000", now.Add(-20*time.Second), now, maxAge, 0) {
+		t.Fatalf("must NOT skip when PrepareCapture timestamp is stale")
+	}
+	if shouldSkipCheckpoint("", now.Add(-1*time.Second), now, maxAge, 0) {
+		t.Fatalf("must NOT skip when no PrepareCapture LSN is recorded")
+	}
+}
+
+func TestPreparedStateTakeAndClear(t *testing.T) {
+	st := &state{}
+	ts := time.Now()
+	st.setPrepared("0/2B00000", ts)
+
+	lsn, gotAt := st.takePrepared()
+	if lsn != "0/2B00000" || !gotAt.Equal(ts) {
+		t.Fatalf("unexpected takePrepared result: lsn=%q at=%v", lsn, gotAt)
+	}
+	// Second take must be empty (one-shot token per PrepareCapture)
+	if lsn2, _ := st.takePrepared(); lsn2 != "" {
+		t.Fatalf("expected empty LSN on second takePrepared, got %q", lsn2)
+	}
+
+	// Fork/wake clearPrepared must wipe any pending prepared LSN
+	st.setPrepared("0/3C00000", ts)
+	st.clearPrepared()
+	if lsn3, _ := st.takePrepared(); lsn3 != "" {
+		t.Fatalf("expected empty LSN after clearPrepared, got %q", lsn3)
 	}
 }

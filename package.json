@@ -15,10 +15,10 @@
     "verify:evidence": "node scripts/verify-evidence.mjs"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.5.0"
   },
   "dependencies": {
-    "virtax": "0.1.17"
+    "virtax": "0.1.21"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

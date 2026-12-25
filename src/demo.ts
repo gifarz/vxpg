@@ -66,13 +66,17 @@ export async function runDemo(
     const seedSQL =
       "CREATE TABLE customers (id serial primary key, email text not null, tier text not null); " +
       "INSERT INTO customers (email, tier) VALUES ('ada@virtax.dev', 'pro'), ('edsger@virtax.dev', 'team'), ('barbara@virtax.dev', 'enterprise');";
+    const mainTlsDsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${mainName}?sslmode=require`;
+    const forkTlsDsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${forkName}?sslmode=require`;
     if (hasPsql) {
       await execFileAsync(
         "psql",
-        [`postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${mainName}`, "-v", "ON_ERROR_STOP=1", "-c", seedSQL],
+        [mainTlsDsn, "-v", "ON_ERROR_STOP=1", "-c", seedSQL],
         { timeout: 20_000 },
       );
-      console.log(`Seeded 3 rows into "${mainName}" via real psql through vxpg wire proxy (:${proxy.pgPort})`);
+      console.log(
+        `Seeded 3 rows into "${mainName}" via real TLS+SCRAM psql (sslmode=require) through vxpg proxy (:${proxy.pgPort})`,
+      );
     } else {
       await runBranchSQL(client, store, mainName, seedSQL);
       console.log(`Seeded 3 rows into "${mainName}" via /vxpg.Guest/Query RPC`);
@@ -105,7 +109,7 @@ export async function runDemo(
     if (hasPsql) {
       await execFileAsync(
         "psql",
-        [`postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${forkName}`, "-v", "ON_ERROR_STOP=1", "-c", "DROP TABLE customers;"],
+        [forkTlsDsn, "-v", "ON_ERROR_STOP=1", "-c", "DROP TABLE customers;"],
         { timeout: 20_000 },
       );
     } else {
@@ -121,18 +125,20 @@ export async function runDemo(
       `Rolled back "${forkName}" to ${rb.pointId} in ${rb.rollbackMs} ms -> restored_customers=${checkRestored.rows[0]?.[0]}`,
     );
 
-    banner(`6/7 · Scale-to-Zero Hibernate & Transparent Wake-on-Connect`);
-    const hib = await hibernateBranch(client, store, mainName);
+    banner(`6/7 · Scale-to-Zero Hibernate & Transparent TLS Wake-on-Connect`);
+    const hib = await proxy.hibernateBranch(mainName);
     console.log(`Hibernated "${mainName}" in ${hib.durationMs} ms (0 worker CPU/RAM held)`);
 
     const t0 = Date.now();
     if (hasPsql) {
       const { stdout } = await execFileAsync(
         "psql",
-        [`postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${mainName}`, "-tAc", "SELECT count(*) FROM customers;"],
+        [mainTlsDsn, "-tAc", "SELECT count(*) FROM customers;"],
         { timeout: 25_000 },
       );
-      console.log(`psql Wake-on-Connect succeeded in ${Date.now() - t0} ms -> count=${stdout.trim()} (zero dropped connections)`);
+      console.log(
+        `TLS+SCRAM psql Wake-on-Connect (sslmode=require, SSLRequest -> 'S') succeeded in ${Date.now() - t0} ms -> count=${stdout.trim()} (tlsSessions=${proxy.getMetrics().tlsSessions})`,
+      );
     } else {
       const res = await runBranchSQL(client, store, mainName, "SELECT count(*)::int FROM customers;");
       console.log(`Auto-wake SQL succeeded in ${Date.now() - t0} ms -> count=${res.rows[0]?.[0]}`);

@@ -1,7 +1,8 @@
 import { performance } from "node:perf_hooks";
 import type { Client, DiskId, MachineId, NetworkId, OciMachine, OciPoint, PointId } from "virtax";
-import { guestQuery } from "./guest-rpc.js";
+import { guestMetrics, guestQuery } from "./guest-rpc.js";
 import type { StateStore } from "./store.js";
+import type { TableMetric } from "./types.js";
 import {
   DEFAULT_PG_PASSWORD,
   ensureNetwork,
@@ -53,6 +54,15 @@ export interface BisectOptions {
   onStep?: (step: BisectStep) => void;
 }
 
+export interface BisectCulpritTableDiff {
+  table: string;
+  goodRows: number | null;
+  badRows: number | null;
+  goodBytes: number | null;
+  badBytes: number | null;
+  status: "same" | "changed" | "added" | "dropped";
+}
+
 export interface BisectReport {
   branchName?: string;
   checkSql: string;
@@ -65,6 +75,11 @@ export interface BisectReport {
   lastGoodPointId: string;
   firstBadIndex: number;
   firstBadPointId: string;
+  culpritDiff?: {
+    lastGoodLsn?: string;
+    firstBadLsn?: string;
+    tables: BisectCulpritTableDiff[];
+  };
   totalMs: number;
   leakedMachines: number;
   steps: BisectStep[];
@@ -167,6 +182,7 @@ export async function bisectPoints(
 
   const totalT0 = Date.now();
   const steps: BisectStep[] = [];
+  const metricsByIndex = new Map<number, { lsn?: string; tables: TableMetric[] }>();
   let stepCounter = 0;
   let leakedMachines = 0;
 
@@ -211,6 +227,17 @@ export async function bisectPoints(
       let isGood = !check.error && matchesExpected(check.value, expectValue);
       if (isGood && opts.maxQueryMs !== undefined && check.durationMs > opts.maxQueryMs) {
         isGood = false;
+      }
+
+      if (useGuestService) {
+        try {
+          const m = await guestMetrics(client, vm.id);
+          if (!m.error && Array.isArray(m.tables)) {
+            metricsByIndex.set(index, { lsn: m.lsn || lsn, tables: m.tables });
+          }
+        } catch {
+          // best-effort telemetry for culprit diff
+        }
       }
 
       const td0 = Date.now();
@@ -291,6 +318,39 @@ export async function bisectPoints(
 
   const maxTheoreticalSteps = Math.ceil(Math.log2(pointIds.length - 1)) + (opts.verifyEndpoints ? 2 : 0);
 
+  let culpritDiff: BisectReport["culpritDiff"];
+  const goodMetrics = metricsByIndex.get(lo);
+  const badMetrics = metricsByIndex.get(hi);
+  if (goodMetrics && badMetrics) {
+    const goodMap = new Map(goodMetrics.tables.map((t) => [`${t.schema}.${t.name}`, t]));
+    const badMap = new Map(badMetrics.tables.map((t) => [`${t.schema}.${t.name}`, t]));
+    const names = Array.from(new Set([...goodMap.keys(), ...badMap.keys()])).sort();
+    const tables: BisectCulpritTableDiff[] = names.map((name) => {
+      const g = goodMap.get(name);
+      const b = badMap.get(name);
+      if (g && !b) {
+        return { table: name, goodRows: g.rowCount, badRows: null, goodBytes: g.bytes, badBytes: null, status: "dropped" };
+      }
+      if (!g && b) {
+        return { table: name, goodRows: null, badRows: b.rowCount, goodBytes: null, badBytes: b.bytes, status: "added" };
+      }
+      const same = g!.rowCount === b!.rowCount && g!.bytes === b!.bytes;
+      return {
+        table: name,
+        goodRows: g!.rowCount,
+        badRows: b!.rowCount,
+        goodBytes: g!.bytes,
+        badBytes: b!.bytes,
+        status: same ? "same" : "changed",
+      };
+    });
+    culpritDiff = {
+      lastGoodLsn: goodMetrics.lsn,
+      firstBadLsn: badMetrics.lsn,
+      tables,
+    };
+  }
+
   return {
     ...(opts.branchName ? { branchName: opts.branchName } : {}),
     checkSql: opts.checkSql,
@@ -303,6 +363,7 @@ export async function bisectPoints(
     lastGoodPointId: pointIds[lo]!,
     firstBadIndex: hi,
     firstBadPointId: pointIds[hi]!,
+    ...(culpritDiff ? { culpritDiff } : {}),
     totalMs: Date.now() - totalT0,
     leakedMachines,
     steps,
@@ -324,6 +385,17 @@ export function formatBisectReport(report: BisectReport): string {
     lines.push(
       `${String(s.step).padEnd(6)} ${String(s.index).padEnd(5)} ${s.pointId.padEnd(26)} ${s.verdict.toUpperCase().padEnd(8)} ${(s.forkReadyMs + "ms").padEnd(9)} ${(s.checkMs + "ms").padEnd(9)} ${s.actualValue ?? s.error ?? "-"}`,
     );
+  }
+  if (report.culpritDiff && report.culpritDiff.tables.length > 0) {
+    lines.push(``);
+    lines.push(
+      `Culprit table diff (${report.culpritDiff.lastGoodLsn ?? "-"} -> ${report.culpritDiff.firstBadLsn ?? "-"}):`,
+    );
+    for (const t of report.culpritDiff.tables) {
+      lines.push(
+        `  ${t.table.padEnd(28)} good=${String(t.goodRows ?? "-").padEnd(8)} bad=${String(t.badRows ?? "-").padEnd(8)} [${t.status}]`,
+      );
+    }
   }
   return lines.join("\n");
 }
