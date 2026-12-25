@@ -95,20 +95,36 @@ async function main() {
   const store = new StateStore(dbPath);
   const origUpdate = store.updateOp.bind(store);
   const origAtomicPromote = store.atomicPromoteSwap.bind(store);
+  const origUpsertBranch = store.upsertBranch.bind(store);
+  const origDeleteBranch = store.deleteBranch.bind(store);
+  const origCompleteOp = store.completeOp.bind(store);
 
   let hitCrash = false;
 
+  store.upsertBranch = (b) => {
+    if (hitCrash) return;
+    origUpsertBranch(b);
+  };
+  store.deleteBranch = (name) => {
+    if (hitCrash) return undefined;
+    return origDeleteBranch(name);
+  };
+  store.completeOp = (id) => {
+    if (hitCrash) return;
+    origCompleteOp(id);
+  };
+
   store.updateOp = (id, patch) => {
+    if (hitCrash) return;
     origUpdate(id, patch);
     if (!hitCrash && patch.step === crashAtStep) {
       hitCrash = true;
       void waitForeverAfterSignal(patch.step);
-      // Block caller synchronously via spinning? Better: throw? No — we must NOT run catch cleanup!
-      // Instead, hijack the subsequent async RPC call in the client to pause forever!
     }
   };
 
   store.atomicPromoteSwap = (params) => {
+    if (hitCrash) return;
     origAtomicPromote(params);
     if (!hitCrash && params.nextStep === crashAtStep) {
       hitCrash = true;
