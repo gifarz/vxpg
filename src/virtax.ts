@@ -554,6 +554,20 @@ export async function rollbackBranch(
     throw new Error(`Point ${resolvedPointId} has no boot disk`);
   }
 
+  const opId = `rollback-${branchName}-${Date.now().toString(36)}`;
+  store.beginOp({
+    id: opId,
+    kind: "rollback",
+    startedAt: new Date().toISOString(),
+    branch: branchName,
+    source: resolvedPointId,
+    target: branchName,
+    step: "capturing-safety-point",
+    createdMachineIds: [],
+    createdDiskIds: [],
+    createdPointIds: [],
+  });
+
   // Capture a pre-rollback safety Point by default so post-Point writes remain recoverable.
   let safetyPointId: string | undefined;
   if (options.captureSafetyPoint !== false) {
@@ -567,6 +581,7 @@ export async function rollbackBranch(
           `pre-rollback safety point (before restoring ${resolvedPointId})`,
         );
         safetyPointId = record.id;
+        store.updateOp(opId, { step: "safety-point-captured", createdPointIds: [record.id] });
       }
     } catch {
       // Best-effort: if old machine is unreachable/gone, proceed with rollback.
@@ -578,6 +593,7 @@ export async function rollbackBranch(
   const bootDisk = await withTransientRetry(() =>
     client.disk.copy(bootSrc, { name: `vxpg-${branchName}-rb-${Date.now().toString(36)}` }, { wait: true }),
   );
+  store.updateOp(opId, { step: "creating-machine", createdDiskIds: [bootDisk.id] });
   const fromImg = await withTransientRetry(() => client.image.point(point, { disk: bootDisk.id }));
   const arrival = await client.machine.create(
     {
@@ -590,6 +606,7 @@ export async function rollbackBranch(
     { wait: true },
   );
   const replacement = extractArrived(arrival) as OciMachine;
+  store.updateOp(opId, { step: "configuring-replacement", createdMachineIds: [replacement.id] });
   const rollbackMs = Date.now() - t0;
 
   if (branch.guestServiceEnabled) {
@@ -610,6 +627,7 @@ export async function rollbackBranch(
   branch.lastActivityAt = new Date().toISOString();
   branch.sourcePointId = resolvedPointId;
   store.upsertBranch(branch);
+  store.updateOp(opId, { step: "route-swapped" });
 
   // Stop & remove old machine best-effort.
   try {
@@ -622,6 +640,7 @@ export async function rollbackBranch(
   } catch {
     // ignore
   }
+  store.completeOp(opId);
 
   return { branch, pointId: resolvedPointId, oldMachineId, safetyPointId, rollbackMs };
 }

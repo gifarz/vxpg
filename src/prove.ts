@@ -1,10 +1,15 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type OciMachine, type OciPoint } from "virtax";
 import { GUEST_SERVICE_NAME } from "./guest-rpc.js";
 import { collectProvenance } from "./provenance.js";
 import { startProxy } from "./proxy.js";
-import type { StateStore } from "./store.js";
+import { reconcileCluster } from "./reconcile.js";
+import { StateStore } from "./store.js";
 import type { BranchRecord, ForkAudit } from "./types.js";
 import {
   captureBranchPoint,
@@ -146,7 +151,32 @@ export interface MultiplexedTlsContinuityResult {
   afterPromoteAllOk: boolean;
   promoteQueryMs: number;
   droppedConnections: number;
+  cancelRequestVerified: boolean;
+  cancelLatencyMs: number;
+  cancelRequestsForwarded: number;
   allSessionsSurvived: boolean;
+}
+
+export interface LiveSigkillScenarioResult {
+  scenario: string;
+  crashAtStep: string;
+  walIntegrity: string;
+  walJournalMode: string;
+  pendingOpsBeforeReconcile: number;
+  pendingOpsAfterReconcile: number;
+  orphanedMachineId?: string;
+  orphanedDiskId?: string;
+  orphanedPointId?: string;
+  machineRemovedOnCluster: boolean;
+  diskRemovedOnCluster: boolean;
+  pointRemovedOnCluster: boolean;
+  reconcileMs: number;
+  cleanAfterReconcile: boolean;
+}
+
+export interface LiveSigkillRecoveryResult {
+  scenarios: LiveSigkillScenarioResult[];
+  allPassed: boolean;
 }
 
 export interface ProofReport {
@@ -206,6 +236,7 @@ export interface ProofReport {
   cowMemoryDensity?: DensityResult;
   twoPhaseCaptureAB?: TwoPhaseCaptureResult;
   multiplexedTlsContinuity?: MultiplexedTlsContinuityResult;
+  liveSigkillRecovery?: LiveSigkillRecoveryResult;
 }
 
 function median(values: number[]): number {
@@ -1517,6 +1548,138 @@ export async function runWorkloadProof(
       };
     }
 
+    // ─── Experiment F: Live-Cluster OS SIGKILL Crash-Atomic SQLite WAL Recovery ───
+    let liveSigkillRecovery: LiveSigkillRecoveryResult | undefined;
+    {
+      console.log(
+        `[prove] Experiment F · Live-cluster OS SIGKILL SQLite WAL recovery (disk-copy orphan + machine-create orphan)...`,
+      );
+      const hereDir = dirname(fileURLToPath(import.meta.url));
+      const workerScript = join(hereDir, "live-sigkill-worker.js");
+      const tempDir = mkdtempSync(join(tmpdir(), "vxpg-live-sigkill-"));
+      const sigkillDbPath = join(tempDir, "state.db");
+      const scenarios: LiveSigkillScenarioResult[] = [];
+
+      const runLiveSigkillScenario = async (
+        scenario: string,
+        crashAtStep: "creating-machine" | "waiting-ready",
+        childName: string,
+      ): Promise<LiveSigkillScenarioResult> => {
+        const seedStore = new StateStore(sigkillDbPath);
+        const tpl = store.getTemplate();
+        if (tpl) seedStore.setTemplate(tpl);
+        for (const b of store.listBranches()) {
+          seedStore.upsertBranch(b);
+        }
+        for (const pt of store.listPoints()) {
+          seedStore.addPoint(pt);
+        }
+
+        // Spawn real Node child process against the LIVE Virtax cluster and send OS SIGKILL at crashAtStep.
+        await new Promise<void>((resolvePromise, rejectPromise) => {
+          const child = spawn(process.execPath, [workerScript, sigkillDbPath, mainName, childName, crashAtStep], {
+            stdio: ["ignore", "pipe", "pipe"],
+            env: { ...process.env },
+          });
+          let out = "";
+          let err = "";
+          let killed = false;
+          const timer = setTimeout(() => {
+            if (!killed) {
+              child.kill("SIGKILL");
+              rejectPromise(new Error(`Live SIGKILL worker timed out at ${crashAtStep}: stdout=${out} stderr=${err}`));
+            }
+          }, 120_000);
+
+          child.stdout.on("data", (d: Buffer) => {
+            out += d.toString("utf8");
+            if (!killed && out.includes(`READY_FOR_SIGKILL:${crashAtStep}`)) {
+              killed = true;
+              child.kill("SIGKILL");
+            }
+          });
+          child.stderr.on("data", (d: Buffer) => {
+            err += d.toString("utf8");
+          });
+          child.on("close", () => {
+            clearTimeout(timer);
+            if (!killed) {
+              rejectPromise(new Error(`Live SIGKILL worker exited before ${crashAtStep}: stdout=${out} stderr=${err}`));
+              return;
+            }
+            resolvePromise();
+          });
+        });
+
+        const recoverStore = new StateStore(sigkillDbPath);
+        const integrity = recoverStore.checkIntegrity();
+        const opsBefore = recoverStore.listPendingOps();
+        const op = opsBefore.find((o) => o.branch === childName);
+        const orphanedMachineId = op?.createdMachineIds[0];
+        const orphanedDiskId = op?.createdDiskIds[0];
+        const orphanedPointId = op?.createdPointIds[0];
+
+        const tr0 = Date.now();
+        await reconcileCluster(client, recoverStore, { apply: true });
+        const reconcileMs = Date.now() - tr0;
+        const opsAfter = recoverStore.listPendingOps();
+
+        // Confirm directly against the LIVE Virtax API that every orphaned resource was removed.
+        const liveMachines = await client.machine.list();
+        const liveDisks = await client.disk.list();
+        const livePoints = await client.point.list();
+        const machineRemovedOnCluster = !orphanedMachineId || !liveMachines.some((m) => m.id === orphanedMachineId);
+        const diskRemovedOnCluster = !orphanedDiskId || !liveDisks.some((d) => d.id === orphanedDiskId);
+        const pointRemovedOnCluster = !orphanedPointId || !livePoints.some((p) => p.id === orphanedPointId);
+
+        const verifyReport = await reconcileCluster(client, recoverStore, { apply: false });
+        const cleanAfterReconcile =
+          integrity.ok &&
+          opsBefore.length >= 1 &&
+          opsAfter.length === 0 &&
+          machineRemovedOnCluster &&
+          diskRemovedOnCluster &&
+          pointRemovedOnCluster &&
+          verifyReport.findings.length === 0;
+
+        console.log(
+          `  -> live SIGKILL (${scenario} @ ${crashAtStep}): WAL=${integrity.integrity}/${integrity.journalMode}, machine=${orphanedMachineId ?? "-"} removed=${machineRemovedOnCluster}, disk=${orphanedDiskId ?? "-"} removed=${diskRemovedOnCluster}, point=${orphanedPointId ?? "-"} removed=${pointRemovedOnCluster}, reconcile=${reconcileMs}ms, clean=${cleanAfterReconcile}`,
+        );
+
+        return {
+          scenario,
+          crashAtStep,
+          walIntegrity: integrity.integrity,
+          walJournalMode: integrity.journalMode,
+          pendingOpsBeforeReconcile: opsBefore.length,
+          pendingOpsAfterReconcile: opsAfter.length,
+          orphanedMachineId,
+          orphanedDiskId,
+          orphanedPointId,
+          machineRemovedOnCluster,
+          diskRemovedOnCluster,
+          pointRemovedOnCluster,
+          reconcileMs,
+          cleanAfterReconcile,
+        };
+      };
+
+      try {
+        scenarios.push(
+          await runLiveSigkillScenario("sigkill-after-disk-copy", "creating-machine", `sigkill-dsk-${stamp}`),
+        );
+        scenarios.push(
+          await runLiveSigkillScenario("sigkill-after-machine-create", "waiting-ready", `sigkill-mch-${stamp}`),
+        );
+        liveSigkillRecovery = {
+          scenarios,
+          allPassed: scenarios.every((s) => s.cleanAfterReconcile),
+        };
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    }
+
     // ─── Experiment E: Multiplexed TLS Proxy Continuity Across Hibernate/Wake & Zero-DSN Promote ───
     let multiplexedTlsContinuity: MultiplexedTlsContinuityResult | undefined;
     const promotedCleanupMachineIds: string[] = [];
@@ -1578,6 +1741,48 @@ export async function runWorkloadProof(
         const afterPromoteAllOk = phase3.every((v) => v === "2|promoted-primary") && sessions.every((s) => s.isAlive());
         const droppedConnections = sessions.filter((s) => !s.isAlive()).length;
 
+        // Phase 4: Verify real libpq SIGINT -> 16-byte PG CancelRequest (80877102) forwarding on promoted primary!
+        const cancelsBefore = proxy.getMetrics().totalCancelRequestsForwarded;
+        let cancelRequestVerified = false;
+        let cancelLatencyMs = 0;
+        {
+          const sleepTag = `vxpg_cancel_probe_${stamp}`;
+          const cancelChild = spawn(
+            "psql",
+            ["-X", "-A", "-t", "-v", "ON_ERROR_STOP=1", tlsDsn, "-c", `SELECT pg_sleep(30) AS ${sleepTag};`],
+            { stdio: ["ignore", "pipe", "pipe"] },
+          );
+          let cStderr = "";
+          cancelChild.stderr.on("data", (d: Buffer) => {
+            cStderr += d.toString("utf8");
+          });
+          const exitPromise = new Promise<number | null>((resolve) => {
+            cancelChild.on("close", (code) => resolve(code));
+          });
+          const waitActiveDeadline = Date.now() + 8_000;
+          while (Date.now() < waitActiveDeadline) {
+            const cnt = Number(
+              await psqlExec(
+                tlsDsn,
+                `SELECT count(*)::bigint FROM pg_stat_activity WHERE query LIKE '%${sleepTag}%' AND pid <> pg_backend_pid();`,
+              ).catch(() => "0"),
+            );
+            if (cnt >= 1) break;
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          const tc0 = Date.now();
+          cancelChild.kill("SIGINT");
+          await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 8_000))]);
+          cancelLatencyMs = Date.now() - tc0;
+          if (cancelChild.exitCode === null) cancelChild.kill("SIGKILL");
+          const cancelsAfter = proxy.getMetrics().totalCancelRequestsForwarded;
+          cancelRequestVerified =
+            cancelsAfter > cancelsBefore &&
+            cancelLatencyMs < 5000 &&
+            /canceling statement due to user request/i.test(cStderr);
+        }
+        const cancelRequestsForwarded = proxy.getMetrics().totalCancelRequestsForwarded - cancelsBefore;
+
         multiplexedTlsContinuity = {
           clientCount,
           tlsMode: "sslmode=require",
@@ -1593,16 +1798,20 @@ export async function runWorkloadProof(
           afterPromoteAllOk,
           promoteQueryMs,
           droppedConnections,
+          cancelRequestVerified,
+          cancelLatencyMs,
+          cancelRequestsForwarded,
           allSessionsSurvived:
             beforeHibernateAllOk &&
             afterWakeAllOk &&
             afterPromoteAllOk &&
             droppedConnections === 0 &&
             tlsSessionsVerified >= clientCount &&
-            promotedFromMachineId !== promotedToMachineId,
+            promotedFromMachineId !== promotedToMachineId &&
+            cancelRequestVerified,
         };
         console.log(
-          `  -> TLS continuity (${clientCount} sessions, sslmode=require): hibernate=${hibernateMs}ms (${hibernatedPhaseObserved}) -> wakeQuery=${wakeQueryMs}ms -> promote=${prom.promoteMs}ms (${promotedFromMachineId} -> ${promotedToMachineId}) -> promoteQuery=${promoteQueryMs}ms | dropped=${droppedConnections} survived=${multiplexedTlsContinuity.allSessionsSurvived}`,
+          `  -> TLS continuity (${clientCount} sessions, sslmode=require): hibernate=${hibernateMs}ms (${hibernatedPhaseObserved}) -> wakeQuery=${wakeQueryMs}ms -> promote=${prom.promoteMs}ms (${promotedFromMachineId} -> ${promotedToMachineId}) -> promoteQuery=${promoteQueryMs}ms | cancelRequest=${cancelRequestVerified} (${cancelLatencyMs}ms) | dropped=${droppedConnections} survived=${multiplexedTlsContinuity.allSessionsSurvived}`,
         );
       } finally {
         for (const s of sessions) s.close();
@@ -1687,6 +1896,7 @@ export async function runWorkloadProof(
       cowMemoryDensity: densityResult,
       twoPhaseCaptureAB,
       multiplexedTlsContinuity,
+      liveSigkillRecovery,
     };
   } finally {
     await proxy.close().catch(() => undefined);
@@ -1715,7 +1925,11 @@ export function formatProofMarkdown(r: ProofReport): string {
   }
   if (r.multiplexedTlsContinuity) {
     const e = r.multiplexedTlsContinuity;
-    lines.push(`- **Zero-disconnect multiplexed TLS proxy (${e.clientCount} \`${e.tlsMode}\` sessions):** survived Hibernate (${e.hibernateMs} ms) -> Wake (${e.wakeQueryMs} ms) AND Promote (${e.promoteMs} ms, \`${e.promotedFromMachineId}\` -> \`${e.promotedToMachineId}\`) with **${e.droppedConnections} dropped connections**`);
+    lines.push(`- **Zero-disconnect multiplexed TLS proxy (${e.clientCount} \`${e.tlsMode}\` sessions):** survived Hibernate (${e.hibernateMs} ms) -> Wake (${e.wakeQueryMs} ms) AND Promote (${e.promoteMs} ms, \`${e.promotedFromMachineId}\` -> \`${e.promotedToMachineId}\`) with **${e.droppedConnections} dropped connections**; PG \`CancelRequest\` (80877102) verified in **${e.cancelLatencyMs} ms**`);
+  }
+  if (r.liveSigkillRecovery) {
+    const f = r.liveSigkillRecovery;
+    lines.push(`- **Live-cluster OS \`SIGKILL\` SQLite WAL recovery:** ${f.scenarios.filter((s) => s.cleanAfterReconcile).length}/${f.scenarios.length} live cluster hard-kill scenarios recovered with **0 leaked machines, disks, or points** (\`PRAGMA integrity_check = ok\`)`);
   }
   return lines.join("\n");
 }

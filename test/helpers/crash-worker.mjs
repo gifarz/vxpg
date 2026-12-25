@@ -4,7 +4,7 @@
 // can terminate this process with an uncatchable OS-level SIGKILL.
 
 import { StateStore } from "../../dist/store.js";
-import { forkBranch, promoteBranch } from "../../dist/virtax.js";
+import { forkBranch, promoteBranch, rollbackBranch } from "../../dist/virtax.js";
 
 const [, , dbPath, apiUrl, opKind, crashAtStep] = process.argv;
 
@@ -70,6 +70,9 @@ function makeHttpClient() {
       },
     },
     point: {
+      async get(id) {
+        return rpc("/point/get", { id });
+      },
       async list() {
         return rpc("/point/list");
       },
@@ -145,6 +148,8 @@ async function main() {
     await forkBranch(gatedClient, store, "main", "dev");
   } else if (opKind === "promote") {
     await promoteBranch(gatedClient, store, "release", "main");
+  } else if (opKind === "rollback") {
+    await rollbackBranch(gatedClient, store, "main", "pnt_target");
   } else {
     throw new Error(`Unknown opKind: ${opKind}`);
   }

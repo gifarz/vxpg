@@ -2,6 +2,7 @@
 // Supports SSLRequest ('S'/'N'), GSSENCRequest, StartupMessage branch routing,
 // SCRAM-SHA-256 SASL framing, message boundary extraction, ReadyForQuery state tracking, and ErrorResponse.
 
+export const CANCEL_REQUEST_CODE = 80877102; // 0x04d2162e
 export const SSL_REQUEST_CODE = 80877103; // 0x04d2162f
 export const GSSENC_REQUEST_CODE = 80877104; // 0x04d21630
 export const PROTOCOL_VERSION_3 = 196608; // 0x00030000
@@ -11,6 +12,7 @@ export const SSL_DENY_BYTE = Buffer.from("N", "ascii");
 
 export type PacketInspectResult =
   | { kind: "incomplete" }
+  | { kind: "cancel-request"; pid: number; secretKey: number; consumed: number }
   | { kind: "ssl-request"; consumed: number }
   | { kind: "gssenc-request"; consumed: number }
   | {
@@ -30,6 +32,14 @@ export function inspectStartupPacket(buf: Buffer): PacketInspectResult {
   if (buf.length < length) return { kind: "incomplete" };
 
   const code = buf.readInt32BE(4);
+  if (code === CANCEL_REQUEST_CODE && length === 16) {
+    return {
+      kind: "cancel-request",
+      pid: buf.readInt32BE(8),
+      secretKey: buf.readInt32BE(12),
+      consumed: 16,
+    };
+  }
   if (code === SSL_REQUEST_CODE && length === 8) {
     return { kind: "ssl-request", consumed: 8 };
   }
@@ -88,6 +98,15 @@ export function parseBranchRoute(rawDatabase: string | undefined, fallbackBranch
     return { branch, database };
   }
   return { branch: clean, database: "postgres" };
+}
+
+export function encodeCancelRequest(pid: number, secretKey: number): Buffer {
+  const buf = Buffer.alloc(16);
+  buf.writeInt32BE(16, 0);
+  buf.writeInt32BE(CANCEL_REQUEST_CODE, 4);
+  buf.writeInt32BE(pid | 0, 8);
+  buf.writeInt32BE(secretKey | 0, 12);
+  return buf;
 }
 
 export function encodeStartupMessage(params: Record<string, string>, protocolVersion = PROTOCOL_VERSION_3): Buffer {

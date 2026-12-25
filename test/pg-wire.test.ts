@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { createScramClientSession, createScramServerSession } from "../src/pg-scram.js";
 import {
+  CANCEL_REQUEST_CODE,
+  encodeCancelRequest,
   encodeErrorResponse,
   encodeReadyForQuery,
   encodeSimpleQuery,
@@ -21,6 +23,18 @@ describe("pg-wire", () => {
     buf.writeInt32BE(8, 0);
     buf.writeInt32BE(SSL_REQUEST_CODE, 4);
     expect(inspectStartupPacket(buf)).toEqual({ kind: "ssl-request", consumed: 8 });
+  });
+
+  it("encodes and parses 16-byte PostgreSQL CancelRequest (80877102)", () => {
+    const buf = encodeCancelRequest(4242, 987654321);
+    expect(buf.length).toBe(16);
+    expect(buf.readInt32BE(4)).toBe(CANCEL_REQUEST_CODE);
+    expect(inspectStartupPacket(buf)).toEqual({
+      kind: "cancel-request",
+      pid: 4242,
+      secretKey: 987654321,
+      consumed: 16,
+    });
   });
 
   it("detects GSSENCRequest packet and chained negotiation + StartupMessage", () => {

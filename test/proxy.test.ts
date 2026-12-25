@@ -12,6 +12,8 @@ import {
   encodeAuthSASL,
   encodeAuthSASLContinue,
   encodeAuthSASLFinal,
+  encodeBackendKeyData,
+  encodeCancelRequest,
   encodePgFrame,
   encodeReadyForQuery,
   encodeSASLInitialResponse,
@@ -103,6 +105,8 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
   let pointCounter = 0;
   const receivedStartups: Array<{ machineId: string; params: Record<string, string> }> = [];
   const receivedQueries: string[] = [];
+  const receivedCancels: Array<{ machineId: string; pid: number; secretKey: number }> = [];
+  let nextBackendPid = 5000;
   const activeTunnels = new Set<Duplex>();
 
   const client = {
@@ -148,11 +152,18 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
         let inTx = false;
         let acc = Buffer.alloc(0);
         const scram = createScramServerSession(password);
+        const myPid = nextBackendPid++;
+        const mySecret = myPid * 17;
 
         const duplex = makeInMemoryDuplex((buf, reply) => {
           acc = Buffer.concat([acc, buf]);
           if (stage === "startup") {
             const parsed = inspectStartupPacket(acc);
+            if (parsed.kind === "cancel-request") {
+              acc = acc.subarray(parsed.consumed);
+              receivedCancels.push({ machineId, pid: parsed.pid, secretKey: parsed.secretKey });
+              return;
+            }
             if (parsed.kind !== "startup") return;
             acc = acc.subarray(parsed.consumed);
             receivedStartups.push({ machineId, params: parsed.params });
@@ -175,7 +186,14 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
               const res = scram.handleClientFinal(f.payload.toString("utf8"));
               if (res.ok && res.serverFinalMsg) {
                 stage = "ready";
-                reply(Buffer.concat([encodeAuthSASLFinal(res.serverFinalMsg), encodeAuthOk(), encodeReadyForQuery("I")]));
+                reply(
+                  Buffer.concat([
+                    encodeAuthSASLFinal(res.serverFinalMsg),
+                    encodeAuthOk(),
+                    encodeBackendKeyData(myPid, mySecret),
+                    encodeReadyForQuery("I"),
+                  ]),
+                );
               }
             } else if (stage === "ready" && f.type === "Q") {
               const sql = f.payload.toString("utf8").replace(/\0+$/, "").trim();
@@ -217,6 +235,7 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
     getHibernateCalls: () => hibernateCalls,
     receivedStartups,
     receivedQueries,
+    receivedCancels,
   };
 }
 
@@ -226,6 +245,8 @@ class TestPgClient {
   private frames: PgFrame[] = [];
   private waiter: ((f: PgFrame | null) => void) | null = null;
   closed = false;
+  backendPid = 0;
+  backendSecret = 0;
 
   constructor(stream: NodeDuplex) {
     this.stream = stream;
@@ -281,6 +302,9 @@ class TestPgClient {
         } else if (authType === 12) {
           expect(scram.verifyServerFinal(f.payload.subarray(4).toString("utf8"))).toBe(true);
         }
+      } else if (f.type === "K" && f.payload.length >= 8) {
+        this.backendPid = f.payload.readInt32BE(0);
+        this.backendSecret = f.payload.readInt32BE(4);
       } else if (f.type === "Z") {
         return { ok: true };
       }
@@ -725,6 +749,63 @@ describe("Multiplexed TLS PostgreSQL v3 Proxy", () => {
     } finally {
       c1.close();
       c2.close();
+    }
+  });
+
+  it("forwards PostgreSQL CancelRequest (80877102) to the active pinned backend tunnel", async () => {
+    const store = setupStore();
+    const now = new Date().toISOString();
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: "pnt_tpl",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+
+    const mock = makeMockClient({ mch_main: "running" });
+    const proxy = await startProxy({
+      client: mock.client,
+      store,
+      pgPort: 0,
+      uiPort: 0,
+      reaperIntervalMs: 60_000,
+    });
+    proxies.push(proxy);
+
+    const { client: pg } = await openTlsPgClient(proxy.pgPort);
+    try {
+      expect((await pg.startupAndAuth({ user: "postgres", database: "main" }, "vxpg")).ok).toBe(true);
+      expect(pg.backendPid).toBeGreaterThan(0);
+      expect(pg.backendSecret).toBeGreaterThan(0);
+
+      // Pin backend via an open transaction so CancelRequest maps client key -> backend key.
+      expect((await pg.query("BEGIN")).txStatus).toBe("T");
+
+      const cancelSock = await openTcp(proxy.pgPort);
+      cancelSock.write(encodeCancelRequest(pg.backendPid, pg.backendSecret));
+      await new Promise<void>((r) => cancelSock.once("close", () => r()));
+
+      await new Promise((r) => setTimeout(r, 40));
+      expect(mock.receivedCancels).toHaveLength(1);
+      expect(mock.receivedCancels[0]).toEqual({
+        machineId: "mch_main",
+        pid: 5000,
+        secretKey: 5000 * 17,
+      });
+      expect(proxy.getMetrics().totalCancelRequestsForwarded).toBe(1);
+
+      expect((await pg.query("COMMIT")).txStatus).toBe("I");
+    } finally {
+      pg.close();
     }
   });
 });

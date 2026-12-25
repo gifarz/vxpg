@@ -10,8 +10,8 @@ import { StateStore } from "../src/store.js";
 
 interface MockClusterState {
   machines: Map<string, { id: string; name: string; phase: string; labels?: Record<string, string>; tags?: string[] }>;
-  points: Map<string, { id: string; name: string; phase: string; bootDiskId: string }>;
-  disks: Map<string, { id: string; name: string }>;
+  points: Map<string, { id: string; name: string; phase: string; bootDiskId: string; disks: { boot: string } }>;
+  disks: Map<string, { id: string; name: string; frozen: boolean; attachedTo?: string }>;
 }
 
 async function startStatefulMockCluster(): Promise<{
@@ -52,8 +52,8 @@ async function startStatefulMockCluster(): Promise<{
         const id = `pnt_sigkill_${seq++}`;
         const bootDiskId = `dsk_pt_${seq++}`;
         const name = String(body.name ?? `vxpg-pt-${id}`);
-        const pt = { id, name, phase: "ready", bootDiskId, disks: { boot: { id: bootDiskId } } };
-        state.points.set(id, { id, name, phase: "ready", bootDiskId });
+        const pt = { id, name, phase: "ready", bootDiskId, disks: { boot: bootDiskId } };
+        state.points.set(id, pt);
         return ok({ arrived: pt, ...pt });
       }
       case "/machine/create": {
@@ -89,9 +89,18 @@ async function startStatefulMockCluster(): Promise<{
       }
       case "/disk/copy": {
         const id = `dsk_copy_${seq++}`;
-        const d = { id, name: String(body.name ?? id) };
+        const d = { id, name: String(body.name ?? id), frozen: false };
         state.disks.set(id, d);
         return ok(d);
+      }
+      case "/point/get": {
+        const p = state.points.get(String(body.id));
+        if (!p) {
+          res.writeHead(404);
+          res.end("not found");
+          return;
+        }
+        return ok(p);
       }
       case "/point/list":
         return ok(Array.from(state.points.values()));
@@ -123,6 +132,14 @@ async function startStatefulMockCluster(): Promise<{
         state.machines.delete(id);
       },
     },
+    disk: {
+      async list() {
+        return Array.from(state.disks.values()).filter((d) => !d.attachedTo);
+      },
+      async remove(id: string) {
+        state.disks.delete(id);
+      },
+    },
     point: {
       async list() {
         return Array.from(state.points.values());
@@ -141,7 +158,7 @@ async function startStatefulMockCluster(): Promise<{
   };
 }
 
-function runWorkerAndSigkillAt(dbPath: string, apiUrl: string, opKind: "fork" | "promote", crashAtStep: string): Promise<void> {
+function runWorkerAndSigkillAt(dbPath: string, apiUrl: string, opKind: "fork" | "promote" | "rollback", crashAtStep: string): Promise<void> {
   const workerPath = resolve("test/helpers/crash-worker.mjs");
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, [workerPath, dbPath, apiUrl, opKind, crashAtStep], {
@@ -315,5 +332,69 @@ describe("SQLite WAL Crash-Atomic Recovery under real OS SIGKILL", () => {
     expect(store.listPendingOps()).toHaveLength(0);
     expect(cluster.state.machines.has("mch_main")).toBe(true);
     expect(cluster.state.machines.has("mch_release")).toBe(true);
+  });
+
+  it("cleans up orphaned VirtaX Disks after SIGKILL between disk.copy and machine.create", async () => {
+    const { dbPath, cluster } = await setupClusterAndDb();
+
+    await runWorkerAndSigkillAt(dbPath, cluster.url, "fork", "creating-machine");
+
+    // Disk was copied on the cluster before SIGKILL prevented machine.create.
+    expect(cluster.state.disks.size).toBe(1);
+    expect(cluster.state.machines.size).toBe(2);
+
+    const store = new StateStore(dbPath);
+    expect(store.checkIntegrity()).toEqual({ ok: true, integrity: "ok", journalMode: "wal" });
+    expect(store.listPendingOps()).toHaveLength(1);
+    expect(store.listPendingOps()[0]!.createdDiskIds).toHaveLength(1);
+
+    const report = await reconcileCluster(cluster.client, store, { apply: true });
+    expect(report.summary.orphanDisks).toBe(1);
+    expect(report.summary.pendingOps).toBe(1);
+    expect(cluster.state.disks.size).toBe(0); // Orphaned VirtaX Disk removed!
+    expect(store.listPendingOps()).toHaveLength(0);
+
+    const verify = await reconcileCluster(cluster.client, store, { apply: false });
+    expect(verify.findings).toHaveLength(0);
+  });
+
+  it("tracks rollbackBranch in pending_ops and cleans orphaned rollback disks after SIGKILL", async () => {
+    const { dbPath, cluster } = await setupClusterAndDb();
+    const targetPt = {
+      id: "pnt_target",
+      name: "vxpg-main-target",
+      phase: "ready",
+      bootDiskId: "dsk_target_boot",
+      disks: { boot: "dsk_target_boot" },
+    };
+    cluster.state.points.set(targetPt.id, targetPt);
+
+    const s0 = new StateStore(dbPath);
+    s0.addPoint({
+      id: targetPt.id,
+      name: targetPt.name,
+      branchName: "main",
+      parentMachineId: "mch_main",
+      bootDiskId: targetPt.bootDiskId,
+      createdAt: new Date().toISOString(),
+    });
+
+    await runWorkerAndSigkillAt(dbPath, cluster.url, "rollback", "creating-machine");
+
+    expect(cluster.state.disks.size).toBe(1);
+    const store = new StateStore(dbPath);
+    expect(store.checkIntegrity()).toEqual({ ok: true, integrity: "ok", journalMode: "wal" });
+    // Original main route MUST stay intact on mch_main!
+    expect(store.getBranch("main")?.machineId).toBe("mch_main");
+    expect(store.listPendingOps()).toHaveLength(1);
+    expect(store.listPendingOps()[0]!.kind).toBe("rollback");
+    expect(store.listPendingOps()[0]!.createdDiskIds).toHaveLength(1);
+
+    const report = await reconcileCluster(cluster.client, store, { apply: true });
+    expect(report.summary.orphanDisks).toBe(1);
+    expect(report.summary.pendingOps).toBe(1);
+    expect(cluster.state.disks.size).toBe(0);
+    expect(store.listPendingOps()).toHaveLength(0);
+    expect(store.getBranch("main")?.machineId).toBe("mch_main");
   });
 });

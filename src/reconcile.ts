@@ -1,9 +1,9 @@
-import type { Client, MachineId, PointId } from "virtax";
+import type { Client, DiskId, MachineId, PointId } from "virtax";
 import type { StateStore } from "./store.js";
 import type { PendingOp } from "./types.js";
 
 export interface ReconcileFinding {
-  kind: "orphan-machine" | "orphan-point" | "stale-branch" | "pending-op";
+  kind: "orphan-machine" | "orphan-point" | "orphan-disk" | "stale-branch" | "pending-op";
   id: string;
   name?: string;
   detail: string;
@@ -19,6 +19,7 @@ export interface ReconcileReport {
   summary: {
     orphanMachines: number;
     orphanPoints: number;
+    orphanDisks: number;
     staleBranches: number;
     pendingOps: number;
     cleanedCount: number;
@@ -43,8 +44,11 @@ export async function reconcileCluster(
 
   const knownBranchMachineIds = new Set(store.listBranches().map((b) => b.machineId));
   const knownPointIds = new Set(store.listPoints().map((p) => p.id));
+  const knownDiskIds = new Set<string>(store.listPoints().map((p) => p.bootDiskId).filter(Boolean));
   const tpl = store.getTemplate();
   if (tpl?.pointId) knownPointIds.add(tpl.pointId);
+  if (tpl?.baseDiskId) knownDiskIds.add(tpl.baseDiskId);
+  if (tpl?.pointDiskId) knownDiskIds.add(tpl.pointDiskId);
 
   // 1. Scan cluster machines for vxpg-labeled orphans not present in state.json
   const liveMachineIds = new Set<string>();
@@ -136,6 +140,35 @@ export async function reconcileCluster(
     // non-fatal
   }
 
+  // 3b. Scan cluster for unused orphan vxpg-* disks (e.g., SIGKILL between disk.copy and machine.create)
+  try {
+    if (client.disk && typeof client.disk.list === "function") {
+      const unusedDisks = await client.disk.list({ unused: true });
+      for (const d of unusedDisks) {
+        if (!d.frozen && typeof d.name === "string" && d.name.startsWith("vxpg-") && !knownDiskIds.has(d.id)) {
+          const finding: ReconcileFinding = {
+            kind: "orphan-disk",
+            id: d.id,
+            name: d.name,
+            detail: `Unused cluster disk "${d.name}" (${d.id}) is untracked in SQLite WAL state`,
+            cleaned: false,
+          };
+          if (apply) {
+            try {
+              await client.disk.remove(d.id as DiskId);
+              finding.cleaned = true;
+            } catch (err) {
+              finding.error = err instanceof Error ? err.message : String(err);
+            }
+          }
+          findings.push(finding);
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
   // 4. Inspect interrupted pending operations from the local crash-safe journal
   for (const op of pendingOps) {
     const finding: ReconcileFinding = {
@@ -153,6 +186,15 @@ export async function reconcileCluster(
             await client.machine.remove(mid as MachineId, { disks: "all" });
           } catch {
             // already cleaned above or missing
+          }
+        }
+      }
+      for (const did of op.createdDiskIds) {
+        if (!knownDiskIds.has(did)) {
+          try {
+            await client.disk.remove(did as DiskId);
+          } catch {
+            // already removed with machine or missing
           }
         }
       }
@@ -174,6 +216,7 @@ export async function reconcileCluster(
   const summary = {
     orphanMachines: findings.filter((f) => f.kind === "orphan-machine").length,
     orphanPoints: findings.filter((f) => f.kind === "orphan-point").length,
+    orphanDisks: findings.filter((f) => f.kind === "orphan-disk").length,
     staleBranches: findings.filter((f) => f.kind === "stale-branch").length,
     pendingOps: findings.filter((f) => f.kind === "pending-op").length,
     cleanedCount: findings.filter((f) => f.cleaned).length,
@@ -190,11 +233,11 @@ export async function reconcileCluster(
 
 export function formatReconcileReport(r: ReconcileReport): string {
   if (r.findings.length === 0) {
-    return `[OK] Cluster state is clean (0 orphan machines, 0 orphan points, 0 stale branches, 0 pending ops).`;
+    return `[OK] Cluster state is clean (0 orphan machines, 0 orphan points, 0 orphan disks, 0 stale branches, 0 pending ops).`;
   }
   const lines: string[] = [];
   lines.push(
-    `Reconcile (${r.applied ? "APPLY" : "DRY-RUN"}): ${r.summary.orphanMachines} orphan machine(s), ${r.summary.orphanPoints} orphan point(s), ${r.summary.staleBranches} stale branch(es), ${r.summary.pendingOps} pending op(s)`,
+    `Reconcile (${r.applied ? "APPLY" : "DRY-RUN"}): ${r.summary.orphanMachines} orphan machine(s), ${r.summary.orphanPoints} orphan point(s), ${r.summary.orphanDisks} orphan disk(s), ${r.summary.staleBranches} stale branch(es), ${r.summary.pendingOps} pending op(s)`,
   );
   for (const f of r.findings) {
     const tag = f.cleaned ? "[CLEANED]" : f.error ? "[ERROR]  " : "[FOUND]  ";

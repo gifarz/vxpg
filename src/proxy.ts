@@ -11,6 +11,7 @@ import {
   encodeAuthSASLContinue,
   encodeAuthSASLFinal,
   encodeBackendKeyData,
+  encodeCancelRequest,
   encodeErrorResponse,
   encodeParameterStatus,
   encodeReadyForQuery,
@@ -72,6 +73,7 @@ export interface RunningProxy {
     idleBackends: number;
     tlsSessions: number;
     totalQueriesRouted: number;
+    totalCancelRequestsForwarded: number;
     totalHibernatesPreservingClients: number;
     totalPromotesPreservingClients: number;
   };
@@ -137,8 +139,36 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   let nextClientId = 1000;
   let tlsSessions = 0;
   let totalQueriesRouted = 0;
+  let totalCancelRequestsForwarded = 0;
   let totalHibernatesPreservingClients = 0;
   let totalPromotesPreservingClients = 0;
+
+  // Map "${clientId}:${clientSecret}" -> active multiplexed session for PG CancelRequest (Ctrl+C) forwarding.
+  const clientSessions = new Map<string, { branchName: string; getPinned: () => PgBackendConnection | null }>();
+
+  const forwardCancelRequest = async (pid: number, secretKey: number): Promise<void> => {
+    const entry = clientSessions.get(`${pid}:${secretKey}`);
+    if (!entry) return;
+    const backend = entry.getPinned();
+    if (!backend || !backend.isAlive() || !backend.backendPid) return;
+    try {
+      const cancelTunnel = await client.machine.tunnel(backend.machineId as MachineId, 5432);
+      try {
+        await cancelTunnel.write(encodeCancelRequest(backend.backendPid, backend.backendSecret));
+        await cancelTunnel.end().catch(() => undefined);
+        totalCancelRequestsForwarded++;
+        emit({
+          type: "cancel",
+          branch: entry.branchName,
+          detail: `Forwarded PG CancelRequest for client pid=${pid} -> backend pid=${backend.backendPid} (${backend.machineId})`,
+        });
+      } finally {
+        await cancelTunnel.close().catch(() => undefined);
+      }
+    } catch {
+      // Best-effort per PostgreSQL CancelRequest protocol (no client reply).
+    }
+  };
 
   const emit = (ev: Omit<ProxyEvent, "at">) => {
     const full: ProxyEvent = { at: new Date().toISOString(), ...ev };
@@ -419,6 +449,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         const inspected = inspectStartupPacket(buffer);
         if (inspected.kind === "incomplete") return;
 
+        if (inspected.kind === "cancel-request") {
+          rawSocket.end();
+          void forwardCancelRequest(inspected.pid, inspected.secretKey);
+          return;
+        }
+
         if (inspected.kind === "gssenc-request") {
           buffer = buffer.subarray(inspected.consumed);
           stream.write(SSL_DENY_BYTE);
@@ -547,6 +583,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     let user = "postgres";
     let targetDb = "postgres";
     let clientAppName = "vxpg-client";
+    let sessionKey: string | null = null;
 
     // Startup buffer + frame queue
     let rawBuf: Buffer = Buffer.alloc(0);
@@ -599,6 +636,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       clearTimeout(startupTimer);
       clientSockets.delete(rawSocket);
       clientSockets.delete(stream);
+      if (sessionKey) {
+        clientSessions.delete(sessionKey);
+        sessionKey = null;
+      }
       if (pinned) {
         // Never return an in-flight or mid-transaction backend to pool on client drop.
         releasePinned(false);
@@ -867,7 +908,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     const completeClientReady = async () => {
       clearTimeout(startupTimer);
       stage = "ready";
-      const secret = Math.floor(Math.random() * 0x7fffffff);
+      const secret = Math.floor(Math.random() * 0x7fffffff) || 1;
+      sessionKey = `${clientId}:${secret}`;
+      clientSessions.set(sessionKey, {
+        branchName: boundBranch!,
+        getPinned: () => pinned,
+      });
       const readyPayload = Buffer.concat([
         encodeAuthOk(),
         encodeParameterStatus("server_version", "17.4 (vxpg)"),
@@ -898,6 +944,13 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         while (stage === "startup") {
           const inspected = inspectStartupPacket(rawBuf);
           if (inspected.kind === "incomplete") return;
+
+          if (inspected.kind === "cancel-request") {
+            rawBuf = rawBuf.subarray(inspected.consumed);
+            stream.end();
+            void forwardCancelRequest(inspected.pid, inspected.secretKey);
+            return;
+          }
 
           if (inspected.kind === "gssenc-request") {
             rawBuf = rawBuf.subarray(inspected.consumed);
@@ -1215,6 +1268,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         idleBackends: countIdleBackends(),
         tlsSessions,
         totalQueriesRouted,
+        totalCancelRequestsForwarded,
         totalHibernatesPreservingClients,
         totalPromotesPreservingClients,
       };

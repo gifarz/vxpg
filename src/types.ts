@@ -147,7 +147,7 @@ export interface GuestMetricsResponse {
 
 export interface ProxyEvent {
   at: string;
-  type: "connect" | "disconnect" | "wake-start" | "wake-done" | "wake-error" | "auto-hibernate" | "branch" | "rollback" | "promote" | "error";
+  type: "connect" | "disconnect" | "cancel" | "wake-start" | "wake-done" | "wake-error" | "auto-hibernate" | "branch" | "rollback" | "promote" | "error";
   branch?: string;
   detail: string;
   durationMs?: number;
