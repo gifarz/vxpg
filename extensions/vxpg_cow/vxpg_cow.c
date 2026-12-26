@@ -469,9 +469,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		pfree(pages);
 
 	t1 = GetCurrentTimestamp();
-	elapsed_us = TimestampDifferenceMicroseconds(t0, t1);
-	if (elapsed_us < 0)
-		elapsed_us = 0;
+	elapsed_us = (t1 > t0) ? (int64) (t1 - t0) : 0;
 
 	if (vxpg_shmem != NULL)
 	{
