@@ -399,6 +399,10 @@ export async function runProofV7Extensions(params: {
 
   // ─── Experiment I: virtax_host.ko Hint-Bit CoW Amplification A/B + vxpg-host /cow-telemetry ───
   console.log(`[prove] Experiment I · virtax_host.ko PostgreSQL hint-bit CoW A/B (unfrozen vs VACUUM FREEZE)...`);
+  // Pin Exp I source & CoW forks onto the profiled worker (worker-0) so multi-worker clusters sample the exact VMM in /proc.
+  const expIWorkers = (await client.node.list({ kind: "worker" }).catch(() => [])).filter((w) => w.health !== "dead");
+  const profiledWorker = (expIWorkers.find((w) => w.name === "worker-0") ?? expIWorkers[0])?.name;
+
   const cowRows = 80_000;
   const cowMem = 384;
   const cowSrcName = `prove-cow-src-${stamp}`;
@@ -408,6 +412,7 @@ export async function runProofV7Extensions(params: {
       {
         name: cowSrcName,
         from: await client.image.oci(cowDsk.id),
+        ...(profiledWorker ? { on: profiledWorker } : {}),
         cpus: 1,
         memory: MiB(cowMem),
         devices: [client.machine.device.net({ name: "eth0", network: sharedNetId })],
@@ -488,7 +493,12 @@ export async function runProofV7Extensions(params: {
       const img = await withTransientRetry(() => client.image.point(pt, { disk: dsk.id }));
       const vm = extractArrived(
         await client.machine.create(
-          { name: `prove-cow-${label}-${stamp}`, from: img, devices: [client.machine.device.net({ name: "eth0", network: sharedNetId })] },
+          {
+            name: `prove-cow-${label}-${stamp}`,
+            from: img,
+            ...(profiledWorker ? { on: profiledWorker } : {}),
+            devices: [client.machine.device.net({ name: "eth0", network: sharedNetId })],
+          },
           { wait: true },
         ),
       ) as OciMachine;
@@ -835,13 +845,22 @@ export async function runProofV7Extensions(params: {
         encodeSync(),
       ]);
 
-      const destWorker = aliveWorkers.find((w) => w.name !== br.workerNode)!.name;
-      const moved = await proxy.moveBranch(mwName, { to: destWorker, heldStillAtMostMs: 150 });
+      const liveBefore = await client.machine.get(br.machineId as MachineId);
+      const curWorker = liveBefore.on;
+      const destWorker = aliveWorkers.find((w) => w.name !== curWorker)!.name;
+      const moved = await proxy.moveBranch(mwName, { to: destWorker, heldStillAtMostMs: 250 });
       const afterMove = await cli.runExtended([encodeBind("mw_stmt"), encodeExecute(), encodeSync()]);
 
-      // Capture recovery Point on destWorker, then fail over back to original worker
+      // Capture & pin recovery Point on destWorker, then fail over back to original worker
       const origWorker = moved.fromWorker as any;
-      const capPt = await client.machine.capture(br.machineId as MachineId, { name: `vxpg-${mwName}-fo-${stamp}` }, { wait: true });
+      const capPt = await withTransientRetry(() =>
+        client.machine.capture(br.machineId as MachineId, { name: `vxpg-${mwName}-fo-${stamp}` }, { wait: true }),
+      ) as OciPoint;
+      try {
+        await client.point.pin(capPt.id, { on: [origWorker] });
+      } catch {
+        // non-fatal if point is already available across workers
+      }
       const capDisk = capPt.disks["boot"] ?? Object.values(capPt.disks)[0]!;
       store.addPoint({
         id: capPt.id,

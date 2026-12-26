@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type OciMachine, type OciPoint } from "virtax";
+import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type NodeName, type OciMachine, type OciPoint } from "virtax";
 import { bisectPoints, type BisectReport, type BisectStep } from "./bisect.js";
 import { GUEST_SERVICE_NAME } from "./guest-rpc.js";
 import {
@@ -712,7 +712,7 @@ async function createPostgresVM(
   baseDiskId: DiskId,
   networkId: NetworkId,
   guestEnabled: boolean,
-  opts: { cpus: number; memoryMiB: number; sharedBuffers: string; maxConnections?: number; extraArgs?: string[] },
+  opts: { cpus: number; memoryMiB: number; sharedBuffers: string; maxConnections?: number; extraArgs?: string[]; on?: NodeName },
 ): Promise<OciMachine> {
   const dsk = await withTransientRetry(() =>
     client.disk.copy(baseDiskId, { name: `${name}-boot` }, { wait: true }),
@@ -721,6 +721,7 @@ async function createPostgresVM(
     {
       name,
       from: await client.image.oci(dsk.id),
+      ...(opts.on ? { on: opts.on } : {}),
       cpus: opts.cpus,
       memory: MiB(opts.memoryMiB),
       devices: [client.machine.device.net({ name: "eth0", network: networkId })],
@@ -1400,12 +1401,16 @@ export async function runWorkloadProof(
     if (densityCount > 0) {
       console.log(`[prove] Experiment C · ${densityCount}-branch CoW RAM density vs independent DBs...`);
       const guestMem = 384;
+      // Pin all density VMs onto the sampled worker (worker-0) so multi-worker clusters measure true same-host CoW sharing cleanly.
+      const aliveW = (await client.node.list({ kind: "worker" }).catch(() => [])).filter((w) => w.health !== "dead");
+      const densityWorker: NodeName | undefined = (aliveW.find((w) => w.name === "worker-0") ?? aliveW[0])?.name;
       const srcName = `prove-dsrc-${stamp}`;
       const srcVm = await createPostgresVM(client, srcName, baseDiskId, netId, guestEnabled, {
         cpus: 1,
         memoryMiB: guestMem,
         sharedBuffers: "128MB",
         maxConnections: 32,
+        ...(densityWorker ? { on: densityWorker } : {}),
       });
       registerTempBranch(srcName, srcVm, guestMem);
       let dPoint: OciPoint | undefined;
@@ -1440,7 +1445,12 @@ export async function runWorkloadProof(
           const dsk = await withTransientRetry(() => client.disk.copy(dBootDisk, { name: `${fname}-d` }, { wait: true }));
           const img = await withTransientRetry(() => client.image.point(dPoint!, { disk: dsk.id }));
           const arr = await client.machine.create(
-            { name: fname, from: img, devices: [client.machine.device.net({ name: "eth0", network: netId })] },
+            {
+              name: fname,
+              from: img,
+              ...(densityWorker ? { on: densityWorker } : {}),
+              devices: [client.machine.device.net({ name: "eth0", network: netId })],
+            },
             { wait: true },
           );
           const fm = extractArrived(arr) as OciMachine;
@@ -1476,6 +1486,7 @@ export async function runWorkloadProof(
             memoryMiB: guestMem,
             sharedBuffers: "128MB",
             maxConnections: 32,
+            ...(densityWorker ? { on: densityWorker } : {}),
           });
           indIds.push(im.id);
           indNames.push(iname);
