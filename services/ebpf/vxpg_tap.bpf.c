@@ -1,3 +1,4 @@
+//go:build ignore
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
  * vxpg_tap.bpf.c — Passive, fail-open CO-RE eBPF TCX probe for Virtax microVM TAPs.
