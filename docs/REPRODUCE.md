@@ -16,12 +16,12 @@ npm run verify:evidence
 - Every Experiment A trial: `0` failed writer transactions, postmaster start continuity, distinct `WhoIs` machine ID, `forkAudit` health (`terminatedBackends >= 1`, `droppedReplicationSlots >= 1`, `disabledSubscriptions >= 1` when logical subscription proof is enabled, zero `auditErrors`), recomputed medians/ratios/min/max/maxCommit/maxGap.
 - Every Experiment B pair: recomputed warm/cold first-query medians, ratio of medians, median per-pair speedup, zero/lower warm shared disk reads, and recomputed repeat-query medians.
 - Experiment C symmetry: `queryVerifiedBranches.cow === branchCount` and `queryVerifiedBranches.independent === branchCount`, recomputed idle and post-query worker RAM deltas and savings percentages.
-- Experiment D (`twoPhaseCaptureAB`): recomputed single-phase vs two-phase `HOOK_BEFORE_CAPTURE` medians, `PrepareCapture` pre-flush median, hook reduction ratio & percentage, and `allTwoPhaseWithinHookBudget === true`.
+- Experiment D (`twoPhaseCaptureAB`): recomputed single-phase vs two-phase `HOOK_BEFORE_CAPTURE` medians, `PrepareCapture` pre-flush median, honest end-to-end `medianTwoPhaseTotalMs`, hook reduction ratio & percentage, and `allTwoPhaseWithinHookBudget === true`.
 - Experiment E (`multiplexedTlsContinuity`): `>= 4` verified `sslmode=require` TLS sessions surviving both Hibernate→Wake (`phase=hibernated`) and zero-DSN Promote (`promotedFromMachineId !== promotedToMachineId`) with `0` dropped connections, plus live PG `CancelRequest (80877102)` forwarding verified (`cancelRequestVerified === true`).
 - Experiment F (`liveSigkillRecovery`): `>= 2` real OS `SIGKILL` (`kill -9`) scenarios against the live VirtaX cluster (`creating-machine` after `disk.copy` and `waiting-ready` after `machine.create`), verifying `PRAGMA integrity_check = ok`, `journal_mode = wal`, and 0 leaked VirtaX machines, disks, or points after `reconcile --apply`.
 - Experiment G (`liveTrafficShadow`): `>= 4` concurrent `sslmode=require` TLS+SCRAM clients shadowing live traffic onto both a safe candidate (`>= 60` replayed queries, `0` error/checksum divergences, gate PASS) and a broken candidate (silent row mutation + `DROP COLUMN sku` → `SQLSTATE 42703` + `DataRow` SHA-256 divergences detected, `--shadow-gate` blocks promote with `main` untouched).
 - Experiment H (`livePointBisect`): `16` chronological VirtaX Points with hidden corruption injected at Point `#11`, verifying `vxpg bisect` isolates exact `firstBadPointId` in `<= ceil(log2(15)) = 4` CoW forks with `0` leaked VMs.
-- Byte-for-byte mirror equality between `docs/bench-results-virtax-0.1.20-l3.json` ↔ `site/bench-results.json` and `docs/proof-virtax-0.1.20.json` ↔ `site/proof-results.json`.
+- Byte-for-byte mirror equality between `docs/bench-results-virtax-0.1.21-l3.json` ↔ `site/bench-results.json` and `docs/proof-virtax-0.1.21.json` ↔ `site/proof-results.json`.
 
 ## 2. Live Cluster Setup
 
@@ -54,7 +54,7 @@ node dist/cli.js doctor
 ## 3. Running Micro-Benchmarks (`n = 3`)
 
 ```bash
-node dist/cli.js bench --runs 3 --out docs/bench-results-virtax-0.1.20-l3.json
+node dist/cli.js bench --runs 3 --out docs/bench-results-virtax-0.1.21-l3.json
 ```
 
 `bench.ts` automatically records `commit` (`git rev-parse HEAD`), live registered `serviceImages` / `serviceImagesTag` (queried from `client.guestService.list()` & `client.hostService.list()`), and `environment`.
@@ -72,7 +72,7 @@ node dist/cli.js prove \
   --memory 1024 \
   --shared-buffers 320MB \
   --worker-mem-cmd "cat /proc/meminfo" \
-  --out docs/proof-virtax-0.1.20.json
+  --out docs/proof-virtax-0.1.21.json
 ```
 
 When running the CLI outside the Virtax worker node (for example, from an outer host against a nested KVM worker reachable via SSH), pass `--worker-mem-cmd`:
@@ -92,7 +92,7 @@ node dist/cli.js prove \
   --memory 2048 \
   --shared-buffers 1GB \
   --worker-mem-cmd "cat /proc/meminfo" \
-  --out docs/proof-virtax-0.1.20.json
+  --out docs/proof-virtax-0.1.21.json
 ```
 
 Experiment A automatically exercises:

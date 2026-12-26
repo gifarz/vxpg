@@ -200,6 +200,7 @@ function verifyProof(path) {
     const expPrep = Math.round(median(ab.pairs.map((p) => p.twoPhasePrepareMs)));
     const expSingleCap = Math.round(median(ab.pairs.map((p) => p.singlePhaseCaptureMs)));
     const expTwoCap = Math.round(median(ab.pairs.map((p) => p.twoPhaseCaptureMs)));
+    const expTwoTotal = Math.round(median(ab.pairs.map((p) => p.twoPhasePrepareMs + p.twoPhaseCaptureMs)));
     const expRatio = round(expSingleHook / Math.max(1, expTwoHook), 2);
     const expPct = round((1 - expTwoHook / Math.max(1, expSingleHook)) * 100, 1);
     assert(ab.medianSinglePhaseHookMs === expSingleHook, `${path}: medianSinglePhaseHookMs mismatch`);
@@ -207,6 +208,7 @@ function verifyProof(path) {
     assert(ab.medianTwoPhasePrepareMs === expPrep, `${path}: medianTwoPhasePrepareMs mismatch`);
     assert(ab.medianSinglePhaseCaptureMs === expSingleCap, `${path}: medianSinglePhaseCaptureMs mismatch`);
     assert(ab.medianTwoPhaseCaptureMs === expTwoCap, `${path}: medianTwoPhaseCaptureMs mismatch`);
+    assert(ab.medianTwoPhaseTotalMs === expTwoTotal, `${path}: medianTwoPhaseTotalMs ${ab.medianTwoPhaseTotalMs} != ${expTwoTotal}`);
     assert(ab.hookReductionRatio === expRatio, `${path}: hookReductionRatio mismatch`);
     assert(ab.hookReductionPct === expPct, `${path}: hookReductionPct mismatch`);
     assert(ab.allTwoPhaseWithinHookBudget === true, `${path}: two-phase hook exceeded 5s budget`);
@@ -299,7 +301,7 @@ function verifyProof(path) {
     .join(", ");
 
   console.log(
-    `[OK]   ${path} (${totalPassed}/${totalChecks} invariants, ${cwf.medianSpeedupVsDumpRestore}x median / ${cwf.ratioOfMedians}x ratio vs pg_dump/restore, ${wsb.medianFirstQuerySpeedup}x warm first query, repeat ${warmRepeatMed}ms warm vs ${coldRepeatMed}ms cold, ${data.cowMemoryDensity.idleMemorySavingsPct}% idle / ${data.cowMemoryDensity.memorySavingsPct}% post-query RAM saved, PrepareCapture ${data.twoPhaseCaptureAB.medianTwoPhaseHookMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseHookMs}ms (${data.twoPhaseCaptureAB.hookReductionRatio}x), TLS ${data.multiplexedTlsContinuity.clientCount}/${data.multiplexedTlsContinuity.clientCount} survived + CancelRequest ${data.multiplexedTlsContinuity.cancelLatencyMs}ms, live SIGKILL ${data.liveSigkillRecovery.scenarios.length}/${data.liveSigkillRecovery.scenarios.length} clean${extraSummary ? `, ${extraSummary}` : ""}, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (${totalPassed}/${totalChecks} invariants, ${cwf.medianSpeedupVsDumpRestore}x median / ${cwf.ratioOfMedians}x ratio vs pg_dump/restore, ${wsb.medianFirstQuerySpeedup}x warm first query, repeat ${warmRepeatMed}ms warm vs ${coldRepeatMed}ms cold, ${data.cowMemoryDensity.idleMemorySavingsPct}% idle / ${data.cowMemoryDensity.memorySavingsPct}% post-query RAM saved, PrepareCapture hook ${data.twoPhaseCaptureAB.medianTwoPhaseHookMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseHookMs}ms (${data.twoPhaseCaptureAB.hookReductionRatio}x in-hook, e2e ${data.twoPhaseCaptureAB.medianTwoPhaseTotalMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseCaptureMs}ms), TLS ${data.multiplexedTlsContinuity.clientCount}/${data.multiplexedTlsContinuity.clientCount} survived + CancelRequest ${data.multiplexedTlsContinuity.cancelLatencyMs}ms, live SIGKILL ${data.liveSigkillRecovery.scenarios.length}/${data.liveSigkillRecovery.scenarios.length} clean${extraSummary ? `, ${extraSummary}` : ""}, sha256=${sha256(raw)})`,
   );
   return raw;
 }
@@ -312,8 +314,8 @@ function verifyMirror(docsPath, sitePath, docsRaw) {
   console.log(`[OK]   mirror ${sitePath} === ${docsPath} (byte-for-byte)`);
 }
 
-const benchDocs = resolve("docs/bench-results-virtax-0.1.20-l3.json");
-const proofDocs = resolve("docs/proof-virtax-0.1.20.json");
+const benchDocs = resolve("docs/bench-results-virtax-0.1.21-l3.json");
+const proofDocs = resolve("docs/proof-virtax-0.1.21.json");
 const benchRaw = verifyBench(benchDocs);
 const proofRaw = verifyProof(proofDocs);
 verifyMirror(benchDocs, resolve("site/bench-results.json"), benchRaw);

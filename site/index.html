@@ -52,15 +52,15 @@
 
   <main id="main">
     <section class="container hero">
-      <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>Verified on Virtax 0.1.20</span>
+      <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>Verified on Virtax 0.1.21</span>
       <h1 class="heading-1 hero-title">Branch PostgreSQL like Git.<br/>Hibernate to zero.</h1>
-      <p class="body-3 hero-sub">Copy on write PostgreSQL 17 databases built natively on Virtax microVMs, Guest lifecycle hooks, Host WhoIs identity verification, and a Wake on Connect wire proxy.</p>
+      <p class="body-3 hero-sub">Safe PostgreSQL 17 branching and promotion natively on Virtax: audited copy on write forks, zero disconnect TLS sessions, wire level traffic shadowing, and O(log N) Point bisection.</p>
       <div class="hero-actions">
-        <a class="btn btn-primary button-md" href="#demo-video">Watch 2:53 demo</a>
+        <a class="btn btn-primary button-md" href="#demo-video">Watch 2:56 demo</a>
         <a class="btn btn-ghost button-md" href="/tutorial">Start the tutorial</a>
         <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
-      <p class="caption-4 hero-proof">8 live Virtax 0.1.20 proofs · 76 of 76 invariants · TLS shadow gate · O(log N) Point bisect in 4 forks · 50 of 50 CI tests</p>
+      <p class="caption-4 hero-proof">8 live Virtax 0.1.21 proofs · 76 of 76 invariants · TLS shadow gate · O(log N) Point bisect in 4 forks · 52 of 52 CI tests</p>
 
       <div class="showcase" role="region" aria-label="Live Virtax execution preview">
         <div class="showcase-grid">
@@ -68,50 +68,50 @@
             <div class="pane-bar">
               <div class="pane-tabs" role="tablist" aria-label="Terminal stages">
                 <button class="pane-tab caption-3" type="button" role="tab" aria-selected="true" data-showcase-tab="fork">Fork</button>
-                <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="wake">Wake</button>
+                <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="wake">TLS Wake</button>
                 <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="whois">WhoIs</button>
               </div>
               <div class="pane-actions">
-                <span class="caption-5 t-dim pane-meta">virtax 0.1.20 · L3 nested KVM</span>
+                <span class="caption-5 t-dim pane-meta">virtax 0.1.21 · L3 nested KVM</span>
                 <button class="copy-btn caption-5" id="showcase-copy-btn" type="button">Copy</button>
               </div>
             </div>
             <pre class="terminal-body" data-showcase-panel="fork"><span class="t-dim">$</span> node dist/cli.js demo
 
 <span class="t-info">━━━ 3/7 · Instant Copy-on-Write Fork ━━━</span>
-Captured Point <span class="t-ok">pnt_f7a84d73a940f6c2ec53</span> in <span class="t-ok">544 ms</span> (CHECKPOINT hook)
-Forked <span class="t-ok">"demo-fork-pww7"</span> (mch_5adf7c7fae259aa6ff6e) in <span class="t-ok">1186 ms</span>
+Captured Point <span class="t-ok">pnt_25d4b94094a4b7b86672</span> in <span class="t-ok">645 ms</span> (CHECKPOINT hook)
+Forked <span class="t-ok">"demo-fork-l4hi"</span> (mch_295cb57c286868b77ad0) in <span class="t-ok">1695 ms</span>
 Post-fork guest identity verified via WhoIs:
-  guest.machineId = <span class="t-ok">mch_5adf7c7fae259aa6ff6e</span>
-  parent.machineId = mch_eb2028cdf1c2b8ba846c
-forkAudit: whoIs=<span class="t-ok">true</span> inRecovery=<span class="t-ok">false</span> writeProbe=<span class="t-ok">true</span>
+  guest.machineId = <span class="t-ok">mch_295cb57c286868b77ad0</span>
+  parent.machineId = mch_ae3a74428e34c213194f
+forkAudit: whoIs=<span class="t-ok">true</span> terminated=<span class="t-ok">1</span> inRecovery=<span class="t-ok">false</span> writeProbe=<span class="t-ok">true</span>
 
 Latest _vxpg_lineage rows inside fork:
-  #5 machine=<span class="t-ok">mch_5adf7c7fae259aa6ff6e</span> event=forked-from-point
-  #3 machine=<span class="t-info">mch_eb2028cdf1c2b8ba846c</span> event=forked-from-point
-  #1 machine=<span class="t-dim">mch_0d89f6a50a61072765c6</span> event=template-initialized</pre>
+  #5 machine=<span class="t-ok">mch_295cb57c286868b77ad0</span> event=forked-from-point
+  #3 machine=<span class="t-info">mch_ae3a74428e34c213194f</span> event=forked-from-point
+  #1 machine=<span class="t-dim">mch_09afcccf426d8f047e60</span> event=template-initialized</pre>
 
             <pre class="terminal-body hidden" data-showcase-panel="wake"><span class="t-dim">$</span> node dist/cli.js hibernate main
-Hibernated "main" in <span class="t-ok">611 ms</span> (0 worker CPU and RAM held)
+Hibernated "demo-main-l4hi" in <span class="t-ok">3383 ms</span> (0 worker CPU and RAM held)
 
-<span class="t-dim">$</span> psql "postgres://postgres:vxpg@127.0.0.1:5432/main" \
+<span class="t-dim">$</span> psql "postgres://postgres:vxpg@127.0.0.1:5432/demo-main-l4hi?sslmode=require" \
     -tAc "SELECT count(*) FROM customers;"
-<span class="t-info">[proxy]</span> GSSENCRequest → 'N' · SSLRequest → 'N'
-<span class="t-info">[proxy]</span> Single-flight wake started for "main"
-<span class="t-info">[proxy]</span> Tunnel attached → forwarding StartupMessage
+<span class="t-info">[proxy]</span> SSLRequest → 'S' (TLS) · RFC 7677 SCRAM-SHA-256 OK
+<span class="t-info">[proxy]</span> Single-flight wake started for "demo-main-l4hi"
+<span class="t-info">[proxy]</span> Pooled backend pinned → ReadyForQuery('I') parked
 <span class="t-ok">3</span>
-psql Wake-on-Connect succeeded in <span class="t-ok">1447 ms</span> (zero dropped connections)</pre>
+TLS+SCRAM Wake-on-Connect succeeded in <span class="t-ok">1400 ms</span> (tlsSessions=3)</pre>
 
-            <pre class="terminal-body hidden" data-showcase-panel="whois"><span class="t-dim">$</span> node dist/cli.js host-probe main
-Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
-  → pgReady=<span class="t-ok">true</span>, machineId=<span class="t-ok">mch_eb2028cdf1c2b8ba846c</span>, lsn=0/15672F8
+            <pre class="terminal-body hidden" data-showcase-panel="whois"><span class="t-dim">$</span> node dist/cli.js host-probe demo-main-l4hi
+Hosted/Call /probe(mch_ae3a74428e34c213194f)
+  → pgReady=<span class="t-ok">true</span>, machineId=<span class="t-ok">mch_ae3a74428e34c213194f</span>, lsn=0/1567330
 
-<span class="t-dim">$</span> node dist/cli.js host-events main
-<span class="t-ok">[WhoIs]</span> vxpg-demo-fork · after-start-from-point · 499.3 ms · LSN 0/1564F90
-<span class="t-ok">[WhoIs]</span> vxpg-demo-fork · before-capture · 133.7 ms · LSN 0/156FE90
-<span class="t-ok">[WhoIs]</span> vxpg-demo-fork-rb · after-start-from-point · 678.2 ms
-<span class="t-ok">[WhoIs]</span> vxpg-demo-main · before-capture · 183.9 ms · LSN 0/1566FD8
-<span class="t-ok">[WhoIs]</span> vxpg-demo-main · after-wake · 500.1 ms · LSN 0/1566FD8</pre>
+<span class="t-dim">$</span> node dist/cli.js host-events demo-main-l4hi
+<span class="t-ok">[WhoIs]</span> vxpg-demo-fork-l4hi · prepare-capture · 154.5 ms · LSN 0/156FEC8
+<span class="t-ok">[WhoIs]</span> vxpg-demo-fork-l4hi · before-capture · <span class="t-ok">12.7 ms</span> · LSN 0/156FEC8
+<span class="t-ok">[WhoIs]</span> vxpg-demo-fork-l4hi-rb · after-start-from-point · 490.9 ms
+<span class="t-ok">[WhoIs]</span> vxpg-demo-main-l4hi · before-capture · 146.4 ms · LSN 0/1567010
+<span class="t-ok">[WhoIs]</span> vxpg-demo-main-l4hi · after-wake · 379.9 ms · LSN 0/1567010</pre>
           </div>
 
           <div class="showcase-pane">
@@ -168,31 +168,31 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
       <div class="grid-4">
         <div class="card card-hover">
           <div class="heading-4 metric-val metric-accent">0 Drops · Shadow</div>
-          <p class="caption-2 metric-label">4 of 4 open TLS sessions survive Hibernate, Wake, and Promote (104 ms cancel) plus live TLS wire shadowing</p>
+          <p class="caption-2 metric-label">4 of 4 open TLS sessions survive Hibernate, Wake, and Promote (68 ms cancel) plus live TLS wire shadowing</p>
         </div>
         <div class="card card-hover">
           <div class="heading-4 metric-val">4 Forks · #11/16</div>
-          <p class="caption-2 metric-label">Automated O(log N) CoW Point bisection pinpointed silent corruption at Point 11 of 16 in 8.0 s with 0 leaks</p>
+          <p class="caption-2 metric-label">Automated O(log N) CoW Point bisection pinpointed silent corruption at Point 11 of 16 in 8.1 s with 0 leaks</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">76 / 76 · 3.51×</div>
-          <p class="caption-2 metric-label">Under load invariants passed (0 failed txns), 3.51× faster warm first query (0 reads), and 85% idle RAM saved</p>
+          <div class="heading-4 metric-val">76 / 76 · 4.11×</div>
+          <p class="caption-2 metric-label">Under load invariants (3.85× fork), 4.11× faster warm first query (0 reads), and 85.6% idle RAM saved</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">50 / 50 · 2/2</div>
-          <p class="caption-2 metric-label">CI tests (40 TS, 10 Go) plus 2 of 2 live VirtaX OS SIGKILL SQLite WAL recoveries with 0 leaked resources</p>
+          <div class="heading-4 metric-val">52 / 52 · 0.1.21</div>
+          <p class="caption-2 metric-label">CI tests (40 TS, 12 Go) plus 50 ms in hook PrepareCapture and 2 of 2 live SIGKILL WAL recoveries</p>
         </div>
       </div>
     </section>
 
     <section class="container section section-sep reveal" id="demo-video">
       <div class="section-head">
-        <span class="caption-3 badge badge-accent">Live walkthrough · 2:53</span>
-        <h2 class="heading-2">Watch vxpg live on Virtax 0.1.20</h2>
-        <p class="body-3 section-sub">Narrated 1080p engineering demo covering cluster doctor, copy on write fork with WhoIs and forkAudit cleanup, destructive diff and safety Point rollback, zero DSN promote, Wake on Connect, and offline evidence verification.</p>
+        <span class="caption-3 badge badge-accent">Live walkthrough · 2:56</span>
+        <h2 class="heading-2">Watch vxpg live on Virtax 0.1.21</h2>
+        <p class="body-3 section-sub">Narrated 1080p engineering demo covering cluster doctor, copy on write fork with WhoIs and forkAudit cleanup, destructive diff and safety Point rollback, zero DSN promote, multiplexed TLS Wake on Connect, and all 8 live Proof v6 experiments.</p>
       </div>
       <div class="card" style="padding:12px">
-        <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg 2 minute 53 second live Virtax 0.1.20 engineering demo">
+        <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg 2 minute 53 second live Virtax 0.1.21 engineering demo">
           <source src="vxpg-demo.mp4" type="video/mp4" />
           Your browser does not support embedded MP4 playback. <a class="doc-link" href="vxpg-demo.mp4">Download vxpg-demo.mp4</a>.
         </video>
@@ -305,42 +305,42 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
     <section class="container section section-sep reveal" id="benchmarks">
       <div class="section-head">
         <span class="caption-3 badge">Measured evidence</span>
-        <h2 class="heading-2">Real numbers from Virtax 0.1.20</h2>
+        <h2 class="heading-2">Real numbers from Virtax 0.1.21</h2>
         <p class="body-3 section-sub">Three run medians (<code class="ic">n=3</code> on every metric) measured on cached <code class="ic">postgres:17-alpine</code> (excludes registry pull; 1 vCPU, 512 MiB RAM) inside third level nested KVM. <a class="doc-link" href="bench-results.json">Benchmark JSON</a> · <a class="doc-link" href="proof-results.json">Workload proof JSON</a>.</p>
       </div>
       <div class="card" style="margin-bottom:24px">
         <div class="grid-3">
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">8 concurrent writers · 212.7 MiB</div>
-            <div class="title-1" style="margin-bottom:8px">76/76 pass · 2.26× faster</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">1,245 committed transfers with 0 failures (max gap 1,983 ms) plus live proven backend termination, slot drop, logical subscription disable, and uncommitted txn isolation. Median fork 13,904 ms vs 27,799 ms for <code class="ic">pg_dump</code> and <code class="ic">pg_restore</code> (2.26× median per trial, 2.00× ratio of medians, range 0.97× to 2.44×).</p>
+            <div class="title-1" style="margin-bottom:8px">76/76 pass · 3.85× faster</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">1,112 committed transfers with 0 failures plus live proven backend termination, slot drop, logical subscription disable, and uncommitted txn isolation. Every trial beat <code class="ic">pg_dump</code> and <code class="ic">pg_restore</code> (3.85× median per trial, 2.86× ratio of medians, range 2.53× to 4.49×; trials 3 and 4 forked in 6.9 to 7.4 s).</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Warm shared buffers</div>
-            <div class="title-1" style="margin-bottom:8px">0 vs 6,239 disk reads · 3.51×</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Across 6 alternating pairs, warm forks answered first queries in 1,851.72 ms vs 6,241.53 ms cold (3.51× median per pair, 3.37× ratio of medians, 20,016 cache hits). Repeat queries converge once cached (32.95 ms warm vs 30.92 ms cold); the gain is first query only.</p>
+            <div class="title-1" style="margin-bottom:8px">0 vs 6,242 disk reads · 4.11×</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Across 6 alternating pairs, warm forks answered first queries in 1,910.39 ms vs 7,748.80 ms cold (4.11× median per pair, 4.06× ratio of medians, 20,014 cache hits). Cold wins repeat queries once cached (62.69 ms warm vs 31.44 ms cold); the gain is first query only.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">12 branches · symmetric scan</div>
-            <div class="title-1" style="margin-bottom:8px">85.0% idle · 45.6% post query</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Idle CoW forks added 282.21 MiB vs 1,877.48 MiB. After all 12 branches on both sides ran the identical full table scan, CoW added 1,357.95 MiB vs 2,496.20 MiB (45.6% lower RAM).</p>
+            <div class="title-1" style="margin-bottom:8px">85.6% idle · 42.5% post query</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Idle CoW forks added 276.34 MiB vs 1,923.80 MiB. After all 12 branches on both sides ran the identical full table scan, CoW added 1,390.21 MiB vs 2,419.57 MiB (42.5% lower RAM).</p>
           </div>
         </div>
         <div class="grid-3" style="margin-top:16px">
           <div class="card-inner">
-            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Two phase PrepareCapture · 150k rows</div>
-            <div class="title-1" style="margin-bottom:8px">106 ms best · 2,395 ms median</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Single phase saturated the 3,500 ms hook budget on every trial (3,502 to 3,523 ms). Pre flushing dirty buffers via <code class="ic">/vxpg.Guest/PrepareCapture</code> dropped inside hook time to 106 ms on pair 2 (33.09× lower; 2,395 ms vs 3,507 ms median under L3 I/O contention).</p>
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">LSN aware PrepareCapture · 150k rows</div>
+            <div class="title-1" style="margin-bottom:8px">50 ms vs 3,504 ms in hook (70.1×)</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Single phase aborted at the 3.5 s hook cap on every trial. Flushing via <code class="ic">PrepareCapture</code> and skipping redundant zero delta flushes cut median in hook time to 50 ms (31.9 ms, 49.7 ms, 1,163 ms) with an honest end to end median of 24.9 s vs 20.6 s.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Multiplexed TLS + CancelRequest</div>
-            <div class="title-1" style="margin-bottom:8px">4/4 survived · 104 ms cancel</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Four persistent <code class="ic">sslmode=require</code> sessions stayed open across Hibernate (10,969 ms) to Wake (3,221 ms) and zero DSN Promote (184 ms query on new primary) with 0 drops, plus live Ctrl+C <code class="ic">CancelRequest</code> in 104 ms.</p>
+            <div class="title-1" style="margin-bottom:8px">4/4 survived · 68 ms cancel</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Four persistent <code class="ic">sslmode=require</code> sessions stayed open across Hibernate (41.3 s) to Wake (7.1 s) and zero DSN Promote (5.2 s, 106 ms query on new primary) with 0 drops, plus live Ctrl+C <code class="ic">CancelRequest</code> in 68 ms.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Live cluster OS SIGKILL recovery</div>
             <div class="title-1" style="margin-bottom:8px">2/2 clean · 0 leaked resources</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Real <code class="ic">kill -9</code> mid fork after <code class="ic">disk.copy</code> (50 ms reconcile) and after <code class="ic">machine.create</code> (251 ms reconcile) on live VirtaX 0.1.20: SQLite WAL integrity ok and every orphaned machine, disk, and point deleted.</p>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Real <code class="ic">kill -9</code> mid fork after <code class="ic">disk.copy</code> (131 ms reconcile) and after <code class="ic">machine.create</code> (424 ms reconcile) on live VirtaX 0.1.21: SQLite WAL integrity ok and every orphaned machine, disk, and point deleted.</p>
           </div>
         </div>
         <div class="grid-2" style="margin-top:16px">
@@ -352,7 +352,7 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp H · Automated O(log N) CoW Point bisection</div>
             <div class="title-1" style="margin-bottom:8px">Point #11 of 16 in strictly 4 CoW forks</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Binary search over 16 chronological VirtaX Points tested indices 7, 11, 9, and 10 in 8,011 ms total (1.68 to 1.87 s per ephemeral fork), pinpointing hidden ledger corruption at Point 11 (<code class="ic">pnt_8f65ccef</code>) with 0 leaked VMs.</p>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Binary search over 16 chronological VirtaX Points tested indices 7, 11, 9, and 10 in 8,130 ms total (1.61 to 1.88 s per ephemeral fork), pinpointing hidden ledger corruption at Point 11 (<code class="ic">pnt_ff2f0783</code>, LSN <code class="ic">0/1570D68</code> to <code class="ic">0/15720A8</code>) with 0 leaked VMs.</p>
           </div>
         </div>
       </div>
@@ -361,37 +361,37 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
           <div class="bench-row">
             <span class="body-5">Cold OCI Postgres boot</span>
             <div class="bench-track"><div class="bench-fill" style="width:100%"></div></div>
-            <span class="bench-ms body-4">12,027 ms</span>
+            <span class="bench-ms body-4">13,123 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Warm pinned template</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:13.8%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,664 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:13.5%"></div></div>
+            <span class="bench-ms body-4 metric-accent">1,777 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Idle template branch fork</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:13.8%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,661 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:13.3%"></div></div>
+            <span class="bench-ms body-4 metric-accent">1,749 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Wake on Connect (TLS psql)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:13.6%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,633 ms</span>
-          </div>
-          <div class="bench-row">
-            <span class="body-5">Hibernate (CHECKPOINT)</span>
-            <div class="bench-track"><div class="bench-fill" style="width:12.5%"></div></div>
-            <span class="bench-ms body-4">1,500 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:12.1%"></div></div>
+            <span class="bench-ms body-4 metric-accent">1,590 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Wake (API to running)</span>
-            <div class="bench-track"><div class="bench-fill" style="width:11.1%"></div></div>
-            <span class="bench-ms body-4">1,338 ms</span>
+            <div class="bench-track"><div class="bench-fill" style="width:10.8%"></div></div>
+            <span class="bench-ms body-4">1,413 ms</span>
           </div>
           <div class="bench-row">
-            <span class="body-5">Point capture (CHECKPOINT)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:8.3%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,001 ms</span>
+            <span class="body-5">Hibernate (CHECKPOINT)</span>
+            <div class="bench-track"><div class="bench-fill" style="width:7.8%"></div></div>
+            <span class="bench-ms body-4">1,024 ms</span>
+          </div>
+          <div class="bench-row">
+            <span class="body-5">Point capture (LSN aware)</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:4.0%"></div></div>
+            <span class="bench-ms body-4 metric-accent">529 ms</span>
           </div>
         </div>
       </div>
@@ -427,7 +427,7 @@ Hosted/Call /probe(mch_eb2028cdf1c2b8ba846c)
         </details>
         <details class="faq-item">
           <summary class="title-2">What happens if CHECKPOINT exceeds the 5 second hook timeout?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">By default vxpg runs a two phase capture: it calls <code class="ic">/vxpg.Guest/PrepareCapture</code> over <code class="ic">client.machine.service</code> outside Virtax's 5s hook cap to flush bulk dirty pages first, then <code class="ic">HOOK_BEFORE_CAPTURE</code> only flushes tiny delta WAL (106 ms best and 2,395 ms median vs 3,507 ms single phase on 150k dirty rows; all trials within the 5s cap). Single phase remains as fallback.</p>
+          <p class="faq-body body-6">By default vxpg runs LSN aware two phase capture: it flushes bulk dirty pages via <code class="ic">/vxpg.Guest/PrepareCapture</code> outside Virtax's 5s hook cap and skips the redundant second flush in <code class="ic">HOOK_BEFORE_CAPTURE</code> when <code class="ic">pg_wal_lsn_diff == 0</code> (50 ms median vs 3,504 ms single phase on 150k dirty rows; end to end median 24.9 s vs 20.6 s so heavy checkpoints finish instead of aborting). Single phase remains as fallback.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">Does vxpg work on a single server Virtax cluster?<span class="faq-plus">+</span></summary>
