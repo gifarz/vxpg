@@ -27,18 +27,19 @@ type ebpfTapIface struct {
 }
 
 type ebpfTapTelemetry struct {
-	Attached       bool           `json:"attached"`
-	ProbeKind      string         `json:"probeKind,omitempty"`
-	Timestamp      string         `json:"timestamp,omitempty"`
-	PinnedMapPath  string         `json:"pinnedMapPath,omitempty"`
-	AttachedIfaces int            `json:"attachedIfaces"`
-	TotalPgRxBytes uint64         `json:"totalPgRxBytes"`
-	TotalPgTxBytes uint64         `json:"totalPgTxBytes"`
-	TotalPgPackets uint64         `json:"totalPgPackets"`
-	TotalPgTcpRst  uint64         `json:"totalPgTcpRst"`
-	TotalTcpPkts   uint64         `json:"totalAllTcpPackets"`
-	TotalAllTcpRst uint64         `json:"totalAllTcpRst"`
-	Interfaces     []ebpfTapIface `json:"interfaces,omitempty"`
+	Attached        bool           `json:"attached"`
+	ProbeKind       string         `json:"probeKind,omitempty"`
+	Timestamp       string         `json:"timestamp,omitempty"`
+	PinnedMapPath   string         `json:"pinnedMapPath,omitempty"`
+	AttachedIfaces  int            `json:"attachedIfaces"`
+	TotalIfacesSeen int            `json:"totalIfacesSeen,omitempty"`
+	TotalPgRxBytes  uint64         `json:"totalPgRxBytes"`
+	TotalPgTxBytes  uint64         `json:"totalPgTxBytes"`
+	TotalPgPackets  uint64         `json:"totalPgPackets"`
+	TotalPgTcpRst   uint64         `json:"totalPgTcpRst"`
+	TotalTcpPkts    uint64         `json:"totalAllTcpPackets"`
+	TotalAllTcpRst  uint64         `json:"totalAllTcpRst"`
+	Interfaces      []ebpfTapIface `json:"interfaces,omitempty"`
 }
 
 type vmmCowStat struct {

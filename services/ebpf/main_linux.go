@@ -33,17 +33,19 @@ type attachedIface struct {
 }
 
 type probeDaemon struct {
-	mu           sync.Mutex
-	coll         *ebpf.Collection
-	tapMap       *ebpf.Map
-	ingressProg  *ebpf.Program
-	egressProg   *ebpf.Program
-	attached     map[uint32]*attachedIface
-	pinnedPath   string
-	statsFile    string
-	prefixes     []string
-	explicitIfs  []string
-	lastSnapshot TapProbeSnapshot
+	mu              sync.Mutex
+	coll            *ebpf.Collection
+	tapMap          *ebpf.Map
+	ingressProg     *ebpf.Program
+	egressProg      *ebpf.Program
+	attached        map[uint32]*attachedIface
+	retired         TapStats
+	totalIfacesSeen int
+	pinnedPath      string
+	statsFile       string
+	prefixes        []string
+	explicitIfs     []string
+	lastSnapshot    TapProbeSnapshot
 }
 
 func monotonicNowNs() uint64 {
@@ -68,9 +70,30 @@ func (d *probeDaemon) syncAttachments() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	// Detach interfaces that disappeared (e.g., stopped/moved VMs).
+	// Detach interfaces that disappeared (e.g., stopped/moved VMs), retiring their final
+	// BPF map counters into cumulative daemon totals before deleting their map key.
+	numCPU, err := ebpf.PossibleCPU()
+	if err != nil || numCPU <= 0 {
+		numCPU = 1
+	}
 	for idx, att := range d.attached {
 		if _, ok := seen[idx]; !ok {
+			perCPU := make([]TapStats, numCPU)
+			if err := d.tapMap.Lookup(idx, &perCPU); err == nil {
+				agg := AggregatePerCPU(perCPU)
+				d.retired.PgRxBytes += agg.PgRxBytes
+				d.retired.PgTxBytes += agg.PgTxBytes
+				d.retired.PgPackets += agg.PgPackets
+				d.retired.PgTcpRstCount += agg.PgTcpRstCount
+				d.retired.AllTcpRxBytes += agg.AllTcpRxBytes
+				d.retired.AllTcpTxBytes += agg.AllTcpTxBytes
+				d.retired.AllTcpPackets += agg.AllTcpPackets
+				d.retired.AllTcpRstCount += agg.AllTcpRstCount
+				if agg.LastPgNs > d.retired.LastPgNs {
+					d.retired.LastPgNs = agg.LastPgNs
+				}
+			}
+			_ = d.tapMap.Delete(idx)
 			_ = att.ingress.Close()
 			_ = att.egress.Close()
 			delete(d.attached, idx)
@@ -103,17 +126,15 @@ func (d *probeDaemon) syncAttachments() {
 			continue
 		}
 		// Pre-populate per-CPU map key so newly attached TAPs appear immediately in telemetry.
-		numCPU, err := ebpf.PossibleCPU()
-		if err == nil && numCPU > 0 {
-			zeros := make([]TapStats, numCPU)
-			_ = d.tapMap.Update(idx, zeros, ebpf.UpdateNoExist)
-		}
+		zeros := make([]TapStats, numCPU)
+		_ = d.tapMap.Update(idx, zeros, ebpf.UpdateNoExist)
 		d.attached[idx] = &attachedIface{
 			ifindex: idx,
 			ifname:  name,
 			ingress: inLink,
 			egress:  egLink,
 		}
+		d.totalIfacesSeen++
 		log.Printf("vxpg-tap-probe: attached TCX ingress+egress on %s (ifindex=%d)", name, idx)
 	}
 }
@@ -124,6 +145,8 @@ func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 	for _, att := range d.attached {
 		ifaces = append(ifaces, att)
 	}
+	retired := d.retired
+	totalSeen := d.totalIfacesSeen
 	d.mu.Unlock()
 
 	numCPU, err := ebpf.PossibleCPU()
@@ -155,7 +178,7 @@ func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 		})
 	}
 
-	snap := BuildSnapshot(d.pinnedPath, monotonicNowNs(), entries)
+	snap := BuildSnapshotWithRetired(d.pinnedPath, monotonicNowNs(), entries, retired, totalSeen)
 	d.mu.Lock()
 	d.lastSnapshot = snap
 	d.mu.Unlock()

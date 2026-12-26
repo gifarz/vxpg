@@ -38,18 +38,19 @@ type IfaceTapSnapshot struct {
 }
 
 type TapProbeSnapshot struct {
-	Attached       bool               `json:"attached"`
-	ProbeKind      string             `json:"probeKind"`
-	Timestamp      string             `json:"timestamp"`
-	PinnedMapPath  string             `json:"pinnedMapPath,omitempty"`
-	AttachedIfaces int                `json:"attachedIfaces"`
-	TotalPgRxBytes uint64             `json:"totalPgRxBytes"`
-	TotalPgTxBytes uint64             `json:"totalPgTxBytes"`
-	TotalPgPackets uint64             `json:"totalPgPackets"`
-	TotalPgTcpRst  uint64             `json:"totalPgTcpRst"`
-	TotalTcpPkts   uint64             `json:"totalAllTcpPackets"`
-	TotalAllTcpRst uint64             `json:"totalAllTcpRst"`
-	Interfaces     []IfaceTapSnapshot `json:"interfaces"`
+	Attached        bool               `json:"attached"`
+	ProbeKind       string             `json:"probeKind"`
+	Timestamp       string             `json:"timestamp"`
+	PinnedMapPath   string             `json:"pinnedMapPath,omitempty"`
+	AttachedIfaces  int                `json:"attachedIfaces"`
+	TotalIfacesSeen int                `json:"totalIfacesSeen"`
+	TotalPgRxBytes  uint64             `json:"totalPgRxBytes"`
+	TotalPgTxBytes  uint64             `json:"totalPgTxBytes"`
+	TotalPgPackets  uint64             `json:"totalPgPackets"`
+	TotalPgTcpRst   uint64             `json:"totalPgTcpRst"`
+	TotalTcpPkts    uint64             `json:"totalAllTcpPackets"`
+	TotalAllTcpRst  uint64             `json:"totalAllTcpRst"`
+	Interfaces      []IfaceTapSnapshot `json:"interfaces"`
 }
 
 // AggregatePerCPU sums per-CPU BPF_MAP_TYPE_PERCPU_HASH entries into a single TapStats
@@ -72,21 +73,36 @@ func AggregatePerCPU(perCPU []TapStats) TapStats {
 	return out
 }
 
-// BuildSnapshot constructs a deterministic JSON-serializable telemetry snapshot.
+// BuildSnapshot constructs a deterministic JSON-serializable telemetry snapshot,
+// combining currently attached TAPs with cumulative counters retired from stopped VMs.
 func BuildSnapshot(pinnedPath string, nowKtimeNs uint64, entries []IfaceTapSnapshot) TapProbeSnapshot {
+	return BuildSnapshotWithRetired(pinnedPath, nowKtimeNs, entries, TapStats{}, len(entries))
+}
+
+func BuildSnapshotWithRetired(pinnedPath string, nowKtimeNs uint64, entries []IfaceTapSnapshot, retired TapStats, totalIfacesSeen int) TapProbeSnapshot {
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].IfName != entries[j].IfName {
 			return entries[i].IfName < entries[j].IfName
 		}
 		return entries[i].IfIndex < entries[j].IfIndex
 	})
+	if totalIfacesSeen < len(entries) {
+		totalIfacesSeen = len(entries)
+	}
 	snap := TapProbeSnapshot{
-		Attached:       true,
-		ProbeKind:      "tcx-ebpf",
-		Timestamp:      time.Now().UTC().Format(time.RFC3339Nano),
-		PinnedMapPath:  pinnedPath,
-		AttachedIfaces: len(entries),
-		Interfaces:     entries,
+		Attached:        true,
+		ProbeKind:       "tcx-ebpf",
+		Timestamp:       time.Now().UTC().Format(time.RFC3339Nano),
+		PinnedMapPath:   pinnedPath,
+		AttachedIfaces:  len(entries),
+		TotalIfacesSeen: totalIfacesSeen,
+		TotalPgRxBytes:  retired.PgRxBytes,
+		TotalPgTxBytes:  retired.PgTxBytes,
+		TotalPgPackets:  retired.PgPackets,
+		TotalPgTcpRst:   retired.PgTcpRstCount,
+		TotalTcpPkts:    retired.AllTcpPackets,
+		TotalAllTcpRst:  retired.AllTcpRstCount,
+		Interfaces:      entries,
 	}
 	for i := range snap.Interfaces {
 		e := &snap.Interfaces[i]

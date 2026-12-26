@@ -82,6 +82,8 @@ jobs:
           node dist/cli.js init --force --memory 384
           node dist/cli.js doctor
 
+          node dist/cli.js bench --runs 3 --out /tmp/ci-live-bench.json | tee /tmp/ci-live-bench.log
+
           node dist/cli.js prove \
             --rows 80000 \
             --writers 4 \
@@ -97,10 +99,12 @@ jobs:
           echo "=== Live eBPF TCX tap stats after full proof ==="
           curl -fsS http://127.0.0.1:9464/tap-stats | jq .
 
-          echo "## Live VirtaX KVM Proof Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Live VirtaX KVM Proof & Benchmark Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Runner:** \`${VXPG_ENVIRONMENT}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Images Tag:** \`${IMAGE_TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/ci-live-bench.log >> "$GITHUB_STEP_SUMMARY" || true
           echo "" >> "$GITHUB_STEP_SUMMARY"
           awk '/^### Workload Proof Summary/,0' /tmp/ci-live-proof.log >> "$GITHUB_STEP_SUMMARY" || true
 
@@ -110,6 +114,8 @@ jobs:
         with:
           name: live-virtax-kvm-proof-${{ github.run_id }}
           path: |
+            /tmp/ci-live-bench.json
+            /tmp/ci-live-bench.log
             /tmp/ci-live-proof.json
             /tmp/ci-live-proof.log
             /tmp/vxpg-tap-probe.log

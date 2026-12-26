@@ -40,6 +40,13 @@ func TestAggregatePerCPUAndBuildSnapshot(t *testing.T) {
 	if snap.Interfaces[0].IdleSeconds == nil || *snap.Interfaces[0].IdleSeconds != 2.5 {
 		t.Fatalf("expected IdleSeconds=2.5, got %v", snap.Interfaces[0].IdleSeconds)
 	}
+
+	// Verify retired TAP counters accumulate with active interfaces
+	retired := TapStats{PgRxBytes: 1000, PgTxBytes: 500, PgPackets: 8, PgTcpRstCount: 0, AllTcpPackets: 20}
+	cum := BuildSnapshotWithRetired("/sys/fs/bpf/vxpg_tap_stats", 12_000_000_000, snap.Interfaces, retired, 12)
+	if cum.TotalIfacesSeen != 12 || cum.TotalPgPackets != 43 || cum.TotalPgRxBytes != 5600 || cum.TotalPgTcpRst != 0 {
+		t.Fatalf("unexpected retired-merged snapshot: %+v", cum)
+	}
 }
 
 func TestDiscoverCandidateTapInterfaces(t *testing.T) {
