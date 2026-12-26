@@ -289,12 +289,80 @@ function verifyProof(path) {
     );
   }
 
+  // 9. virtax_host.ko PostgreSQL hint-bit CoW A/B diagnosis & VACUUM FREEZE fix (Experiment I)
+  assert(Boolean(data.cowHintBitAB), `${path}: missing cowHintBitAB (Experiment I)`);
+  if (data.cowHintBitAB) {
+    const i = data.cowHintBitAB;
+    assert(i.allPassed === true, `${path}: cowHintBitAB.allPassed must be true`);
+    assert(i.unfrozen.sharedDirtiedBlocks > 0, `${path}: expected unfrozen sharedDirtiedBlocks > 0`);
+    assert(i.frozen.sharedDirtiedBlocks === 0, `${path}: expected frozen sharedDirtiedBlocks === 0`);
+    assert(i.frozen.executionMs < i.unfrozen.executionMs, `${path}: expected frozen executionMs < unfrozen`);
+    const expSpeedup = round(i.unfrozen.executionMs / Math.max(0.01, i.frozen.executionMs), 2);
+    assert(i.speedupRatio === expSpeedup, `${path}: cowHintBitAB speedupRatio mismatch`);
+    if (typeof i.unfrozen.privateDirtyDeltaMiB === "number" && typeof i.frozen.privateDirtyDeltaMiB === "number") {
+      const expPct = round(((i.unfrozen.privateDirtyDeltaMiB - i.frozen.privateDirtyDeltaMiB) / i.unfrozen.privateDirtyDeltaMiB) * 100, 1);
+      assert(i.privateDirtyReductionPct === expPct, `${path}: cowHintBitAB privateDirtyReductionPct mismatch`);
+      assert(i.privateDirtyReductionPct >= 80, `${path}: expected >=80% Private_Dirty CoW reduction`);
+    }
+    assert(i.hostCowTelemetryObserved === true, `${path}: expected vxpg-host /cow-telemetry observed live`);
+  }
+
+  // 10. Per-branch VirtaX eBPF isolation + Secret Store password rotation + API Bearer auth (Experiment J)
+  assert(Boolean(data.ebpfIsolationAndSecrets), `${path}: missing ebpfIsolationAndSecrets (Experiment J)`);
+  if (data.ebpfIsolationAndSecrets) {
+    const j = data.ebpfIsolationAndSecrets;
+    assert(j.allPassed === true, `${path}: ebpfIsolationAndSecrets.allPassed must be true`);
+    assert(j.distinctNetworks === true && j.egressDisabledOnBoth === true, `${path}: per-branch eBPF isolation failed`);
+    assert(j.probeToolVerifiedLocal5432 === true, `${path}: Exp J positive probe control failed`);
+    assert(j.crossBranchTcpBlocked === true && j.internetEgressBlocked === true, `${path}: eBPF traffic block failed`);
+    assert(
+      j.secretStoreUsed === true &&
+        j.distinctPasswords === true &&
+        j.crossBranchPasswordRejected === true &&
+        j.ownRotatedPasswordAccepted === true,
+      `${path}: Secret Store password rotation check failed`,
+    );
+    assert(
+      j.apiUnauthRejected401 === true && j.apiBearerAccepted200 === true && j.apiSqlDisabled403 === true,
+      `${path}: API bearer auth / sql lockdown check failed`,
+    );
+  }
+
+  // 11. Real PG17 Extended Query Parse/Bind + session SET rehydration across Hibernate & Promote (Experiment K)
+  assert(Boolean(data.extendedQueryRehydration), `${path}: missing extendedQueryRehydration (Experiment K)`);
+  if (data.extendedQueryRehydration) {
+    const k = data.extendedQueryRehydration;
+    assert(k.allPassed === true, `${path}: extendedQueryRehydration.allPassed must be true`);
+    assert(k.droppedConnections === 0, `${path}: expected 0 drops in Exp K`);
+    assert(k.statementsRehydrated >= 2 && k.setsRehydrated >= 2, `${path}: expected >=2 statement & SET rehydrations`);
+    assert(k.promotedFromMachineId !== k.promotedToMachineId, `${path}: Exp K promote must change machineId`);
+  }
+
+  // 12. Optional Multi-worker Move & Failover (Experiment L, validated when present & not skipped)
+  if (data.multiWorkerMoveAndFailover) {
+    const l = data.multiWorkerMoveAndFailover;
+    assert(l.allPassed === true, `${path}: multiWorkerMoveAndFailover.allPassed must be true`);
+    if (l.liveMove) {
+      assert(l.liveMove.fromWorker !== l.liveMove.toWorker && l.liveMove.namedStatementSurvived, `${path}: Exp L liveMove check failed`);
+    }
+    if (l.workerFailover) {
+      assert(l.workerFailover.fromWorker !== l.workerFailover.toWorker && l.workerFailover.namedStatementSurvived, `${path}: Exp L workerFailover check failed`);
+    }
+  }
+
   const extraSummary = [
     data.liveTrafficShadow
       ? `TLS shadow ${data.liveTrafficShadow.safeCandidate.replayedQueries}q safe / ${data.liveTrafficShadow.brokenCandidate.errorDivergences} err + ${data.liveTrafficShadow.brokenCandidate.checksumDivergences} hash blocked`
       : null,
     data.livePointBisect
       ? `Point bisect #${data.livePointBisect.firstBadIndex}/${data.livePointBisect.totalPoints} in ${data.livePointBisect.forksTested} forks`
+      : null,
+    data.cowHintBitAB
+      ? `CoW freeze ${data.cowHintBitAB.privateDirtyReductionPct ?? "?"}% less Private_Dirty (${data.cowHintBitAB.speedupRatio}x)`
+      : null,
+    data.ebpfIsolationAndSecrets ? `eBPF+Secrets+Auth OK` : null,
+    data.extendedQueryRehydration
+      ? `Parse/Bind+SET (${data.extendedQueryRehydration.statementsRehydrated} rehydrated, 0 drops)`
       : null,
   ]
     .filter(Boolean)
