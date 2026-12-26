@@ -76,6 +76,7 @@ export interface EbpfIsolationAndSecretsResult {
   networkB: string;
   distinctNetworks: boolean;
   egressDisabledOnBoth: boolean;
+  probeToolVerifiedLocal5432: boolean;
   crossBranchTcpBlocked: boolean;
   internetEgressBlocked: boolean;
   secretStoreUsed: boolean;
@@ -130,11 +131,13 @@ export interface MultiWorkerMoveFailoverResult {
 
 async function runHostCmd(workerMemCmd: string | undefined, innerShell: string): Promise<string | null> {
   if (!workerMemCmd) return null;
-  // Derive ssh prefix if workerMemCmd starts with "ssh ..."
-  const sshPrefixMatch = /^(ssh\b.*?\s+\S+)\s+/.exec(workerMemCmd.trim());
+  const trimmed = workerMemCmd.trim();
+  const sshPrefix = trimmed.startsWith("ssh ")
+    ? trimmed.replace(/\s+cat\s+\/proc\/meminfo\s*$/, "").trim()
+    : null;
   try {
-    if (sshPrefixMatch) {
-      const parts = sshPrefixMatch[1]!.split(/\s+/);
+    if (sshPrefix && sshPrefix !== trimmed) {
+      const parts = sshPrefix.split(/\s+/);
       const { stdout } = await execFileAsync(parts[0]!, [...parts.slice(1), innerShell], { timeout: 20_000 });
       return stdout.trim();
     }
@@ -607,20 +610,28 @@ export async function runProofV7Extensions(params: {
     );
     const ipA = new TextDecoder().decode(ipRes.output).trim();
 
+    // Positive control: verify nc itself succeeds against local Postgres 127.0.0.1:5432 inside branchB
+    const localProbe = await client.machine.exec(
+      branchB.machineId as MachineId,
+      ["nc", "-z", "-w", "2", "127.0.0.1", "5432"],
+      { timeout: 8 },
+    );
+    const probeToolVerifiedLocal5432 = localProbe.code === 0;
+
     // Probe lateral movement isoB -> isoA:5432 and internet egress isoB -> 1.1.1.1:443
     const latProbe = await client.machine.exec(
       branchB.machineId as MachineId,
       ["nc", "-z", "-w", "2", ipA || "10.64.0.2", "5432"],
       { timeout: 8 },
     );
-    const crossBranchTcpBlocked = latProbe.code !== 0;
+    const crossBranchTcpBlocked = probeToolVerifiedLocal5432 && latProbe.code !== 0;
 
     const extProbe = await client.machine.exec(
       branchB.machineId as MachineId,
       ["nc", "-z", "-w", "2", "1.1.1.1", "443"],
       { timeout: 8 },
     );
-    const internetEgressBlocked = extProbe.code !== 0;
+    const internetEgressBlocked = probeToolVerifiedLocal5432 && extProbe.code !== 0;
 
     // Verify rotated per-branch password isolation through TLS+SCRAM proxy
     let crossBranchPasswordRejected = false;
@@ -664,6 +675,7 @@ export async function runProofV7Extensions(params: {
       networkB: branchB.networkId,
       distinctNetworks,
       egressDisabledOnBoth,
+      probeToolVerifiedLocal5432,
       crossBranchTcpBlocked,
       internetEgressBlocked,
       secretStoreUsed,
@@ -676,6 +688,7 @@ export async function runProofV7Extensions(params: {
       allPassed:
         distinctNetworks &&
         egressDisabledOnBoth &&
+        probeToolVerifiedLocal5432 &&
         crossBranchTcpBlocked &&
         internetEgressBlocked &&
         secretStoreUsed &&
