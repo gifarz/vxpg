@@ -148,7 +148,13 @@ export async function reconcileCluster(
     if (client.disk && typeof client.disk.list === "function") {
       const unusedDisks = await client.disk.list({ unused: true });
       for (const d of unusedDisks) {
-        if (!d.frozen && typeof d.name === "string" && d.name.startsWith("vxpg-") && !knownDiskIds.has(d.id)) {
+        if (
+          !d.frozen &&
+          typeof d.name === "string" &&
+          d.name.startsWith("vxpg-") &&
+          d.name !== "vxpg-pg17-base" &&
+          !knownDiskIds.has(d.id)
+        ) {
           const finding: ReconcileFinding = {
             kind: "orphan-disk",
             id: d.id,
