@@ -7,7 +7,7 @@
 `virtax_host.ko` CoW-freeze `PrepareCapture` · Per-branch VirtaX eBPF + Secret Stores · Extended Query `Parse`/`Bind` + `SET` rehydration · Wire-level TLS shadowing & `vxpg migrate` · `O(log N)` CoW Point bisector · Cluster-native `vxpg deploy` · Multi-worker `move`/`failover` · `protoc` Go guest/host services · Crash-atomic SQLite WAL
 
 [![CI & GHCR Publish](https://github.com/gifarz/vxpg/actions/workflows/ci-publish.yml/badge.svg)](https://github.com/gifarz/vxpg/actions/workflows/ci-publish.yml)
-[![Demo Video (2:57)](https://img.shields.io/badge/Demo_Video-2%3A57_MP4-10b981)](https://vxpg.pages.dev/vxpg-demo.mp4)
+[![Demo Video (2:54)](https://img.shields.io/badge/Demo_Video-2%3A54_MP4-10b981)](https://vxpg.pages.dev/vxpg-demo.mp4)
 [![Website & Docs](https://img.shields.io/badge/Docs-vxpg.pages.dev-10b981)](https://vxpg.pages.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Virtax 0.1.21](https://img.shields.io/badge/Virtax-0.1.21-10b981)
@@ -15,7 +15,7 @@
 ![Node 22.5+](https://img.shields.io/badge/Node-22.5%2B-339933)
 ![Go 1.24](https://img.shields.io/badge/Go-1.24-00ADD8)
 
-[**Watch 2:57 Live Demo Video**](https://vxpg.pages.dev/vxpg-demo.mp4) ·
+[**Watch 2:54 Live Demo Video**](https://vxpg.pages.dev/vxpg-demo.mp4) ·
 [Verify in 60s](#-verify-in-60-seconds-no-cluster-required) ·
 [CoW Breakthrough](#-the-virtax_hostko-postgresql-hint-bit-cow-breakthrough) ·
 [Live Site](https://vxpg.pages.dev) ·
@@ -40,7 +40,7 @@
   </tr>
 </table>
 
-> **Demo video (2:57, 1080p narrated):** [Watch `vxpg-demo.mp4` on `vxpg.pages.dev`](https://vxpg.pages.dev/vxpg-demo.mp4) — live **VirtaX `0.1.21`** walkthrough (`doctor` → CoW fork + `WhoIs` + `forkAudit` → `DROP TABLE`/`diff`/safety-Point `rollback` → `test-migration`/zero-DSN `promote` → multiplexed TLS + `Parse`/`Bind` Wake-on-Connect → all **11 live Proof v7 experiments `Exp A–K`** & `verify:evidence` → honest boundaries & cluster-native `vxpg deploy`).  
+> **Demo video (2:54, 1080p narrated):** [Watch `vxpg-demo.mp4` on `vxpg.pages.dev`](https://vxpg.pages.dev/vxpg-demo.mp4) — live **2-worker VirtaX `0.1.21`** walkthrough (`doctor` → CoW fork + `WhoIs` + `forkAudit` → `DROP TABLE`/`diff`/safety-Point `rollback` → `test-migration`/zero-DSN `promote` → multiplexed TLS + `Parse`/`Bind` Wake-on-Connect → all **12 live 2-worker proofs (`Exp A–L`, incl. `298 ms` live `machine.move` & `94.9%` CoW fix)** & `verify:evidence` → honest boundaries & cluster-native `vxpg deploy`).  
 > Built for the [Virtax Holiday Hackathon](https://virtax.dev/hackathon/) (21 Dec 2026 – 2 Jan 2027).
 
 ### ⚡ Verify in 60 Seconds (No Cluster Required)
