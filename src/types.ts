@@ -89,6 +89,8 @@ export interface ForkAudit {
   inRecovery: boolean;
   postmasterStartTime: string;
   writeProbeOk: boolean;
+  prngEpochBumped?: boolean;
+  forkEpoch?: number;
   lsn: string;
   auditErrors?: string[];
 }

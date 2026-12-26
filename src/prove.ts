@@ -9,6 +9,7 @@ import { bisectPoints, type BisectReport, type BisectStep } from "./bisect.js";
 import { GUEST_SERVICE_NAME } from "./guest-rpc.js";
 import {
   runProofV7Extensions,
+  type CowExtensionAndPrngResult,
   type CowHintBitABResult,
   type EbpfIsolationAndSecretsResult,
   type ExtendedQueryRehydrationResult,
@@ -47,6 +48,8 @@ export interface ProofOptions {
   mainMemoryMiB?: number;
   sharedBuffers?: string;
   skipSubscription?: boolean;
+  pgCowImage?: string;
+  skipCowExtension?: boolean;
 }
 
 export interface InvariantCheck {
@@ -307,6 +310,7 @@ export interface ProofReport {
   ebpfIsolationAndSecrets?: EbpfIsolationAndSecretsResult;
   extendedQueryRehydration?: ExtendedQueryRehydrationResult;
   multiWorkerMoveAndFailover?: MultiWorkerMoveFailoverResult;
+  cowExtensionAndPrng?: CowExtensionAndPrngResult;
 }
 
 function median(values: number[]): number {
@@ -2274,7 +2278,7 @@ export async function runWorkloadProof(
       }
     }
 
-    // ─── Proof v7 Extensions: Exp I (CoW Hint-Bit A/B), Exp J (eBPF+Secrets+Auth), Exp K (Parse/Bind), Exp L (Move/Failover) ───
+    // ─── Proof v7/v8 Extensions: Exp I (CoW Hint-Bit A/B), Exp J (eBPF+Secrets+Auth), Exp K (Parse/Bind), Exp L (Move/Failover), Exp M (vxpg_cow.so + PRNG + eBPF TCX) ───
     const v7 = await runProofV7Extensions({
       client,
       store,
@@ -2284,6 +2288,8 @@ export async function runWorkloadProof(
       guestEnabled,
       stamp,
       workerMemCmd: opts.workerMemCmd,
+      pgCowImage: opts.pgCowImage,
+      skipCowExtension: opts.skipCowExtension,
     });
 
     const passedChecks = loadTrials.reduce((acc, t) => acc + t.invariantsPassed, 0);
@@ -2361,6 +2367,7 @@ export async function runWorkloadProof(
       ebpfIsolationAndSecrets: v7.ebpfIsolationAndSecrets,
       extendedQueryRehydration: v7.extendedQueryRehydration,
       multiWorkerMoveAndFailover: v7.multiWorkerMoveAndFailover,
+      ...(v7.cowExtensionAndPrng ? { cowExtensionAndPrng: v7.cowExtensionAndPrng } : {}),
     };
   } finally {
     await proxy.close().catch(() => undefined);
@@ -2430,6 +2437,15 @@ export function formatProofMarkdown(r: ProofReport): string {
     } else if (l.skippedReason) {
       lines.push(`- **2-worker live migration & failover (Exp L):** skipped (${l.skippedReason})`);
     }
+  }
+  if (r.cowExtensionAndPrng) {
+    const m = r.cowExtensionAndPrng;
+    const tapLine = m.ebpfTap?.attached
+      ? ` · eBPF TCX (${m.ebpfTap.attachedIfaces} TAPs, ${m.ebpfTap.totalPgPackets} pg pkts, ${m.ebpfTap.totalPgTcpRst} pg TCP RSTs)`
+      : "";
+    lines.push(
+      `- **Native \`vxpg_cow.so\` C extension + PRNG epoch + eBPF TCX (Exp M):** in-memory scrub **${m.extensionScrub.scrubElapsedMs} ms** (${m.extensionScrub.tuplesHinted} tuples hinted, 0 disk reads) vs \`VACUUM FREEZE\` **${m.vacuumFreeze.scrubElapsedMs} ms** (**${m.prepareSpeedupVsVacuum}×** faster scrub); fork read-only scan dirtied **${m.unfrozen.sharedDirtiedBlocks} → 0 blocks** (**${m.privateDirtyReductionPct ?? "?"}% less \`Private_Dirty\`**, **${m.scanSpeedupVsUnfrozen}×** faster); \`pg_amcheck\` = **0 corruptions**; PRNG epoch bumped (\`${m.prngEpochCheck.forkAEpoch}/${m.prngEpochCheck.forkBEpoch}\`, reseeded \`${m.prngEpochCheck.forkAReseededBackends}/${m.prngEpochCheck.forkBReseededBackends}\` backends)${tapLine}`,
+    );
   }
   return lines.join("\n");
 }

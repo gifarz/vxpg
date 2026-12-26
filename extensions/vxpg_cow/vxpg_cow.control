@@ -1,0 +1,4 @@
+comment = 'vxpg in-memory shared_buffers hint-bit scrubber and post-fork PRNG reseed for Virtax CoW microVM forks'
+default_version = '0.1'
+module_pathname = '$libdir/vxpg_cow'
+relocatable = true

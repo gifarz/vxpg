@@ -1,0 +1,18 @@
+FROM postgres:17-alpine AS build
+
+RUN apk add --no-cache build-base clang llvm make
+
+WORKDIR /src/vxpg_cow
+COPY Makefile vxpg_cow.control vxpg_cow--0.1.sql vxpg_cow.c ./
+
+RUN make USE_PGXS=1 with_llvm=no && \
+    make USE_PGXS=1 with_llvm=no install
+
+FROM postgres:17-alpine
+
+COPY --from=build /usr/local/lib/postgresql/vxpg_cow.so /usr/local/lib/postgresql/vxpg_cow.so
+COPY --from=build /usr/local/share/postgresql/extension/vxpg_cow.control /usr/local/share/postgresql/extension/vxpg_cow.control
+COPY --from=build /usr/local/share/postgresql/extension/vxpg_cow--0.1.sql /usr/local/share/postgresql/extension/vxpg_cow--0.1.sql
+COPY 00-vxpg-cow.sh /docker-entrypoint-initdb.d/00-vxpg-cow.sh
+RUN sed -i 's/\r$//' /docker-entrypoint-initdb.d/00-vxpg-cow.sh && \
+    chmod +x /docker-entrypoint-initdb.d/00-vxpg-cow.sh

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -24,6 +25,17 @@ type lineageRow struct {
 	CreatedAt string `json:"createdAt"`
 }
 
+type cowScrubResult struct {
+	Mode               string  `json:"mode"`
+	BuffersScanned     int64   `json:"buffersScanned,omitempty"`
+	HeapBuffersScanned int64   `json:"heapBuffersScanned,omitempty"`
+	BuffersDirtied     int64   `json:"buffersDirtied,omitempty"`
+	TuplesHinted       int64   `json:"tuplesHinted,omitempty"`
+	RelationsVisited   int64   `json:"relationsVisited,omitempty"`
+	ElapsedMs          float64 `json:"elapsedMs,omitempty"`
+	ShmemActive        bool    `json:"shmemActive,omitempty"`
+}
+
 type forkAudit struct {
 	MachineID             string   `json:"machineId"`
 	WhoIsVerified         bool     `json:"whoIsVerified"`
@@ -33,6 +45,8 @@ type forkAudit struct {
 	InRecovery            bool     `json:"inRecovery"`
 	PostmasterStartTime   string   `json:"postmasterStartTime"`
 	WriteProbeOK          bool     `json:"writeProbeOk"`
+	PrngEpochBumped       bool     `json:"prngEpochBumped,omitempty"`
+	ForkEpoch             int64    `json:"forkEpoch,omitempty"`
 	LSN                   string   `json:"lsn"`
 	AuditErrors           []string `json:"auditErrors,omitempty"`
 }
@@ -117,6 +131,37 @@ func rotateRolePassword(ctx context.Context, currentPassword, newPassword string
 	defer conn.Close(ctx)
 	_, err = conn.Exec(ctx, "ALTER ROLE postgres WITH PASSWORD "+quotePGLiteral(newPassword))
 	return err
+}
+
+// runCowExtensionScrub invokes the native vxpg_cow.so PostgreSQL 17 C extension
+// (vxpg_scrub_shared_buffers) to settle committed/aborted tuple visibility hint bits
+// directly in resident shared_buffers with zero extra disk reads.
+// Returns (nil, nil) when the vxpg_cow extension is not installed in the database.
+func runCowExtensionScrub(ctx context.Context, password string) (*cowScrubResult, error) {
+	conn, err := connectPG(ctx, password, "postgres")
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close(ctx)
+
+	var installed bool
+	if err := conn.QueryRow(ctx, "SELECT to_regproc('vxpg_scrub_shared_buffers') IS NOT NULL").Scan(&installed); err != nil {
+		return nil, err
+	}
+	if !installed {
+		return nil, nil
+	}
+
+	var raw string
+	if err := conn.QueryRow(ctx, "SELECT vxpg_scrub_shared_buffers()::text").Scan(&raw); err != nil {
+		return nil, err
+	}
+	res := &cowScrubResult{Mode: "extension"}
+	if err := json.Unmarshal([]byte(raw), res); err != nil {
+		return nil, fmt.Errorf("decode vxpg_scrub_shared_buffers json: %w", err)
+	}
+	res.Mode = "extension"
+	return res, nil
 }
 
 // runVacuumFreeze freezes tuple visibility hint bits (HEAP_XMIN_COMMITTED) and builds the
@@ -310,6 +355,20 @@ func handleForkHookPG(ctx context.Context, password, machineID string, whoIsVeri
 		&audit.LSN,
 	); err != nil {
 		return audit, err
+	}
+
+	// If the native vxpg_cow C extension is installed, bump its shared-memory fork_epoch
+	// so every existing or newly spawned backend reseeds pg_global_prng_state and SQL random()
+	// from fresh OS/OpenSSL entropy via ExecutorStart_hook.
+	var hasEpochFn bool
+	if err := conn.QueryRow(ctx, "SELECT to_regproc('vxpg_bump_fork_epoch') IS NOT NULL").Scan(&hasEpochFn); err == nil && hasEpochFn {
+		var epoch int64
+		if err := conn.QueryRow(ctx, "SELECT vxpg_bump_fork_epoch()").Scan(&epoch); err != nil {
+			audit.AuditErrors = append(audit.AuditErrors, "bump_fork_epoch: "+err.Error())
+		} else {
+			audit.PrngEpochBumped = true
+			audit.ForkEpoch = epoch
+		}
 	}
 
 	if err := ensureLineageTable(ctx, conn); err != nil {

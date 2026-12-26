@@ -1,0 +1,116 @@
+name: Live VirtaX KVM + eBPF TCX Proof CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "GHCR image tag for guest/host/pg17 (defaults to latest)"
+        required: false
+        default: "latest"
+  workflow_run:
+    workflows: ["CI & Publish GHCR Service Images"]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: live-virtax-kvm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live-kvm-proof:
+    name: Live VirtaX 0.1.21 KVM Proof (Exp A-K, M + eBPF TCX)
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: |
+            services/ebpf/go.sum
+
+      - name: Build vxpg control plane and CO-RE eBPF TCX probe
+        run: |
+          npm ci
+          npm run build
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
+          make -C services/ebpf all
+          make -C services/ebpf test
+
+      - name: Bootstrap stock VirtaX cluster on live KVM runner
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
+        run: |
+          chmod +x scripts/ci-bootstrap-virtax.sh
+          ./scripts/ci-bootstrap-virtax.sh "$IMAGE_TAG" "$HOME/virtax-ci"
+
+      - name: Start CO-RE eBPF TCX probe on live VirtaX worker TAPs
+        run: |
+          sudo ./services/ebpf/vxpg-tap-probe \
+            --bpf-obj "$PWD/services/ebpf/vxpg_tap.bpf.o" \
+            --listen 127.0.0.1:9464 \
+            --pin /sys/fs/bpf/vxpg_tap_stats \
+            --stats-file /run/vxpg-tap-stats.json \
+            >/tmp/vxpg-tap-probe.log 2>&1 &
+          sleep 1
+          curl -fsS http://127.0.0.1:9464/health
+          echo ""
+          curl -fsS http://127.0.0.1:9464/tap-stats
+          echo ""
+
+      - name: Run live vxpg doctor and live KVM proof suite (Exp A-K + Exp M + eBPF TCX)
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
+        run: |
+          set -a
+          source "$HOME/virtax-ci/env.sh"
+          set +a
+          export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
+          export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 KVM ($(uname -r), $(nproc) vCPU, $(free -g | awk '/Mem:/{print $2}') GiB RAM)"
+          REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+
+          node dist/cli.js init --force --memory 384
+          node dist/cli.js doctor
+
+          node dist/cli.js prove \
+            --rows 80000 \
+            --writers 4 \
+            --trials 2 \
+            --cache-pairs 2 \
+            --density-count 4 \
+            --memory 512 \
+            --shared-buffers 128MB \
+            --pg-cow-image "ghcr.io/${REPO_LC}/pg17:${IMAGE_TAG}" \
+            --worker-mem-cmd "cat /proc/meminfo" \
+            --out /tmp/ci-live-proof.json | tee /tmp/ci-live-proof.log
+
+          echo "=== Live eBPF TCX tap stats after full proof ==="
+          curl -fsS http://127.0.0.1:9464/tap-stats | jq .
+
+          echo "## Live VirtaX KVM Proof Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Runner:** \`${VXPG_ENVIRONMENT}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Images Tag:** \`${IMAGE_TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          awk '/^### Workload Proof Summary/,0' /tmp/ci-live-proof.log >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload live KVM proof receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-virtax-kvm-proof-${{ github.run_id }}
+          path: |
+            /tmp/ci-live-proof.json
+            /tmp/ci-live-proof.log
+            /tmp/vxpg-tap-probe.log
+          if-no-files-found: ignore

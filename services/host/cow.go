@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -8,6 +10,36 @@ import (
 	"strings"
 	"time"
 )
+
+type ebpfTapIface struct {
+	IfIndex        uint32   `json:"ifindex"`
+	IfName         string   `json:"ifname"`
+	PgRxBytes      uint64   `json:"pgRxBytes"`
+	PgTxBytes      uint64   `json:"pgTxBytes"`
+	PgPackets      uint64   `json:"pgPackets"`
+	PgTcpRstCount  uint64   `json:"pgTcpRstCount"`
+	AllTcpRxBytes  uint64   `json:"allTcpRxBytes"`
+	AllTcpTxBytes  uint64   `json:"allTcpTxBytes"`
+	AllTcpPackets  uint64   `json:"allTcpPackets"`
+	AllTcpRstCount uint64   `json:"allTcpRstCount"`
+	LastPgNs       uint64   `json:"lastPgNs,omitempty"`
+	IdleSeconds    *float64 `json:"idleSeconds,omitempty"`
+}
+
+type ebpfTapTelemetry struct {
+	Attached       bool           `json:"attached"`
+	ProbeKind      string         `json:"probeKind,omitempty"`
+	Timestamp      string         `json:"timestamp,omitempty"`
+	PinnedMapPath  string         `json:"pinnedMapPath,omitempty"`
+	AttachedIfaces int            `json:"attachedIfaces"`
+	TotalPgRxBytes uint64         `json:"totalPgRxBytes"`
+	TotalPgTxBytes uint64         `json:"totalPgTxBytes"`
+	TotalPgPackets uint64         `json:"totalPgPackets"`
+	TotalPgTcpRst  uint64         `json:"totalPgTcpRst"`
+	TotalTcpPkts   uint64         `json:"totalAllTcpPackets"`
+	TotalAllTcpRst uint64         `json:"totalAllTcpRst"`
+	Interfaces     []ebpfTapIface `json:"interfaces,omitempty"`
+}
 
 type vmmCowStat struct {
 	PID             int    `json:"pid"`
@@ -35,10 +67,40 @@ type workerCowTelemetry struct {
 	HostPgfault    uint64       `json:"hostPgfault"`
 	HostPgmajfault uint64       `json:"hostPgmajfault"`
 	VmmCount       int          `json:"vmmCount"`
-	TotalMinflt    uint64       `json:"totalMinflt"`
-	TotalMajflt    uint64       `json:"totalMajflt"`
-	TotalVmmRssKB  uint64       `json:"totalVmmRssKb"`
-	Vmms           []vmmCowStat `json:"vmms"`
+	TotalMinflt    uint64            `json:"totalMinflt"`
+	TotalMajflt    uint64            `json:"totalMajflt"`
+	TotalVmmRssKB  uint64            `json:"totalVmmRssKb"`
+	Vmms           []vmmCowStat      `json:"vmms"`
+	EbpfTap        *ebpfTapTelemetry `json:"ebpfTap,omitempty"`
+}
+
+func collectEbpfTapTelemetry(probeURL, statsFile string) *ebpfTapTelemetry {
+	if probeURL != "" {
+		client := &http.Client{Timeout: 250 * time.Millisecond}
+		if resp, err := client.Get(probeURL); err == nil {
+			var snap ebpfTapTelemetry
+			decErr := json.NewDecoder(resp.Body).Decode(&snap)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && decErr == nil && snap.Attached {
+				return &snap
+			}
+		}
+	}
+	if statsFile != "" {
+		if raw, err := os.ReadFile(statsFile); err == nil && len(raw) > 0 {
+			var snap ebpfTapTelemetry
+			if json.Unmarshal(raw, &snap) == nil && snap.Attached {
+				return &snap
+			}
+		}
+	}
+	return &ebpfTapTelemetry{Attached: false}
+}
+
+func collectCowTelemetryWithTap(procRoot, probeURL, statsFile string) workerCowTelemetry {
+	tel := collectCowTelemetry(procRoot)
+	tel.EbpfTap = collectEbpfTapTelemetry(probeURL, statsFile)
+	return tel
 }
 
 func parseProcStat(raw string) (minflt, majflt uint64, ok bool) {

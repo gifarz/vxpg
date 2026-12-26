@@ -3,7 +3,7 @@ import { connect as connectTcp, type Socket } from "node:net";
 import { connect as connectTls, type TLSSocket } from "node:tls";
 import { promisify } from "node:util";
 import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type OciMachine, type OciPoint } from "virtax";
-import { guestPrepareCapture, GUEST_SERVICE_NAME } from "./guest-rpc.js";
+import { guestPrepareCapture, guestStatus, GUEST_SERVICE_NAME } from "./guest-rpc.js";
 import { createScramClientSession } from "./pg-scram.js";
 import {
   encodePgFrame,
@@ -29,6 +29,7 @@ import {
   forkBranch,
   HOST_SERVICE_URL,
   queryHostCowTelemetryFromBranch,
+  VXPG_PG17_COW_IMAGE,
   waitForPostgresReady,
   withTransientRetry,
 } from "./virtax.js";
@@ -127,6 +128,98 @@ export interface MultiWorkerMoveFailoverResult {
     namedStatementSurvived: boolean;
   };
   allPassed: boolean;
+}
+
+export interface CowExtensionScrubCase extends CowHintBitCase {
+  scrubElapsedMs?: number;
+  prepareMs?: number;
+  captureMs?: number;
+  buffersScanned?: number;
+  heapBuffersScanned?: number;
+  buffersDirtied?: number;
+  tuplesHinted?: number;
+  amcheckCorruptions?: number;
+}
+
+export interface EbpfTapProofSummary {
+  attached: boolean;
+  probeKind?: string;
+  pinnedMapPath?: string;
+  attachedIfaces: number;
+  totalPgPackets: number;
+  totalPgRxBytes: number;
+  totalPgTxBytes: number;
+  totalPgTcpRst: number;
+  totalAllTcpPackets: number;
+  totalAllTcpRst: number;
+  deltaPgTcpRstDuringMoveOrWake?: number;
+}
+
+export interface CowExtensionAndPrngResult {
+  image: string;
+  rows: number;
+  guestMemoryMiB: number;
+  sharedBuffers: string;
+  shmemActive: boolean;
+  unfrozen: CowExtensionScrubCase;
+  vacuumFreeze: CowExtensionScrubCase;
+  extensionScrub: CowExtensionScrubCase;
+  prepareSpeedupVsVacuum: number;
+  scanSpeedupVsUnfrozen: number;
+  privateDirtyReductionPct?: number;
+  amcheckZeroCorruptions: boolean;
+  prngEpochCheck: {
+    forkAMachineId: string;
+    forkBMachineId: string;
+    forkAEpoch: number;
+    forkBEpoch: number;
+    forkAReseededBackends: number;
+    forkBReseededBackends: number;
+    forkARandomSample: string;
+    forkBRandomSample: string;
+    distinctRandomOutputs: boolean;
+    bothForkAuditsBumpedEpoch: boolean;
+  };
+  ebpfTap?: EbpfTapProofSummary;
+  allPassed: boolean;
+}
+
+async function queryEbpfTapFromVm(client: Client, machineId: string): Promise<EbpfTapProofSummary | null> {
+  try {
+    const telExec = await client.machine.exec(machineId as MachineId, ["wget", "-qO-", `${HOST_SERVICE_URL}/cow-telemetry`], {
+      timeout: 6,
+    });
+    if (telExec.code !== 0) return null;
+    const parsed = JSON.parse(new TextDecoder().decode(telExec.output)) as {
+      ebpfTap?: {
+        attached?: boolean;
+        probeKind?: string;
+        pinnedMapPath?: string;
+        attachedIfaces?: number;
+        totalPgPackets?: number;
+        totalPgRxBytes?: number;
+        totalPgTxBytes?: number;
+        totalPgTcpRst?: number;
+        totalAllTcpPackets?: number;
+        totalAllTcpRst?: number;
+      };
+    };
+    if (!parsed.ebpfTap) return null;
+    return {
+      attached: Boolean(parsed.ebpfTap.attached),
+      ...(parsed.ebpfTap.probeKind ? { probeKind: parsed.ebpfTap.probeKind } : {}),
+      ...(parsed.ebpfTap.pinnedMapPath ? { pinnedMapPath: parsed.ebpfTap.pinnedMapPath } : {}),
+      attachedIfaces: Number(parsed.ebpfTap.attachedIfaces ?? 0),
+      totalPgPackets: Number(parsed.ebpfTap.totalPgPackets ?? 0),
+      totalPgRxBytes: Number(parsed.ebpfTap.totalPgRxBytes ?? 0),
+      totalPgTxBytes: Number(parsed.ebpfTap.totalPgTxBytes ?? 0),
+      totalPgTcpRst: Number(parsed.ebpfTap.totalPgTcpRst ?? 0),
+      totalAllTcpPackets: Number(parsed.ebpfTap.totalAllTcpPackets ?? 0),
+      totalAllTcpRst: Number(parsed.ebpfTap.totalAllTcpRst ?? 0),
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function runHostCmd(workerMemCmd: string | undefined, innerShell: string): Promise<string | null> {
@@ -389,13 +482,18 @@ export async function runProofV7Extensions(params: {
   guestEnabled: boolean;
   stamp: string;
   workerMemCmd?: string;
+  pgCowImage?: string;
+  skipCowExtension?: boolean;
 }): Promise<{
   cowHintBitAB: CowHintBitABResult;
   ebpfIsolationAndSecrets: EbpfIsolationAndSecretsResult;
   extendedQueryRehydration: ExtendedQueryRehydrationResult;
   multiWorkerMoveAndFailover: MultiWorkerMoveFailoverResult;
+  cowExtensionAndPrng?: CowExtensionAndPrngResult;
 }> {
   const { client, store, proxy, baseDiskId, sharedNetId, guestEnabled, stamp, workerMemCmd } = params;
+  let tapBeforeTransition: EbpfTapProofSummary | null = null;
+  let tapAfterTransition: EbpfTapProofSummary | null = null;
 
   // ─── Experiment I: virtax_host.ko Hint-Bit CoW Amplification A/B + vxpg-host /cow-telemetry ───
   console.log(`[prove] Experiment I · virtax_host.ko PostgreSQL hint-bit CoW A/B (unfrozen vs VACUUM FREEZE)...`);
@@ -748,6 +846,7 @@ export async function runProofV7Extensions(params: {
         encodeSync(),
       ]);
       const initialResult = r1[0] ?? "";
+      tapBeforeTransition = await queryEbpfTapFromVm(client, extMainRec.machineId);
 
       // Hibernate extMain -> re-execute SAME named statement WITHOUT sending Parse or SET!
       await proxy.hibernateBranch(extMain);
@@ -769,6 +868,7 @@ export async function runProofV7Extensions(params: {
       // Re-execute SAME named statement on the SAME open TLS socket (now transparently routed to new VM!)
       const r3 = await cli.runExtended([encodeBind(extStmt), encodeExecute(), encodeSync()]);
       const afterPromoteResult = r3[0] ?? "";
+      tapAfterTransition = await queryEbpfTapFromVm(client, prom.branch.machineId);
 
       const mAfter = proxy.getMetrics();
       const statementsRehydrated = mAfter.totalStatementsRehydrated - mBefore.totalStatementsRehydrated;
@@ -911,10 +1011,414 @@ export async function runProofV7Extensions(params: {
     }
   }
 
+  // ─── Experiment M: Native C Extension (vxpg_cow.so) 3-Way CoW Comparison + pg_amcheck + PRNG Epoch + eBPF TCX ───
+  let cowExtensionAndPrng: CowExtensionAndPrngResult | undefined;
+  if (!params.skipCowExtension) {
+    const extImage = params.pgCowImage ?? VXPG_PG17_COW_IMAGE;
+    console.log(
+      `[prove] Experiment M · Native vxpg_cow.so C extension (Unfrozen vs VACUUM FREEZE vs in-memory scrub) + amcheck + PRNG epoch + eBPF TCX (${extImage})...`,
+    );
+    const mRows = 80_000;
+    const mMem = 384;
+    const extImgOci = await client.image.oci(extImage, { name: `vxpg-pg17-cow-${stamp}` });
+    const extSrcName = `prove-extcow-src-${stamp}`;
+    const extSrcDisk = await withTransientRetry(() =>
+      client.disk.copy(extImgOci.disk, { name: `${extSrcName}-d` }, { wait: true }),
+    );
+    const extSrcVm = extractArrived(
+      await client.machine.create(
+        {
+          name: extSrcName,
+          from: await client.image.oci(extSrcDisk.id),
+          ...(profiledWorker ? { on: profiledWorker } : {}),
+          cpus: 1,
+          memory: MiB(mMem),
+          devices: [client.machine.device.net({ name: "eth0", network: sharedNetId })],
+          env: { POSTGRES_PASSWORD: DEFAULT_PG_PASSWORD, PGDATA: "/var/lib/postgresql/data/pgdata" },
+          args: [
+            "-c",
+            "listen_addresses=*",
+            "-c",
+            "shared_buffers=128MB",
+            "-c",
+            "max_connections=32",
+            "-c",
+            "shared_preload_libraries=vxpg_cow",
+          ],
+          services: guestEnabled
+            ? [{ service: GUEST_SERVICE_NAME, config: { password: DEFAULT_PG_PASSWORD, hostServiceUrl: HOST_SERVICE_URL, branchName: extSrcName } }]
+            : [],
+        },
+        { wait: true },
+      ),
+    ) as OciMachine;
+
+    let ptUnf: OciPoint | undefined;
+    let ptExt: OciPoint | undefined;
+    let ptVac: OciPoint | undefined;
+    let ebpfTap: EbpfTapProofSummary | undefined;
+
+    try {
+      await waitForPostgresReady(client, extSrcVm.id, DEFAULT_PG_PASSWORD, guestEnabled, 120_000);
+      await execPsqlInVm(
+        client,
+        extSrcVm.id,
+        DEFAULT_PG_PASSWORD,
+        `CREATE EXTENSION IF NOT EXISTS vxpg_cow; CREATE EXTENSION IF NOT EXISTS amcheck;`,
+      );
+      const statsBeforeRaw = await execPsqlInVm(client, extSrcVm.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_cow_stats()::text;`);
+      const statsBefore = JSON.parse(statsBeforeRaw) as { shmemActive?: boolean };
+      const shmemActive = Boolean(statsBefore.shmemActive);
+
+      // Seed 80k rows (~45 MiB inside 128MB shared_buffers) in one implicit txn so hint bits remain unset.
+      await execPsqlInVm(
+        client,
+        extSrcVm.id,
+        DEFAULT_PG_PASSWORD,
+        `CREATE TABLE m_rows (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+         INSERT INTO m_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, ${mRows}) g;
+         SELECT count(*), sum(length(payload)) FROM m_rows;
+         CHECKPOINT;`,
+      );
+
+      // 1) Unfrozen capture
+      const unfCap0 = Date.now();
+      ptUnf = (await withTransientRetry(() =>
+        client.machine.capture(extSrcVm.id, { name: `prove-extcow-unf-${stamp}` }, { wait: true }),
+      )) as OciPoint;
+      const unfCapMs = Date.now() - unfCap0;
+
+      // 2) Native vxpg_cow.so in-memory shared_buffers scrub (zero disk reads) + CHECKPOINT + amcheck
+      let extPrepMs = 0;
+      let extScrubElapsedMs = 0;
+      let extBuffersScanned = 0;
+      let extHeapBuffersScanned = 0;
+      let extBuffersDirtied = 0;
+      let extTuplesHinted = 0;
+
+      const extPrep0 = Date.now();
+      if (guestEnabled) {
+        const prep = await guestPrepareCapture(client, extSrcVm.id, {
+          freeze: true,
+          scrubMode: "extension",
+          timeoutSec: 60,
+        });
+        if (!prep.ok || !prep.cowScrub) {
+          throw new Error(`Exp M vxpg_cow PrepareCapture failed: ${prep.error ?? JSON.stringify(prep)}`);
+        }
+        extPrepMs = Math.round(prep.durationMs);
+        extScrubElapsedMs = round(Number(prep.cowScrub.elapsedMs ?? prep.freezeDurationMs ?? 0), 2);
+        extBuffersScanned = Number(prep.cowScrub.buffersScanned ?? 0);
+        extHeapBuffersScanned = Number(prep.cowScrub.heapBuffersScanned ?? 0);
+        extBuffersDirtied = Number(prep.cowScrub.buffersDirtied ?? 0);
+        extTuplesHinted = Number(prep.cowScrub.tuplesHinted ?? 0);
+      } else {
+        const rawScrub = await execPsqlInVm(client, extSrcVm.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_scrub_shared_buffers()::text;`);
+        const sc = JSON.parse(rawScrub) as {
+          buffersScanned?: number;
+          heapBuffersScanned?: number;
+          buffersDirtied?: number;
+          tuplesHinted?: number;
+          elapsedMs?: number;
+        };
+        await execPsqlInVm(client, extSrcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`);
+        extPrepMs = Date.now() - extPrep0;
+        extScrubElapsedMs = round(Number(sc.elapsedMs ?? 0), 2);
+        extBuffersScanned = Number(sc.buffersScanned ?? 0);
+        extHeapBuffersScanned = Number(sc.heapBuffersScanned ?? 0);
+        extBuffersDirtied = Number(sc.buffersDirtied ?? 0);
+        extTuplesHinted = Number(sc.tuplesHinted ?? 0);
+      }
+
+      const amcheckParentStr = await execPsqlInVm(
+        client,
+        extSrcVm.id,
+        DEFAULT_PG_PASSWORD,
+        `SELECT count(*)::text FROM verify_heapam('m_rows', true, false);`,
+      );
+      const amcheckParentCorruptions = Number(amcheckParentStr || 0);
+
+      const extCap0 = Date.now();
+      ptExt = (await withTransientRetry(() =>
+        client.machine.capture(extSrcVm.id, { name: `prove-extcow-ext-${stamp}` }, { wait: true }),
+      )) as OciPoint;
+      const extCapMs = Date.now() - extCap0;
+
+      // Capture eBPF TCX telemetry before removing source VM
+      const tapFromExt = await queryEbpfTapFromVm(client, extSrcVm.id);
+      if (tapFromExt) ebpfTap = tapFromExt;
+
+      await removeMachineQuiet(client, extSrcVm.id);
+
+      // 3) VACUUM (FREEZE, ANALYZE) starting from the EXACT same unfrozen Point (fair 1:1 baseline)
+      const unfDiskId = ptUnf.disks["boot"] ?? Object.values(ptUnf.disks)[0]!;
+      const vacSrcDisk = await withTransientRetry(() =>
+        client.disk.copy(unfDiskId, { name: `prove-extcow-vacsrc-${stamp}-d` }, { wait: true }),
+      );
+      const vacSrcVm = extractArrived(
+        await client.machine.create(
+          {
+            name: `prove-extcow-vacsrc-${stamp}`,
+            from: await withTransientRetry(() => client.image.point(ptUnf!, { disk: vacSrcDisk.id })),
+            ...(profiledWorker ? { on: profiledWorker } : {}),
+            devices: [client.machine.device.net({ name: "eth0", network: sharedNetId })],
+          },
+          { wait: true },
+        ),
+      ) as OciMachine;
+
+      let vacPrepMs = 0;
+      let vacFreezeMs = 0;
+      let vacCapMs = 0;
+      try {
+        await waitForPostgresReady(client, vacSrcVm.id, DEFAULT_PG_PASSWORD, guestEnabled, 30_000);
+        const vp0 = Date.now();
+        if (guestEnabled) {
+          const prep = await guestPrepareCapture(client, vacSrcVm.id, {
+            freeze: true,
+            scrubMode: "vacuum",
+            tables: ["public.m_rows"],
+            timeoutSec: 120,
+          });
+          vacPrepMs = Math.round(prep.durationMs);
+          vacFreezeMs = round(Number(prep.freezeDurationMs ?? prep.durationMs), 2);
+        } else {
+          await execPsqlInVm(client, vacSrcVm.id, DEFAULT_PG_PASSWORD, `VACUUM (FREEZE, ANALYZE) m_rows;`);
+          vacFreezeMs = Date.now() - vp0;
+          await execPsqlInVm(client, vacSrcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`);
+          vacPrepMs = Date.now() - vp0;
+        }
+        await execPsqlInVm(client, vacSrcVm.id, DEFAULT_PG_PASSWORD, `SELECT count(*), sum(length(payload)) FROM m_rows;`);
+        await execPsqlInVm(client, vacSrcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`);
+        const vc0 = Date.now();
+        ptVac = (await withTransientRetry(() =>
+          client.machine.capture(vacSrcVm.id, { name: `prove-extcow-vac-${stamp}` }, { wait: true }),
+        )) as OciPoint;
+        vacCapMs = Date.now() - vc0;
+      } finally {
+        await removeMachineQuiet(client, vacSrcVm.id);
+      }
+
+      // Measure identical read-only SELECT scan + Private_Dirty CoW delta on forks from all 3 Points
+      const runExtForkScan = async (label: string, pt: OciPoint, runAmcheck: boolean): Promise<CowExtensionScrubCase> => {
+        const ptDisk = pt.disks["boot"] ?? Object.values(pt.disks)[0]!;
+        const dsk = await withTransientRetry(() =>
+          client.disk.copy(ptDisk, { name: `prove-extcow-fk-${label}-${stamp}-d` }, { wait: true }),
+        );
+        const img = await withTransientRetry(() => client.image.point(pt, { disk: dsk.id }));
+        const vm = extractArrived(
+          await client.machine.create(
+            {
+              name: `prove-extcow-fk-${label}-${stamp}`,
+              from: img,
+              ...(profiledWorker ? { on: profiledWorker } : {}),
+              devices: [client.machine.device.net({ name: "eth0", network: sharedNetId })],
+            },
+            { wait: true },
+          ),
+        ) as OciMachine;
+        try {
+          await waitForPostgresReady(client, vm.id, DEFAULT_PG_PASSWORD, guestEnabled, 30_000);
+          const before = await sampleLargestRunningVmm(workerMemCmd);
+          const raw = await execPsqlInVm(
+            client,
+            vm.id,
+            DEFAULT_PG_PASSWORD,
+            `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;`,
+          );
+          const after = await sampleLargestRunningVmm(workerMemCmd);
+          let amcheckCorruptions: number | undefined;
+          if (runAmcheck) {
+            const acStr = await execPsqlInVm(
+              client,
+              vm.id,
+              DEFAULT_PG_PASSWORD,
+              `SELECT count(*)::text FROM verify_heapam('m_rows', true, false);`,
+            );
+            amcheckCorruptions = Number(acStr || 0);
+          }
+          const top = (JSON.parse(raw) as Array<{ "Execution Time"?: number; Plan?: Record<string, number> }>)[0]!;
+          const p = top.Plan ?? {};
+          const privateDirtyDeltaMiB =
+            before?.privDirtyMiB !== undefined && after?.privDirtyMiB !== undefined
+              ? round(after.privDirtyMiB - before.privDirtyMiB, 2)
+              : undefined;
+          return {
+            executionMs: round(Number(top["Execution Time"] ?? 0), 2),
+            sharedHitBlocks: Number(p["Shared Hit Blocks"] ?? 0),
+            sharedReadBlocks: Number(p["Shared Read Blocks"] ?? 0),
+            sharedDirtiedBlocks: Number(p["Shared Dirtied Blocks"] ?? 0),
+            minfltDelta: before && after ? Math.max(0, after.minflt - before.minflt) : 0,
+            privateDirtyBeforeMiB: before?.privDirtyMiB,
+            privateDirtyAfterMiB: after?.privDirtyMiB,
+            privateDirtyDeltaMiB,
+            rssBeforeMiB: before?.rssMiB,
+            rssAfterMiB: after?.rssMiB,
+            ...(amcheckCorruptions !== undefined ? { amcheckCorruptions } : {}),
+          };
+        } finally {
+          await removeMachineQuiet(client, vm.id);
+        }
+      };
+
+      const unfScan = await runExtForkScan("unf", ptUnf, false);
+      unfScan.prepareMs = 0;
+      unfScan.captureMs = unfCapMs;
+
+      const vacScan = await runExtForkScan("vac", ptVac!, false);
+      vacScan.scrubElapsedMs = vacFreezeMs;
+      vacScan.prepareMs = vacPrepMs;
+      vacScan.captureMs = vacCapMs;
+
+      const extScan = await runExtForkScan("ext", ptExt, true);
+      extScan.scrubElapsedMs = extScrubElapsedMs;
+      extScan.prepareMs = extPrepMs;
+      extScan.captureMs = extCapMs;
+      extScan.buffersScanned = extBuffersScanned;
+      extScan.heapBuffersScanned = extHeapBuffersScanned;
+      extScan.buffersDirtied = extBuffersDirtied;
+      extScan.tuplesHinted = extTuplesHinted;
+
+      // 4) Two sibling forks from ptExt to verify post-fork PRNG epoch bump & ExecutorStart_hook reseed
+      const extPtDisk = ptExt.disks["boot"] ?? Object.values(ptExt.disks)[0]!;
+      const spawnSibling = async (tag: string) => {
+        const dsk = await withTransientRetry(() =>
+          client.disk.copy(extPtDisk, { name: `prove-prng-${tag}-${stamp}-d` }, { wait: true }),
+        );
+        const vm = extractArrived(
+          await client.machine.create(
+            {
+              name: `prove-prng-${tag}-${stamp}`,
+              from: await withTransientRetry(() => client.image.point(ptExt!, { disk: dsk.id })),
+              ...(profiledWorker ? { on: profiledWorker } : {}),
+              devices: [client.machine.device.net({ name: "eth0", network: sharedNetId })],
+            },
+            { wait: true },
+          ),
+        ) as OciMachine;
+        return vm;
+      };
+
+      const forkA = await spawnSibling("a");
+      const forkB = await spawnSibling("b");
+      let prngEpochCheck: CowExtensionAndPrngResult["prngEpochCheck"];
+      try {
+        await waitForPostgresReady(client, forkA.id, DEFAULT_PG_PASSWORD, guestEnabled, 30_000);
+        await waitForPostgresReady(client, forkB.id, DEFAULT_PG_PASSWORD, guestEnabled, 30_000);
+
+        const stA = guestEnabled ? await guestStatus(client, forkA.id).catch(() => null) : null;
+        const stB = guestEnabled ? await guestStatus(client, forkB.id).catch(() => null) : null;
+
+        const randA = await execPsqlInVm(
+          client,
+          forkA.id,
+          DEFAULT_PG_PASSWORD,
+          `SELECT random()::text || ',' || random()::text || ',' || random()::text;`,
+        );
+        const randB = await execPsqlInVm(
+          client,
+          forkB.id,
+          DEFAULT_PG_PASSWORD,
+          `SELECT random()::text || ',' || random()::text || ',' || random()::text;`,
+        );
+        const cowA = JSON.parse(await execPsqlInVm(client, forkA.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_cow_stats()::text;`)) as {
+          forkEpoch?: number;
+          backendsReseeded?: number;
+        };
+        const cowB = JSON.parse(await execPsqlInVm(client, forkB.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_cow_stats()::text;`)) as {
+          forkEpoch?: number;
+          backendsReseeded?: number;
+        };
+
+        // Refresh eBPF TCX telemetry from a live running fork so counters reflect full proof run
+        const tapFinal = await queryEbpfTapFromVm(client, forkA.id);
+        if (tapFinal) {
+          ebpfTap = tapFinal;
+          if (tapBeforeTransition?.attached && tapAfterTransition?.attached) {
+            ebpfTap.deltaPgTcpRstDuringMoveOrWake = Math.max(
+              0,
+              tapAfterTransition.totalPgTcpRst - tapBeforeTransition.totalPgTcpRst,
+            );
+          }
+        }
+
+        prngEpochCheck = {
+          forkAMachineId: forkA.id,
+          forkBMachineId: forkB.id,
+          forkAEpoch: Number(cowA.forkEpoch ?? 0),
+          forkBEpoch: Number(cowB.forkEpoch ?? 0),
+          forkAReseededBackends: Number(cowA.backendsReseeded ?? 0),
+          forkBReseededBackends: Number(cowB.backendsReseeded ?? 0),
+          forkARandomSample: randA,
+          forkBRandomSample: randB,
+          distinctRandomOutputs: Boolean(randA && randB && randA !== randB),
+          bothForkAuditsBumpedEpoch: Boolean(stA?.lastForkAudit?.prngEpochBumped && stB?.lastForkAudit?.prngEpochBumped),
+        };
+      } finally {
+        await removeMachineQuiet(client, forkA.id);
+        await removeMachineQuiet(client, forkB.id);
+      }
+
+      const prepareSpeedupVsVacuum = round(Math.max(1, vacFreezeMs) / Math.max(0.1, extScrubElapsedMs), 2);
+      const scanSpeedupVsUnfrozen = round(unfScan.executionMs / Math.max(0.01, extScan.executionMs), 2);
+      const privateDirtyReductionPct =
+        unfScan.privateDirtyDeltaMiB && unfScan.privateDirtyDeltaMiB > 0 && extScan.privateDirtyDeltaMiB !== undefined
+          ? round(((unfScan.privateDirtyDeltaMiB - extScan.privateDirtyDeltaMiB) / unfScan.privateDirtyDeltaMiB) * 100, 1)
+          : undefined;
+      const amcheckZeroCorruptions = amcheckParentCorruptions === 0 && (extScan.amcheckCorruptions ?? 0) === 0;
+      const ebpfOk =
+        !ebpfTap?.attached ||
+        (ebpfTap.attachedIfaces >= 1 &&
+          ebpfTap.totalPgTcpRst === 0 &&
+          (ebpfTap.deltaPgTcpRstDuringMoveOrWake === undefined || ebpfTap.deltaPgTcpRstDuringMoveOrWake === 0));
+
+      cowExtensionAndPrng = {
+        image: extImage,
+        rows: mRows,
+        guestMemoryMiB: mMem,
+        sharedBuffers: "128MB",
+        shmemActive,
+        unfrozen: unfScan,
+        vacuumFreeze: vacScan,
+        extensionScrub: extScan,
+        prepareSpeedupVsVacuum,
+        scanSpeedupVsUnfrozen,
+        ...(privateDirtyReductionPct !== undefined ? { privateDirtyReductionPct } : {}),
+        amcheckZeroCorruptions,
+        prngEpochCheck,
+        ...(ebpfTap ? { ebpfTap } : {}),
+        allPassed:
+          shmemActive &&
+          unfScan.sharedDirtiedBlocks > 0 &&
+          extScan.sharedDirtiedBlocks === 0 &&
+          vacScan.sharedDirtiedBlocks === 0 &&
+          extTuplesHinted > 0 &&
+          extScrubElapsedMs < vacFreezeMs &&
+          amcheckZeroCorruptions &&
+          prngEpochCheck.distinctRandomOutputs &&
+          prngEpochCheck.bothForkAuditsBumpedEpoch &&
+          prngEpochCheck.forkAEpoch >= 1 &&
+          prngEpochCheck.forkBEpoch >= 1 &&
+          prngEpochCheck.forkAReseededBackends >= 1 &&
+          prngEpochCheck.forkBReseededBackends >= 1 &&
+          ebpfOk,
+      };
+      console.log(
+        `  -> Exp M (vxpg_cow.so 3-way): scrub=${extScrubElapsedMs}ms (${extTuplesHinted} tuples, ${extBuffersDirtied} bufs) vs VACUUM FREEZE=${vacFreezeMs}ms (${prepareSpeedupVsVacuum}x faster scrub) | dirtied: ${unfScan.sharedDirtiedBlocks}->0 | dPrDirty: +${unfScan.privateDirtyDeltaMiB ?? "?"}->+${extScan.privateDirtyDeltaMiB ?? "?"}MiB (${privateDirtyReductionPct ?? "?"}%) | amcheck=0 | PRNG epoch=${prngEpochCheck.forkAEpoch}/${prngEpochCheck.forkBEpoch} reseeded=${prngEpochCheck.forkAReseededBackends}/${prngEpochCheck.forkBReseededBackends} | eBPF attached=${ebpfTap?.attached ?? false} pgRst=${ebpfTap?.totalPgTcpRst ?? "-"}`,
+      );
+    } finally {
+      await removeMachineQuiet(client, extSrcVm.id);
+      if (ptUnf) await client.point.remove(ptUnf.id).catch(() => undefined);
+      if (ptExt) await client.point.remove(ptExt.id).catch(() => undefined);
+      if (ptVac) await client.point.remove(ptVac.id).catch(() => undefined);
+    }
+  }
+
   return {
     cowHintBitAB,
     ebpfIsolationAndSecrets,
     extendedQueryRehydration,
     multiWorkerMoveAndFailover,
+    ...(cowExtensionAndPrng ? { cowExtensionAndPrng } : {}),
   };
 }

@@ -98,8 +98,20 @@ export async function guestMetrics(
   return parsed;
 }
 
+export interface CowScrubResult {
+  mode: string;
+  buffersScanned?: number;
+  heapBuffersScanned?: number;
+  buffersDirtied?: number;
+  tuplesHinted?: number;
+  relationsVisited?: number;
+  elapsedMs?: number;
+  shmemActive?: boolean;
+}
+
 export interface GuestPrepareCaptureOptions {
   freeze?: boolean;
+  scrubMode?: "auto" | "extension" | "vacuum" | "none";
   tables?: string[];
   timeoutSec?: number;
 }
@@ -110,6 +122,8 @@ export interface GuestPrepareCaptureResponse {
   lsn: string;
   durationMs: number;
   freeze?: boolean;
+  scrubMode?: string;
+  cowScrub?: CowScrubResult;
   frozenTables?: string[];
   freezeDurationMs?: number;
   checkpointDurationMs?: number;
@@ -122,7 +136,7 @@ export async function guestPrepareCapture(
   options: GuestPrepareCaptureOptions = {},
 ): Promise<GuestPrepareCaptureResponse> {
   const payload =
-    options.freeze || options.tables?.length || options.timeoutSec
+    options.freeze || options.scrubMode || options.tables?.length || options.timeoutSec
       ? encodeField1String(JSON.stringify(options))
       : new Uint8Array(0);
   const answer = await client.machine

@@ -238,11 +238,51 @@ func TestQuotePGLiteralEscapesQuotes(t *testing.T) {
 
 func TestParsePrepareCaptureReq(t *testing.T) {
 	empty := parsePrepareCaptureReq("")
-	if empty.Freeze || len(empty.Tables) != 0 || empty.TimeoutSec != 0 {
+	if empty.Freeze || empty.ScrubMode != "" || len(empty.Tables) != 0 || empty.TimeoutSec != 0 {
 		t.Fatalf("unexpected empty parse: %+v", empty)
 	}
-	parsed := parsePrepareCaptureReq(`{"freeze":true,"tables":["public.accounts","d_rows"],"timeoutSec":90}`)
-	if !parsed.Freeze || len(parsed.Tables) != 2 || parsed.Tables[0] != "public.accounts" || parsed.TimeoutSec != 90 {
+	parsed := parsePrepareCaptureReq(`{"freeze":true,"scrubMode":"extension","tables":["public.accounts","d_rows"],"timeoutSec":90}`)
+	if !parsed.Freeze || parsed.ScrubMode != "extension" || len(parsed.Tables) != 2 || parsed.Tables[0] != "public.accounts" || parsed.TimeoutSec != 90 {
 		t.Fatalf("unexpected parsed req: %+v", parsed)
+	}
+}
+
+func TestCowScrubResultAndForkEpochJSON(t *testing.T) {
+	in := cowScrubResult{
+		Mode:               "extension",
+		BuffersScanned:     16384,
+		HeapBuffersScanned: 5715,
+		BuffersDirtied:     5715,
+		TuplesHinted:       80000,
+		RelationsVisited:   1,
+		ElapsedMs:          18.42,
+		ShmemActive:        true,
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal cowScrubResult: %v", err)
+	}
+	var out cowScrubResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal cowScrubResult: %v", err)
+	}
+	if !reflect.DeepEqual(out, in) {
+		t.Fatalf("cowScrubResult mismatch: got %+v want %+v", out, in)
+	}
+
+	fa := forkAudit{
+		MachineID:       "mch_fork_9",
+		WhoIsVerified:   true,
+		PrngEpochBumped: true,
+		ForkEpoch:       2,
+		WriteProbeOK:    true,
+		LSN:             "0/2200000",
+	}
+	b, err := json.Marshal(fa)
+	if err != nil {
+		t.Fatalf("marshal forkAudit: %v", err)
+	}
+	if !strings.Contains(string(b), `"prngEpochBumped":true`) || !strings.Contains(string(b), `"forkEpoch":2`) {
+		t.Fatalf("missing PRNG epoch fields in forkAudit JSON: %s", string(b))
 	}
 }

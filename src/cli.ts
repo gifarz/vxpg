@@ -89,7 +89,7 @@ Usage:
   vxpg destroy <name>
   vxpg proxy [--host 127.0.0.1] [--port 5432] [--ui-host 127.0.0.1] [--ui-port 7543] [--default main] [--api-token <tok>] [--enable-sql-console] [--no-tls] [--passthrough]
   vxpg bench [--runs 3] [--out bench-results.json]
-  vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.21.json]
+  vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--skip-cow-extension] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.21.json]
   vxpg demo [--keep]
 `);
 }
@@ -391,7 +391,7 @@ async function main(): Promise<void> {
       }
 
       case "prove": {
-        const out = typeof flags.out === "string" ? flags.out : "docs/proof-virtax-0.1.20.json";
+        const out = typeof flags.out === "string" ? flags.out : "docs/proof-virtax-0.1.21.json";
         const report = await runWorkloadProof(client, store, {
           rows: flags.rows ? Number(flags.rows) : undefined,
           writers: flags.writers ? Number(flags.writers) : undefined,
@@ -402,6 +402,8 @@ async function main(): Promise<void> {
           mainMemoryMiB: flags.memory ? Number(flags.memory) : undefined,
           sharedBuffers: typeof flags["shared-buffers"] === "string" ? flags["shared-buffers"] : undefined,
           skipSubscription: Boolean(flags["skip-subscription"]),
+          pgCowImage: typeof flags["pg-cow-image"] === "string" ? flags["pg-cow-image"] : undefined,
+          skipCowExtension: Boolean(flags["skip-cow-extension"]),
         });
         writeFileSync(out, JSON.stringify(report, null, 2) + "\n", "utf8");
         console.log("\n" + formatProofMarkdown(report));
@@ -416,7 +418,8 @@ async function main(): Promise<void> {
           (report.cowHintBitAB && !report.cowHintBitAB.allPassed) ||
           (report.ebpfIsolationAndSecrets && !report.ebpfIsolationAndSecrets.allPassed) ||
           (report.extendedQueryRehydration && !report.extendedQueryRehydration.allPassed) ||
-          (report.multiWorkerMoveAndFailover && !report.multiWorkerMoveAndFailover.allPassed)
+          (report.multiWorkerMoveAndFailover && !report.multiWorkerMoveAndFailover.allPassed) ||
+          (report.cowExtensionAndPrng && !report.cowExtensionAndPrng.allPassed)
         ) {
           process.exitCode = 1;
         }

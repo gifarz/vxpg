@@ -26,7 +26,8 @@ import type {
   PointRecord,
 } from "./types.js";
 
-export const DEFAULT_PG_IMAGE = "docker.io/library/postgres:17-alpine";
+export const DEFAULT_PG_IMAGE = process.env.VXPG_PG_IMAGE ?? "docker.io/library/postgres:17-alpine";
+export const VXPG_PG17_COW_IMAGE = process.env.VXPG_PG17_IMAGE ?? "ghcr.io/gifarz/vxpg/pg17:latest";
 export const DEFAULT_PG_PASSWORD = "vxpg";
 export const DEFAULT_NETWORK_NAME = "vxpg-net";
 export const DEFAULT_SECRET_STORE_NAME = "vxpg-secrets";
@@ -514,26 +515,35 @@ export async function captureBranchPoint(
   store: StateStore,
   branchName: string,
   note?: string,
-  options: { twoPhase?: boolean; freeze?: boolean; freezeTables?: string[]; timeoutSec?: number } = {},
-): Promise<{ point: OciPoint; record: PointRecord; prepareMs?: number; frozenTables?: string[]; freezeMs?: number }> {
+  options: {
+    twoPhase?: boolean;
+    freeze?: boolean;
+    scrubMode?: "auto" | "extension" | "vacuum" | "none";
+    freezeTables?: string[];
+    timeoutSec?: number;
+  } = {},
+): Promise<{ point: OciPoint; record: PointRecord; prepareMs?: number; frozenTables?: string[]; freezeMs?: number; scrubMode?: string }> {
   const branch = store.requireBranch(branchName);
 
-  // Two-phase capture (default): optionally VACUUM (FREEZE, ANALYZE) to prevent read-only SELECT
-  // hint-bit CoW amplification across /dev/virtax-memory, then flush bulk dirty shared_buffers
-  // via /vxpg.Guest/PrepareCapture outside Virtax's 5s before-capture hook cap.
+  // Two-phase capture (default): optionally settle tuple visibility hint bits via vxpg_cow.so
+  // (in-memory shared_buffers scrub) or VACUUM (FREEZE, ANALYZE), then flush bulk dirty
+  // shared_buffers via /vxpg.Guest/PrepareCapture outside Virtax's 5s before-capture hook cap.
   let prepareMs: number | undefined;
   let frozenTables: string[] | undefined;
   let freezeMs: number | undefined;
+  let usedScrubMode: string | undefined;
   if (options.twoPhase !== false && branch.guestServiceEnabled && branch.lastPhase === "running") {
     try {
       const prep = await guestPrepareCapture(client, branch.machineId, {
         freeze: options.freeze,
+        scrubMode: options.scrubMode,
         tables: options.freezeTables,
         timeoutSec: options.timeoutSec,
       });
       if (prep.ok) {
         prepareMs = Math.round(prep.durationMs);
         frozenTables = prep.frozenTables;
+        usedScrubMode = prep.scrubMode;
         if (typeof prep.freezeDurationMs === "number") {
           freezeMs = Math.round(prep.freezeDurationMs);
         }
@@ -586,7 +596,7 @@ export async function captureBranchPoint(
     branch.lastLsn = lsn;
     store.upsertBranch(branch);
   }
-  return { point, record, prepareMs, frozenTables, freezeMs };
+  return { point, record, prepareMs, frozenTables, freezeMs, scrubMode: usedScrubMode };
 }
 
 export async function forkBranch(
@@ -601,6 +611,7 @@ export async function forkBranch(
     rotatePassword?: boolean;
     password?: string;
     freeze?: boolean;
+    scrubMode?: "auto" | "extension" | "vacuum" | "none";
     on?: NodeName;
   } = {},
 ): Promise<{ branch: BranchRecord; point: PointRecord }> {
@@ -628,6 +639,7 @@ export async function forkBranch(
   // Capturing invokes vxpg-guest's PrepareCapture + HOOK_BEFORE_CAPTURE (CHECKPOINT + LSN).
   const { point, record } = await captureBranchPoint(client, store, parentName, `fork -> ${childName}`, {
     freeze: options.freeze,
+    scrubMode: options.scrubMode,
   });
   store.updateOp(opId, { step: "copying-disk", createdPointIds: [point.id] });
 

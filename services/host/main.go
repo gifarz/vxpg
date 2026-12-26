@@ -284,8 +284,17 @@ func main() {
 		_, _ = w.Write([]byte(payload))
 	})
 
+	tapProbeURL := os.Getenv("VXPG_TAP_PROBE_URL")
+	if tapProbeURL == "" {
+		tapProbeURL = "http://127.0.0.1:9464/tap-stats"
+	}
+	tapStatsFile := os.Getenv("VXPG_TAP_STATS_FILE")
+	if tapStatsFile == "" {
+		tapStatsFile = "/run/vxpg-tap-stats.json"
+	}
+
 	mux.HandleFunc("GET /cow-telemetry", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, collectCowTelemetry("/proc"))
+		writeJSON(w, http.StatusOK, collectCowTelemetryWithTap("/proc", tapProbeURL, tapStatsFile))
 	})
 
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
@@ -308,7 +317,7 @@ func main() {
 		fmt.Fprintf(&b, "vxpg_machines_seen %d\n", len(st.seen))
 		st.mu.Unlock()
 
-		cow := collectCowTelemetry("/proc")
+		cow := collectCowTelemetryWithTap("/proc", tapProbeURL, tapStatsFile)
 		b.WriteString("# HELP vxpg_worker_mem_used_bytes Worker host memory currently in use (MemTotal - MemAvailable).\n")
 		b.WriteString("# TYPE vxpg_worker_mem_used_bytes gauge\n")
 		fmt.Fprintf(&b, "vxpg_worker_mem_used_bytes %d\n", cow.MemUsedKB*1024)
@@ -324,6 +333,32 @@ func main() {
 		b.WriteString("# TYPE vxpg_vmm_rss_bytes gauge\n")
 		for _, v := range cow.Vmms {
 			fmt.Fprintf(&b, "vxpg_vmm_rss_bytes{pid=%q} %d\n", fmt.Sprintf("%d", v.PID), v.VmRssKB*1024)
+		}
+		attachedVal := 0
+		if cow.EbpfTap != nil && cow.EbpfTap.Attached {
+			attachedVal = 1
+		}
+		b.WriteString("# HELP vxpg_tap_attached Whether CO-RE eBPF TCX tap probe stats are available on this worker.\n")
+		b.WriteString("# TYPE vxpg_tap_attached gauge\n")
+		fmt.Fprintf(&b, "vxpg_tap_attached %d\n", attachedVal)
+		if cow.EbpfTap != nil && cow.EbpfTap.Attached {
+			b.WriteString("# HELP vxpg_tap_pg_rx_bytes_total PostgreSQL port-5432 RX bytes counted by eBPF TCX.\n")
+			b.WriteString("# TYPE vxpg_tap_pg_rx_bytes_total counter\n")
+			fmt.Fprintf(&b, "vxpg_tap_pg_rx_bytes_total %d\n", cow.EbpfTap.TotalPgRxBytes)
+			b.WriteString("# HELP vxpg_tap_pg_tx_bytes_total PostgreSQL port-5432 TX bytes counted by eBPF TCX.\n")
+			b.WriteString("# TYPE vxpg_tap_pg_tx_bytes_total counter\n")
+			fmt.Fprintf(&b, "vxpg_tap_pg_tx_bytes_total %d\n", cow.EbpfTap.TotalPgTxBytes)
+			b.WriteString("# HELP vxpg_tap_pg_tcp_rst_total PostgreSQL port-5432 TCP RST packets counted by eBPF TCX.\n")
+			b.WriteString("# TYPE vxpg_tap_pg_tcp_rst_total counter\n")
+			fmt.Fprintf(&b, "vxpg_tap_pg_tcp_rst_total %d\n", cow.EbpfTap.TotalPgTcpRst)
+			b.WriteString("# HELP vxpg_tap_all_tcp_rst_total Total TCP RST packets across attached Virtax TAPs.\n")
+			b.WriteString("# TYPE vxpg_tap_all_tcp_rst_total counter\n")
+			fmt.Fprintf(&b, "vxpg_tap_all_tcp_rst_total %d\n", cow.EbpfTap.TotalAllTcpRst)
+			for _, ifc := range cow.EbpfTap.Interfaces {
+				if ifc.IdleSeconds != nil {
+					fmt.Fprintf(&b, "vxpg_tap_idle_seconds{iface=%q} %.3f\n", ifc.IfName, *ifc.IdleSeconds)
+				}
+			}
 		}
 
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")

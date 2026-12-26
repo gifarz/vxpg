@@ -425,6 +425,7 @@ func (s *vxpgGuestServer) Metrics(ctx context.Context, _ *vxpgpb.JsonPayload) (*
 
 type prepareCaptureReq struct {
 	Freeze     bool     `json:"freeze"`
+	ScrubMode  string   `json:"scrubMode,omitempty"` // "", "auto", "extension", "vacuum", "none"
 	Tables     []string `json:"tables"`
 	TimeoutSec int      `json:"timeoutSec"`
 }
@@ -437,16 +438,21 @@ func parsePrepareCaptureReq(raw string) prepareCaptureReq {
 	return out
 }
 
-// PrepareCapture implements phase 1 of two-phase checkpointing: it optionally freezes tuple
-// hint bits via VACUUM (FREEZE, ANALYZE) so read-only SELECTs on CoW forks do not dirty shared
-// /dev/virtax-memory pages, then flushes bulk dirty shared_buffers outside Virtax's 5s hook cap.
+// PrepareCapture implements phase 1 of two-phase checkpointing: it optionally settles tuple
+// visibility hint bits via the native vxpg_cow.so C extension (in-memory shared_buffers scrub,
+// zero disk reads) or falls back to VACUUM (FREEZE, ANALYZE), then flushes bulk dirty
+// shared_buffers outside Virtax's 5s before-capture hook cap.
 func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, req *vxpgpb.JsonPayload) (*vxpgpb.JsonPayload, error) {
 	start := time.Now()
 	machineID, cfg, _, _ := s.st.snapshotConfig()
 	opts := parsePrepareCaptureReq(req.GetJson())
+	mode := strings.ToLower(strings.TrimSpace(opts.ScrubMode))
+	if mode == "" && opts.Freeze {
+		mode = "auto"
+	}
 
 	timeout := 30 * time.Second
-	if opts.Freeze {
+	if opts.Freeze || mode == "vacuum" || mode == "auto" {
 		timeout = 120 * time.Second
 	}
 	if opts.TimeoutSec > 0 {
@@ -459,12 +465,40 @@ func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, req *vxpgpb.JsonPa
 	defer cancel()
 
 	var frozenTables []string
+	var cowScrub *cowScrubResult
+	var usedMode string
 	var freezeMs float64
 	var freezeErr error
-	if opts.Freeze {
+
+	switch mode {
+	case "extension":
+		fStart := time.Now()
+		cowScrub, freezeErr = runCowExtensionScrub(pctx, cfg.Password)
+		freezeMs = float64(time.Since(fStart).Microseconds()) / 1000.0
+		if freezeErr == nil && cowScrub == nil {
+			freezeErr = fmt.Errorf("vxpg_cow extension not installed in database")
+		} else if cowScrub != nil {
+			usedMode = "extension"
+		}
+	case "auto":
+		fStart := time.Now()
+		cowScrub, freezeErr = runCowExtensionScrub(pctx, cfg.Password)
+		if freezeErr == nil && cowScrub != nil {
+			freezeMs = float64(time.Since(fStart).Microseconds()) / 1000.0
+			usedMode = "extension"
+		} else {
+			// Fallback to VACUUM (FREEZE, ANALYZE) when running stock postgres:17-alpine.
+			cowScrub = nil
+			fStart = time.Now()
+			frozenTables, freezeErr = runVacuumFreeze(pctx, cfg.Password, opts.Tables)
+			freezeMs = float64(time.Since(fStart).Microseconds()) / 1000.0
+			usedMode = "vacuum"
+		}
+	case "vacuum":
 		fStart := time.Now()
 		frozenTables, freezeErr = runVacuumFreeze(pctx, cfg.Password, opts.Tables)
 		freezeMs = float64(time.Since(fStart).Microseconds()) / 1000.0
+		usedMode = "vacuum"
 	}
 
 	cStart := time.Now()
@@ -486,25 +520,33 @@ func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, req *vxpgpb.JsonPa
 		"machineId":            machineID,
 		"lsn":                  lsn,
 		"durationMs":           durMs,
-		"freeze":               opts.Freeze,
+		"freeze":               opts.Freeze || usedMode != "",
+		"scrubMode":            usedMode,
 		"frozenTables":         frozenTables,
 		"freezeDurationMs":     freezeMs,
 		"checkpointDurationMs": ckptMs,
 	}
+	if cowScrub != nil {
+		resp["cowScrub"] = cowScrub
+	}
 	if err != nil {
 		ev.Error = err.Error()
-		ev.Detail = "pre-capture CHECKPOINT/FREEZE failed"
+		ev.Detail = "pre-capture CHECKPOINT/SCRUB failed"
 		resp["error"] = err.Error()
 	} else {
 		s.st.setPrepared(lsn, time.Now())
-		if opts.Freeze {
+		switch usedMode {
+		case "extension":
+			ev.Detail = fmt.Sprintf("vxpg_cow.so scrubbed %d heap buffers (%d dirtied, %d tuples hinted, %.1fms) + CHECKPOINT (%.1fms)",
+				cowScrub.HeapBuffersScanned, cowScrub.BuffersDirtied, cowScrub.TuplesHinted, freezeMs, ckptMs)
+		case "vacuum":
 			ev.Detail = fmt.Sprintf("CoW-freeze VACUUM FREEZE (%d tables, %.1fms) + CHECKPOINT (%.1fms)", len(frozenTables), freezeMs, ckptMs)
-		} else {
+		default:
 			ev.Detail = "phase-1 pre-capture CHECKPOINT flushed bulk dirty buffers"
 		}
 	}
 	s.st.record(ev)
-	log.Printf("vxpg-guest prepare-capture freeze=%t lsn=%s duration=%.2fms err=%s", opts.Freeze, lsn, durMs, ev.Error)
+	log.Printf("vxpg-guest prepare-capture mode=%s lsn=%s duration=%.2fms err=%s", usedMode, lsn, durMs, ev.Error)
 	out, _ := json.Marshal(resp)
 	return &vxpgpb.JsonPayload{Json: string(out)}, nil
 }

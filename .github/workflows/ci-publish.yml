@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    name: TypeScript & Go Verification
+    name: TS, Go, eBPF & PG17 C Extension Verification
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,6 +24,7 @@ jobs:
           cache-dependency-path: |
             services/guest/go.sum
             services/host/go.sum
+            services/ebpf/go.sum
 
       - name: Install, build, and test TypeScript control plane
         run: |
@@ -48,6 +49,83 @@ jobs:
           go test -v ./...
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/vxpg-host .
 
+      - name: Compile CO-RE eBPF TCX probe and verify BPF ELF + Go loader
+        working-directory: services/ebpf
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
+          make bpf
+          go mod download
+          go vet ./...
+          go test -v ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/vxpg-tap-probe .
+
+      - name: Compile & smoke-test vxpg_cow.so PostgreSQL 17 C extension (hint-bit scrub + pg_amcheck + PRNG epoch)
+        run: |
+          docker build -f ./extensions/vxpg_cow/Dockerfile.pg17 -t vxpg-pg17-ci ./extensions/vxpg_cow
+          docker rm -f vxpg-cow-ci 2>/dev/null || true
+          docker run -d --name vxpg-cow-ci -e POSTGRES_PASSWORD=vxpg vxpg-pg17-ci \
+            -c shared_buffers=128MB -c shared_preload_libraries=vxpg_cow
+          trap 'docker logs vxpg-cow-ci | tail -n 40 || true; docker rm -f vxpg-cow-ci 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 40); do
+            if docker exec vxpg-cow-ci pg_isready -U postgres >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+
+          # Verify shared memory + ExecutorStart_hook active
+          STATS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT vxpg_cow_stats()::text;")
+          echo "Initial vxpg_cow_stats: $STATS"
+          echo "$STATS" | grep -q '"shmemActive":true'
+
+          # Seed 20k rows in one implicit transaction so hint bits stay unset in shared_buffers
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -v ON_ERROR_STOP=1 -c \
+            "CREATE TABLE ci_rows (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+             INSERT INTO ci_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, 20000) g;
+             SELECT count(*), sum(length(payload)) FROM ci_rows;
+             CHECKPOINT;"
+
+          # Run native C in-memory shared_buffers hint-bit scrub
+          SCRUB=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT vxpg_scrub_shared_buffers()::text;")
+          echo "vxpg_scrub_shared_buffers: $SCRUB"
+          node -e '
+            const s = JSON.parse(process.argv[1]);
+            if (!s.shmemActive) throw new Error("shmemActive false");
+            if (s.tuplesHinted < 20000) throw new Error("expected >=20000 tuplesHinted, got " + s.tuplesHinted);
+            if (s.buffersDirtied <= 0) throw new Error("expected buffersDirtied > 0");
+            console.log("SCRUB_ASSERT_OK", s);
+          ' "$SCRUB"
+
+          # Subsequent read-only SELECT must dirty 0 shared blocks
+          EXP=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc \
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM ci_rows;")
+          node -e '
+            const j = JSON.parse(process.argv[1])[0].Plan;
+            const dirtied = j["Shared Dirtied Blocks"] ?? 0;
+            const reads = j["Shared Read Blocks"] ?? 0;
+            if (dirtied !== 0) throw new Error("expected 0 Shared Dirtied Blocks after scrub, got " + dirtied);
+            console.log("POST_SCRUB_SCAN_OK", { dirtied, reads, hits: j["Shared Hit Blocks"] });
+          ' "$EXP"
+
+          # Verify 0 heap corruptions via PostgreSQL amcheck (verify_heapam)
+          CORRUPT=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc \
+            "SELECT count(*)::text FROM verify_heapam('ci_rows', true, false);")
+          echo "verify_heapam corruptions: $CORRUPT"
+          test "$CORRUPT" = "0"
+
+          # Verify atomic fork_epoch bump + ExecutorStart_hook automatic backend PRNG reseed
+          EPOCH=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT vxpg_bump_fork_epoch();")
+          echo "Bumped fork_epoch: $EPOCH"
+          test "$EPOCH" = "1"
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT random();" >/dev/null
+          STATS_AFTER=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT vxpg_cow_stats()::text;")
+          echo "Post-epoch vxpg_cow_stats: $STATS_AFTER"
+          node -e '
+            const s = JSON.parse(process.argv[1]);
+            if (s.forkEpoch < 1 || s.backendsReseeded < 2) throw new Error("unexpected PRNG epoch stats: " + JSON.stringify(s));
+            console.log("PRNG_EPOCH_ASSERT_OK", s);
+          ' "$STATS_AFTER"
+
   publish-images:
     name: Publish Permanent GHCR Images
     needs: test
@@ -66,7 +144,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push vxpg guest & host images
+      - name: Build and push vxpg guest, host, controlplane & pg17 C-extension images
         env:
           BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
         run: |
@@ -79,7 +157,7 @@ jobs:
           docker build \
             --provenance=false \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            --label "org.opencontainers.image.description=vxpg native Virtax guest service (PostgreSQL lifecycle hooks)" \
+            --label "org.opencontainers.image.description=vxpg native Virtax guest service (PostgreSQL lifecycle hooks + vxpg_cow integration)" \
             -t "${GUEST_LATEST}" -t "${GUEST_SHA}" ./services/guest
           docker push "${GUEST_LATEST}"
           docker push "${GUEST_SHA}"
@@ -87,7 +165,7 @@ jobs:
           docker build \
             --provenance=false \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            --label "org.opencontainers.image.description=vxpg native Virtax host service (WhoIs + Hosted/Call + CoW telemetry)" \
+            --label "org.opencontainers.image.description=vxpg native Virtax host service (WhoIs + Hosted/Call + CoW & eBPF TCX telemetry)" \
             -t "${HOST_LATEST}" -t "${HOST_SHA}" ./services/host
           docker push "${HOST_LATEST}"
           docker push "${HOST_SHA}"
@@ -102,3 +180,14 @@ jobs:
             -t "${CP_LATEST}" -t "${CP_SHA}" .
           docker push "${CP_LATEST}"
           docker push "${CP_SHA}"
+
+          PG17_LATEST="ghcr.io/${REPO_LC}/pg17:latest"
+          PG17_SHA="ghcr.io/${REPO_LC}/pg17:${{ github.sha }}"
+          docker build \
+            --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.description=PostgreSQL 17 with native vxpg_cow.so C extension (in-memory shared_buffers hint-bit scrubber + post-fork PRNG epoch reseed)" \
+            -f ./extensions/vxpg_cow/Dockerfile.pg17 \
+            -t "${PG17_LATEST}" -t "${PG17_SHA}" ./extensions/vxpg_cow
+          docker push "${PG17_LATEST}"
+          docker push "${PG17_SHA}"

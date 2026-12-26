@@ -192,3 +192,31 @@ func TestCollectCowTelemetryFromSyntheticProc(t *testing.T) {
 		t.Fatalf("unexpected vmm entry: %+v", v)
 	}
 }
+
+func TestCollectEbpfTapTelemetryHTTPFileAndDegrade(t *testing.T) {
+	// 1. Live HTTP tap probe path
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"attached":true,"probeKind":"tcx-ebpf","attachedIfaces":2,"totalPgRxBytes":8192,"totalPgTxBytes":4096,"totalPgPackets":48,"totalPgTcpRst":0,"totalAllTcpPackets":96,"totalAllTcpRst":0}`))
+	}))
+	defer srv.Close()
+
+	gotHTTP := collectEbpfTapTelemetry(srv.URL, "")
+	if !gotHTTP.Attached || gotHTTP.ProbeKind != "tcx-ebpf" || gotHTTP.AttachedIfaces != 2 || gotHTTP.TotalPgPackets != 48 || gotHTTP.TotalPgTcpRst != 0 {
+		t.Fatalf("unexpected HTTP tap telemetry: %+v", gotHTTP)
+	}
+
+	// 2. Atomic JSON file fallback path
+	tmp := filepath.Join(t.TempDir(), "vxpg-tap-stats.json")
+	_ = os.WriteFile(tmp, []byte(`{"attached":true,"probeKind":"tcx-ebpf","attachedIfaces":1,"totalPgPackets":12,"totalPgTcpRst":0}`), 0o644)
+	gotFile := collectEbpfTapTelemetry("http://127.0.0.1:1", tmp)
+	if !gotFile.Attached || gotFile.TotalPgPackets != 12 || gotFile.TotalPgTcpRst != 0 {
+		t.Fatalf("unexpected file tap telemetry: %+v", gotFile)
+	}
+
+	// 3. Graceful degradation when probe is absent (unprivileged host)
+	gotAbsent := collectEbpfTapTelemetry("http://127.0.0.1:1", filepath.Join(t.TempDir(), "missing.json"))
+	if gotAbsent == nil || gotAbsent.Attached {
+		t.Fatalf("expected attached=false when probe absent, got %+v", gotAbsent)
+	}
+}
