@@ -6,8 +6,9 @@ import { connect } from "virtax";
 import { control } from "virtax/testing";
 import type { Client } from "virtax";
 import { StateStore } from "../src/store.js";
+import { deployControlPlane } from "../src/deploy.js";
 import { runDoctor } from "../src/doctor.js";
-import { testMigrationOnBranch } from "../src/migrate.js";
+import { runShadowGatedMigration, testMigrationOnBranch } from "../src/migrate.js";
 import { reconcileCluster } from "../src/reconcile.js";
 import {
   createBranchFromTemplate,
@@ -351,6 +352,70 @@ describe("virtax fake control plane integration", () => {
       expect(after.summary.orphanMachines).toBe(0);
       expect(after.summary.staleBranches).toBe(0);
       expect(after.summary.pendingOps).toBe(0);
+    } finally {
+      await client.close();
+      await fake.close();
+    }
+  });
+
+  it("isolates each branch on its own VirtaX eBPF network (egress=false) and rotates per-branch Secret Store passwords", async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "vxpg-iso-sec-"));
+    const store = new StateStore(join(tempDir, "state.db"));
+    const execSqls: string[] = [];
+    const fake = await control({
+      exec: async ({ command, input }) => {
+        if (input) execSqls.push(new TextDecoder().decode(input));
+        if (command.includes("SELECT pg_current_wal_lsn()::text")) {
+          return { code: 0, output: "0/1A2B3C4\n" };
+        }
+        return { code: 0, output: "OK\n" };
+      },
+    });
+    const client = await connect({ endpoint: "fake.local", apiKey: "test-key" });
+    try {
+      await ensureBaseTemplate(client, store, { memoryMiB: 512, cpus: 1 });
+      const main = await createBranchFromTemplate(client, store, "main", {
+        isolateNetwork: true,
+        rotatePassword: true,
+      });
+      const { branch: dev } = await forkBranch(client, store, "main", "dev", {
+        isolateNetwork: true,
+        rotatePassword: true,
+      });
+
+      expect(main.isolatedNetwork).toBe(true);
+      expect(dev.isolatedNetwork).toBe(true);
+      expect(main.egressAllowed).toBe(false);
+      expect(dev.egressAllowed).toBe(false);
+      expect(dev.networkId).not.toBe(main.networkId);
+      expect(dev.password).not.toBe(main.password);
+      expect(dev.password).toMatch(/^vxpg_/);
+      expect(execSqls.some((s) => s.includes("ALTER ROLE postgres WITH PASSWORD"))).toBe(true);
+
+      // Verify VirtaX machine net device actually got egress=false on the fork
+      const devMachine = await client.machine.get(dev.machineId as any);
+      const netDev = devMachine.devices.find((d) => d.kind === "net");
+      expect(netDev && netDev.kind === "net" ? netDev.egress : undefined).toBe(false);
+      expect(netDev && netDev.kind === "net" ? netDev.network : undefined).toBe(dev.networkId);
+
+      // Verify cluster-native vxpg deploy attaches a detached VirtaX WAL disk and Secret Store refs
+      const deployed = await deployControlPlane(client, {
+        virtaxApi: "10.0.0.1",
+        virtaxApiKey: "vxk_test_key",
+      });
+      expect(deployed.machineId).toMatch(/^mch_/);
+      expect(deployed.ledgerDiskId).toMatch(/^dsk_/);
+      expect(deployed.secretStoreId).toMatch(/^sec_|^str_|^sto_|^[a-z0-9_]+$/i);
+      const cpMachine = await client.machine.get(deployed.machineId as any);
+      expect(cpMachine.devices.some((d) => d.kind === "block" && d.disk === deployed.ledgerDiskId)).toBe(true);
+
+      // Verify warm shadow-gated migration helper (shadowSeconds=0 unit smoke + lock-timeout check)
+      const mig = await runShadowGatedMigration(client, store, "main", "CREATE INDEX CONCURRENTLY idx_test ON accounts(id);", {
+        shadowSeconds: 0,
+        promote: false,
+      });
+      expect(mig.ok).toBe(true);
+      expect(mig.lockRiskDetected).toBe(false);
     } finally {
       await client.close();
       await fake.close();

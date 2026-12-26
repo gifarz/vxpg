@@ -33,6 +33,8 @@ export class PgBackendConnection {
   readonly user: string;
   readonly database: string;
   readonly serverParams: Record<string, string> = {};
+  readonly preparedStmts = new Map<string, Buffer>();
+  readonly appliedSets = new Map<string, string>();
   backendPid = 0;
   backendSecret = 0;
   lastClientId = 0;
@@ -125,8 +127,63 @@ export class PgBackendConnection {
     while (true) {
       const frame = await this.readFrame();
       if (!frame) throw new Error("Backend closed during DISCARD ALL");
-      if (frame.type === "Z") return;
+      if (frame.type === "Z") {
+        this.preparedStmts.clear();
+        this.appliedSets.clear();
+        return;
+      }
     }
+  }
+
+  /**
+   * Lazily rehydrates a multiplexed client's session SET parameters and named Extended Query
+   * prepared statements (Parse frames) onto this backend before handing over a query turn.
+   * Must be called while the backend is exclusively checked out (before runBackendPump starts).
+   */
+  async rehydrateClientState(
+    desiredSets: ReadonlyMap<string, string>,
+    desiredStmts: ReadonlyMap<string, Buffer>,
+  ): Promise<{ setsRehydrated: number; stmtsRehydrated: number }> {
+    let setsRehydrated = 0;
+    let stmtsRehydrated = 0;
+
+    for (const [guc, setSql] of desiredSets) {
+      if (this.appliedSets.get(guc) === setSql) continue;
+      await this.write(encodeSimpleQuery(setSql));
+      let hadError = false;
+      while (true) {
+        const frame = await this.readFrame();
+        if (!frame) throw new Error("Backend closed during session SET rehydration");
+        if (frame.type === "E") hadError = true;
+        if (frame.type === "Z") break;
+      }
+      if (!hadError) {
+        this.appliedSets.set(guc, setSql);
+        setsRehydrated++;
+      }
+    }
+
+    const syncFrame = Buffer.from([0x53, 0x00, 0x00, 0x00, 0x04]);
+    for (const [stmtName, rawParse] of desiredStmts) {
+      if (!stmtName) continue;
+      const existing = this.preparedStmts.get(stmtName);
+      if (existing && existing.equals(rawParse)) continue;
+      await this.write(rawParse);
+      await this.write(syncFrame);
+      let hadError = false;
+      while (true) {
+        const frame = await this.readFrame();
+        if (!frame) throw new Error(`Backend closed while rehydrating prepared statement "${stmtName}"`);
+        if (frame.type === "E") hadError = true;
+        if (frame.type === "Z") break;
+      }
+      if (!hadError) {
+        this.preparedStmts.set(stmtName, Buffer.from(rawParse));
+        stmtsRehydrated++;
+      }
+    }
+
+    return { setsRehydrated, stmtsRehydrated };
   }
 
   async close(): Promise<void> {

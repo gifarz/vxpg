@@ -21,9 +21,11 @@ import (
 )
 
 type guestConfig struct {
-	Password       string `json:"password"`
-	HostServiceURL string `json:"hostServiceUrl"`
-	BranchName     string `json:"branchName"`
+	Password         string `json:"password"`
+	PreviousPassword string `json:"previousPassword,omitempty"`
+	RotatePassword   bool   `json:"rotatePassword,omitempty"`
+	HostServiceURL   string `json:"hostServiceUrl"`
+	BranchName       string `json:"branchName"`
 }
 
 type hookEvent struct {
@@ -215,6 +217,40 @@ func (s *initGuestServer) Configure(ctx context.Context, req *initpb.ConfigureRe
 	// On WHY_CONFIG_CHANGED after a fork, init's in-memory req.Machine still carries the parent Point's ID.
 	// Prefer WhoIs from vxpg-host whenever reachable so machineID is always the true running VM's ID.
 	verifiedID, _, _ := queryHostIdentity(ctx, cfg.HostServiceURL)
+
+	// Per-branch credential rotation: if control plane pushed a new Virtax Secret Store password,
+	// rotate ALTER ROLE postgres inside the guest VM before switching the active guest password.
+	s.st.mu.Lock()
+	oldActivePw := s.st.config.Password
+	s.st.mu.Unlock()
+	if cfg.RotatePassword && cfg.Password != "" {
+		prevPw := cfg.PreviousPassword
+		if prevPw == "" {
+			prevPw = oldActivePw
+		}
+		if prevPw != "" && prevPw != cfg.Password {
+			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+			rStart := time.Now()
+			rErr := rotateRolePassword(rctx, prevPw, cfg.Password)
+			rcancel()
+			ev := hookEvent{
+				Moment:     "rotate-password",
+				At:         time.Now().UTC().Format(time.RFC3339Nano),
+				DurationMs: float64(time.Since(rStart).Microseconds()) / 1000.0,
+			}
+			if rErr != nil {
+				ev.Error = rErr.Error()
+				ev.Detail = "ALTER ROLE postgres password rotation failed (keeping previous password)"
+				cfg.Password = prevPw
+			} else {
+				ev.Detail = "rotated per-branch postgres role password from Virtax Secret Store"
+			}
+			s.st.record(ev)
+		}
+	}
+	cfg.PreviousPassword = ""
+	cfg.RotatePassword = false
+
 	s.st.mu.Lock()
 	if verifiedID != "" {
 		s.st.machineID = verifiedID
@@ -387,17 +423,58 @@ func (s *vxpgGuestServer) Metrics(ctx context.Context, _ *vxpgpb.JsonPayload) (*
 	return &vxpgpb.JsonPayload{Json: string(out)}, nil
 }
 
-// PrepareCapture implements phase 1 of two-phase checkpointing: it flushes bulk dirty
-// shared_buffers with a generous 30s timeout outside Virtax's 5s before-capture hook cap,
-// so HOOK_BEFORE_CAPTURE only needs to flush tiny delta WAL in milliseconds.
-func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, _ *vxpgpb.JsonPayload) (*vxpgpb.JsonPayload, error) {
+type prepareCaptureReq struct {
+	Freeze     bool     `json:"freeze"`
+	Tables     []string `json:"tables"`
+	TimeoutSec int      `json:"timeoutSec"`
+}
+
+func parsePrepareCaptureReq(raw string) prepareCaptureReq {
+	var out prepareCaptureReq
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	return out
+}
+
+// PrepareCapture implements phase 1 of two-phase checkpointing: it optionally freezes tuple
+// hint bits via VACUUM (FREEZE, ANALYZE) so read-only SELECTs on CoW forks do not dirty shared
+// /dev/virtax-memory pages, then flushes bulk dirty shared_buffers outside Virtax's 5s hook cap.
+func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, req *vxpgpb.JsonPayload) (*vxpgpb.JsonPayload, error) {
 	start := time.Now()
 	machineID, cfg, _, _ := s.st.snapshotConfig()
-	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	opts := parsePrepareCaptureReq(req.GetJson())
+
+	timeout := 30 * time.Second
+	if opts.Freeze {
+		timeout = 120 * time.Second
+	}
+	if opts.TimeoutSec > 0 {
+		if opts.TimeoutSec > 180 {
+			opts.TimeoutSec = 180
+		}
+		timeout = time.Duration(opts.TimeoutSec) * time.Second
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	var frozenTables []string
+	var freezeMs float64
+	var freezeErr error
+	if opts.Freeze {
+		fStart := time.Now()
+		frozenTables, freezeErr = runVacuumFreeze(pctx, cfg.Password, opts.Tables)
+		freezeMs = float64(time.Since(fStart).Microseconds()) / 1000.0
+	}
+
+	cStart := time.Now()
 	lsn, err := runCheckpoint(pctx, cfg.Password)
+	ckptMs := float64(time.Since(cStart).Microseconds()) / 1000.0
 	durMs := float64(time.Since(start).Microseconds()) / 1000.0
+
+	if err == nil && freezeErr != nil {
+		err = freezeErr
+	}
 	ev := hookEvent{
 		Moment:     "prepare-capture",
 		At:         time.Now().UTC().Format(time.RFC3339Nano),
@@ -405,21 +482,29 @@ func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, _ *vxpgpb.JsonPayl
 		LSN:        lsn,
 	}
 	resp := map[string]any{
-		"ok":         err == nil,
-		"machineId":  machineID,
-		"lsn":        lsn,
-		"durationMs": durMs,
+		"ok":                   err == nil,
+		"machineId":            machineID,
+		"lsn":                  lsn,
+		"durationMs":           durMs,
+		"freeze":               opts.Freeze,
+		"frozenTables":         frozenTables,
+		"freezeDurationMs":     freezeMs,
+		"checkpointDurationMs": ckptMs,
 	}
 	if err != nil {
 		ev.Error = err.Error()
-		ev.Detail = "pre-capture CHECKPOINT failed"
+		ev.Detail = "pre-capture CHECKPOINT/FREEZE failed"
 		resp["error"] = err.Error()
 	} else {
 		s.st.setPrepared(lsn, time.Now())
-		ev.Detail = "phase-1 pre-capture CHECKPOINT flushed bulk dirty buffers"
+		if opts.Freeze {
+			ev.Detail = fmt.Sprintf("CoW-freeze VACUUM FREEZE (%d tables, %.1fms) + CHECKPOINT (%.1fms)", len(frozenTables), freezeMs, ckptMs)
+		} else {
+			ev.Detail = "phase-1 pre-capture CHECKPOINT flushed bulk dirty buffers"
+		}
 	}
 	s.st.record(ev)
-	log.Printf("vxpg-guest prepare-capture lsn=%s duration=%.2fms err=%s", lsn, durMs, ev.Error)
+	log.Printf("vxpg-guest prepare-capture freeze=%t lsn=%s duration=%.2fms err=%s", opts.Freeze, lsn, durMs, ev.Error)
 	out, _ := json.Marshal(resp)
 	return &vxpgpb.JsonPayload{Json: string(out)}, nil
 }

@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -157,5 +159,36 @@ func TestVerifiedEventPreservesForkAudit(t *testing.T) {
 	}
 	if !strings.Contains(string(out.ForkAudit), `"writeProbeOk":true`) {
 		t.Fatalf("forkAudit lost during round-trip: %s", string(out.ForkAudit))
+	}
+}
+
+func TestCollectCowTelemetryFromSyntheticProc(t *testing.T) {
+	proc := t.TempDir()
+	_ = os.WriteFile(filepath.Join(proc, "meminfo"), []byte("MemTotal:       16384000 kB\nMemAvailable:   12288000 kB\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(proc, "vmstat"), []byte("pgfault 998877\npgmajfault 42\n"), 0o644)
+
+	// One virtax-vmm process with readable smaps_rollup
+	p1 := filepath.Join(proc, "4100")
+	_ = os.MkdirAll(p1, 0o755)
+	_ = os.WriteFile(filepath.Join(p1, "comm"), []byte("virtax-vmm\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(p1, "stat"), []byte("4100 (virtax-vmm) S 1 4100 4100 0 -1 4194304 13071 0 3 0 10 20\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(p1, "status"), []byte("Name:\tvirtax-vmm\nVmRSS:\t   89088 kB\nRssAnon:\t   18841 kB\nRssFile:\t   70247 kB\nRssShmem:\t       0 kB\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(p1, "smaps_rollup"), []byte("Rss:               89088 kB\nPss:               84582 kB\nShared_Clean:       5836 kB\nPrivate_Dirty:     18841 kB\nAnonHugePages:         0 kB\n"), 0o644)
+
+	// One unrelated process that must be ignored
+	p2 := filepath.Join(proc, "4200")
+	_ = os.MkdirAll(p2, 0o755)
+	_ = os.WriteFile(filepath.Join(p2, "comm"), []byte("sshd\n"), 0o644)
+
+	tel := collectCowTelemetry(proc)
+	if tel.MemUsedKB != 4096000 || tel.HostPgfault != 998877 || tel.HostPgmajfault != 42 {
+		t.Fatalf("unexpected host stats: %+v", tel)
+	}
+	if tel.VmmCount != 1 || tel.TotalMinflt != 13071 || tel.TotalMajflt != 3 || tel.TotalVmmRssKB != 89088 {
+		t.Fatalf("unexpected vmm aggregate: %+v", tel)
+	}
+	v := tel.Vmms[0]
+	if v.PID != 4100 || !v.SmapsReadable || v.PrivateDirtyKB != 18841 || v.PssKB != 84582 {
+		t.Fatalf("unexpected vmm entry: %+v", v)
 	}
 }

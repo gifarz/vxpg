@@ -12,6 +12,7 @@ interface MockClusterState {
   machines: Map<string, { id: string; name: string; phase: string; labels?: Record<string, string>; tags?: string[] }>;
   points: Map<string, { id: string; name: string; phase: string; bootDiskId: string; disks: { boot: string } }>;
   disks: Map<string, { id: string; name: string; frozen: boolean; attachedTo?: string }>;
+  networks: Map<string, { id: string; name: string }>;
 }
 
 async function startStatefulMockCluster(): Promise<{
@@ -24,6 +25,7 @@ async function startStatefulMockCluster(): Promise<{
     machines: new Map(),
     points: new Map(),
     disks: new Map(),
+    networks: new Map(),
   };
   let seq = 1;
 
@@ -108,6 +110,18 @@ async function startStatefulMockCluster(): Promise<{
         state.points.delete(String(body.id));
         return ok({ removed: true });
       }
+      case "/network/create": {
+        const id = `net_sigkill_${seq++}`;
+        const n = { id, name: String(body.name ?? id) };
+        state.networks.set(id, n);
+        return ok(n);
+      }
+      case "/network/list":
+        return ok(Array.from(state.networks.values()));
+      case "/network/remove": {
+        state.networks.delete(String(body.id));
+        return ok({ removed: true });
+      }
       default:
         res.writeHead(404);
         res.end("unknown");
@@ -146,6 +160,14 @@ async function startStatefulMockCluster(): Promise<{
       },
       async remove(id: string) {
         state.points.delete(id);
+      },
+    },
+    network: {
+      async list() {
+        return Array.from(state.networks.values());
+      },
+      async remove(id: string) {
+        state.networks.delete(id);
       },
     },
   } as unknown as Client;

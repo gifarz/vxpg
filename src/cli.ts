@@ -3,9 +3,10 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { formatBenchmarkMarkdown, runBenchmarks } from "./bench.js";
 import { bisectPoints, formatBisectReport } from "./bisect.js";
 import { runDemo } from "./demo.js";
+import { deployControlPlane } from "./deploy.js";
 import { diffBranches, formatDiffTable } from "./diff.js";
 import { runDoctor } from "./doctor.js";
-import { testMigrationOnBranch } from "./migrate.js";
+import { runShadowGatedMigration, testMigrationOnBranch } from "./migrate.js";
 import { formatProofMarkdown, runWorkloadProof } from "./prove.js";
 import { startProxy } from "./proxy.js";
 import { formatReconcileReport, reconcileCluster } from "./reconcile.js";
@@ -15,11 +16,14 @@ import {
   connectVirtax,
   createBranchFromTemplate,
   destroyBranch,
+  failoverBranch,
   forkBranch,
   getBranchStatus,
   hibernateBranch,
+  moveBranch,
   probeBranchViaHost,
   promoteBranch,
+  queryHostCowTelemetryFromBranch,
   queryHostEventsFromBranch,
   rollbackBranch,
   runBranchSQL,
@@ -58,9 +62,9 @@ function usage(): void {
 
 Usage:
   vxpg init [--memory 512] [--cpus 1] [--force]
-  vxpg create <name> [--idle 120]
-  vxpg branch <parent> <child> [--idle 120]
-  vxpg capture <name> [--note "before migration"]
+  vxpg create <name> [--idle 120] [--shared-network] [--allow-egress] [--rotate-password]
+  vxpg branch <parent> <child> [--idle 120] [--freeze] [--shared-network] [--allow-egress] [--rotate-password]
+  vxpg capture <name> [--note "before migration"] [--freeze]
   vxpg list
   vxpg tree
   vxpg status <name>
@@ -68,19 +72,24 @@ Usage:
   vxpg diff <branchA> <branchB>
   vxpg rollback <name> [pointId] [--no-safety-point]
   vxpg promote <source> [target] [--no-safety-point] [--destroy-old] [--shadow-gate] [--ui-port 7543] [--max-p95-ratio 2.5] [--min-queries 1]
+  vxpg move <branch> [--to <worker>] [--held-still-ms 50]
+  vxpg failover <branch> [--to <worker>] [--from-point <pointId>]
   vxpg shadow <source> <candidate> [--port 5432] [--ui-port 7543] [--duration 60] [--max-queue 256] [--json]
   vxpg bisect <branch> --check "<SQL>" [--good <pointId>] [--bad <pointId>] [--expect t] [--max-ms <N>] [--verify-endpoints] [--json]
-  vxpg test-migration <parent> <sql-file-or-sql> [--verify "<SQL>"] [--db postgres] [--keep] [--json]
+  vxpg test-migration <parent> <sql-file-or-sql> [--verify "<SQL>"] [--db postgres] [--freeze] [--keep] [--json]
+  vxpg migrate <branch> --file <sql-file-or-sql> [--shadow-seconds 15] [--max-p95-ratio 1.25] [--max-lock-wait-ms 500] [--promote] [--ui-port 7543] [--json]
+  vxpg deploy [--image ghcr.io/gifarz/vxpg/controlplane:latest] [--hostname <dns>] [--public-port-range ports] [--wakes] [--json]
   vxpg hibernate <name>
   vxpg wake <name>
   vxpg host-events [name]
   vxpg host-probe <name>
+  vxpg cow-telemetry [name]
   vxpg doctor [--json]
   vxpg reconcile [--apply] [--json]
   vxpg destroy <name>
-  vxpg proxy [--port 5432] [--ui-port 7543] [--default main] [--no-tls] [--passthrough]
+  vxpg proxy [--host 127.0.0.1] [--port 5432] [--ui-host 127.0.0.1] [--ui-port 7543] [--default main] [--api-token <tok>] [--enable-sql-console] [--no-tls] [--passthrough]
   vxpg bench [--runs 3] [--out bench-results.json]
-  vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.20.json]
+  vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.21.json]
   vxpg demo [--keep]
 `);
 }
@@ -112,8 +121,15 @@ async function main(): Promise<void> {
         const name = positional[1];
         if (!name) throw new Error("Usage: vxpg create <name>");
         const autoHibernateSec = flags.idle !== undefined ? Number(flags.idle) : 120;
-        const b = await createBranchFromTemplate(client, store, name, { autoHibernateSec });
-        console.log(`Created branch "${b.name}" (${b.machineId}) in ${b.bootMs} ms | LSN ${b.lastLsn ?? "-"}`);
+        const b = await createBranchFromTemplate(client, store, name, {
+          autoHibernateSec,
+          isolateNetwork: !Boolean(flags["shared-network"]),
+          allowEgress: Boolean(flags["allow-egress"]),
+          rotatePassword: Boolean(flags["rotate-password"]),
+        });
+        console.log(
+          `Created branch "${b.name}" (${b.machineId}, net=${b.networkId}, egress=${b.egressAllowed ? "on" : "off"}) in ${b.bootMs} ms | LSN ${b.lastLsn ?? "-"}`,
+        );
         break;
       }
 
@@ -122,19 +138,28 @@ async function main(): Promise<void> {
         const child = positional[2];
         if (!parent || !child) throw new Error("Usage: vxpg branch <parent> <child>");
         const autoHibernateSec = flags.idle !== undefined ? Number(flags.idle) : undefined;
-        const { branch, point } = await forkBranch(client, store, parent, child, { autoHibernateSec });
+        const { branch, point } = await forkBranch(client, store, parent, child, {
+          autoHibernateSec,
+          freeze: Boolean(flags.freeze),
+          isolateNetwork: !Boolean(flags["shared-network"]),
+          allowEgress: Boolean(flags["allow-egress"]),
+          rotatePassword: Boolean(flags["rotate-password"]),
+        });
         console.log(
-          `Forked "${branch.name}" (${branch.machineId}) from "${parent}" via ${point.id} | capture ${point.captureMs} ms, fork ${branch.forkMs} ms | LSN ${branch.lastLsn ?? "-"}`,
+          `Forked "${branch.name}" (${branch.machineId}, net=${branch.networkId}, egress=${branch.egressAllowed ? "on" : "off"}) from "${parent}" via ${point.id} | capture ${point.captureMs} ms, fork ${branch.forkMs} ms | LSN ${branch.lastLsn ?? "-"}`,
         );
         break;
       }
 
       case "capture": {
         const name = positional[1];
-        if (!name) throw new Error("Usage: vxpg capture <name>");
+        if (!name) throw new Error("Usage: vxpg capture <name> [--freeze]");
         const note = typeof flags.note === "string" ? flags.note : undefined;
-        const { record } = await captureBranchPoint(client, store, name, note);
-        console.log(`Captured point ${record.id} for "${name}" in ${record.captureMs} ms | LSN ${record.lsn ?? "-"}`);
+        const { record, frozenTables, freezeMs } = await captureBranchPoint(client, store, name, note, {
+          freeze: Boolean(flags.freeze),
+        });
+        const freezeInfo = frozenTables ? ` (VACUUM FREEZE ${frozenTables.length} tables in ${freezeMs ?? 0} ms)` : "";
+        console.log(`Captured point ${record.id} for "${name}" in ${record.captureMs} ms${freezeInfo} | LSN ${record.lsn ?? "-"}`);
         break;
       }
 
@@ -387,7 +412,11 @@ async function main(): Promise<void> {
           (report.multiplexedTlsContinuity && !report.multiplexedTlsContinuity.allSessionsSurvived) ||
           (report.liveSigkillRecovery && !report.liveSigkillRecovery.allPassed) ||
           (report.liveTrafficShadow && !report.liveTrafficShadow.allPassed) ||
-          (report.livePointBisect && !report.livePointBisect.allPassed)
+          (report.livePointBisect && !report.livePointBisect.allPassed) ||
+          (report.cowHintBitAB && !report.cowHintBitAB.allPassed) ||
+          (report.ebpfIsolationAndSecrets && !report.ebpfIsolationAndSecrets.allPassed) ||
+          (report.extendedQueryRehydration && !report.extendedQueryRehydration.allPassed) ||
+          (report.multiWorkerMoveAndFailover && !report.multiWorkerMoveAndFailover.allPassed)
         ) {
           process.exitCode = 1;
         }
@@ -443,6 +472,104 @@ async function main(): Promise<void> {
         break;
       }
 
+      case "move": {
+        const name = positional[1];
+        if (!name) throw new Error("Usage: vxpg move <branch> [--to <worker>] [--held-still-ms 50]");
+        const res = await moveBranch(client, store, name, {
+          to: typeof flags.to === "string" ? (flags.to as any) : undefined,
+          heldStillAtMostMs: flags["held-still-ms"] ? Number(flags["held-still-ms"]) : undefined,
+        });
+        console.log(
+          `Live-migrated "${name}" (${res.branch.machineId}) ${res.fromWorker} -> ${res.toWorker} in ${res.durationMs} ms (rounds=${res.rounds}${res.heldStillMs !== undefined ? `, heldStill=${res.heldStillMs} ms` : ""})`,
+        );
+        break;
+      }
+
+      case "failover": {
+        const name = positional[1];
+        if (!name) throw new Error("Usage: vxpg failover <branch> [--to <worker>] [--from-point <pointId>]");
+        const res = await failoverBranch(client, store, name, {
+          to: typeof flags.to === "string" ? (flags.to as any) : undefined,
+          fromPointId: typeof flags["from-point"] === "string" ? flags["from-point"] : undefined,
+        });
+        console.log(
+          `Failed over "${name}" ${res.fromWorker} -> ${res.toWorker} (${res.oldMachineId} -> ${res.newMachineId}) from ${res.pointId} in ${res.failoverMs} ms (RPO ${res.rpoSeconds}s)`,
+        );
+        break;
+      }
+
+      case "migrate": {
+        const branchName = positional[1];
+        const sqlArg = typeof flags.file === "string" ? flags.file : positional[2];
+        if (!branchName || !sqlArg) {
+          throw new Error("Usage: vxpg migrate <branch> --file <sql-file-or-sql> [--shadow-seconds 15] [--max-p95-ratio 1.25] [--max-lock-wait-ms 500] [--promote]");
+        }
+        const sqlText = existsSync(sqlArg) ? readFileSync(sqlArg, "utf8") : sqlArg;
+        const res = await runShadowGatedMigration(client, store, branchName, sqlText, {
+          database: typeof flags.db === "string" ? flags.db : "postgres",
+          verifySql: typeof flags.verify === "string" ? flags.verify : undefined,
+          freeze: !Boolean(flags["no-freeze"]),
+          shadowSeconds: flags["shadow-seconds"] !== undefined ? Number(flags["shadow-seconds"]) : 15,
+          proxyUiPort: flags["ui-port"] ? Number(flags["ui-port"]) : 7543,
+          apiToken: typeof flags["api-token"] === "string" ? flags["api-token"] : process.env.VXPG_API_TOKEN,
+          maxP95Ratio: flags["max-p95-ratio"] ? Number(flags["max-p95-ratio"]) : 1.25,
+          maxLockWaitMs: flags["max-lock-wait-ms"] ? Number(flags["max-lock-wait-ms"]) : 500,
+          minQueries: flags["min-queries"] ? Number(flags["min-queries"]) : 1,
+          promote: Boolean(flags.promote),
+          keepCandidate: Boolean(flags.keep),
+        });
+        if (flags.json) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(
+            `${res.ok ? "[PASS]" : "[BLOCKED]"} shadow-gated migration on "${res.candidateBranch}" (fork ${res.forkMs}ms, sql ${res.migrationDurationMs}ms, promoted=${res.promoted})`,
+          );
+          for (const r of res.blockedReasons) console.error(`  - ${r}`);
+        }
+        if (!res.ok) process.exitCode = 1;
+        break;
+      }
+
+      case "deploy": {
+        const virtaxApi = typeof flags.api === "string" ? flags.api : (process.env.VIRTAX_API ?? "");
+        const virtaxApiKey = typeof flags["api-key"] === "string" ? flags["api-key"] : (process.env.VIRTAX_API_KEY ?? "");
+        if (!virtaxApi || !virtaxApiKey) {
+          throw new Error("vxpg deploy requires VIRTAX_API and VIRTAX_API_KEY (or --api / --api-key)");
+        }
+        const res = await deployControlPlane(client, {
+          name: typeof flags.name === "string" ? flags.name : undefined,
+          image: typeof flags.image === "string" ? flags.image : undefined,
+          cpus: flags.cpus ? Number(flags.cpus) : undefined,
+          memoryMiB: flags.memory ? Number(flags.memory) : undefined,
+          ledgerDiskGiB: flags["ledger-gib"] ? Number(flags["ledger-gib"]) : undefined,
+          virtaxApi,
+          virtaxApiKey,
+          apiToken: typeof flags["api-token"] === "string" ? flags["api-token"] : undefined,
+          enableSqlConsole: Boolean(flags["enable-sql-console"]),
+          hostname: typeof flags.hostname === "string" ? flags.hostname : undefined,
+          wakes: !Boolean(flags["no-wakes"]),
+          publicPortRange: typeof flags["public-port-range"] === "string" ? flags["public-port-range"] : undefined,
+        });
+        if (flags.json) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(`Deployed cluster-native vxpg control plane "${res.machineName}" (${res.machineId}) on worker ${res.workerNode}`);
+          console.log(`  Detached WAL ledger disk : ${res.ledgerDiskId} (/var/lib/vxpg)`);
+          console.log(`  VirtaX Secret Store      : ${res.secretStoreId}`);
+          if (res.ingressHost) console.log(`  Ingress UI host          : https://${res.ingressHost.hostname} (wakes=${res.ingressHost.wakes})`);
+          if (res.publicPgPort) console.log(`  Public PG TCP port       : ${res.publicPgPort.address}:${res.publicPgPort.port}`);
+        }
+        break;
+      }
+
+      case "cow-telemetry": {
+        const name = positional[1] ?? store.listBranches().find((b) => b.lastPhase === "running")?.name;
+        if (!name) throw new Error("No running branch found to query vxpg-host /cow-telemetry.");
+        const tel = await queryHostCowTelemetryFromBranch(client, store, name);
+        console.log(JSON.stringify(tel, null, 2));
+        break;
+      }
+
       case "host-probe": {
         const name = positional[1];
         if (!name) throw new Error("Usage: vxpg host-probe <name>");
@@ -465,16 +592,34 @@ async function main(): Promise<void> {
       }
 
       case "proxy": {
+        const pgHost = typeof flags.host === "string" ? flags.host : "127.0.0.1";
         const pgPort = flags.port ? Number(flags.port) : 5432;
+        const uiHost = typeof flags["ui-host"] === "string" ? flags["ui-host"] : "127.0.0.1";
         const uiPort = flags["ui-port"] ? Number(flags["ui-port"]) : 7543;
         const defaultBranch = typeof flags.default === "string" ? flags.default : "main";
         const tls = !Boolean(flags["no-tls"]);
         const mode = flags.passthrough ? "passthrough" : "multiplex";
-        const running = await startProxy({ client, store, pgPort, uiPort, defaultBranch, tls, mode });
+        const apiToken = typeof flags["api-token"] === "string" ? flags["api-token"] : process.env.VXPG_API_TOKEN;
+        const enableSqlConsole = Boolean(flags["enable-sql-console"]);
+        const running = await startProxy({
+          client,
+          store,
+          pgHost,
+          pgPort,
+          uiHost,
+          uiPort,
+          defaultBranch,
+          tls,
+          mode,
+          apiToken,
+          enableSqlConsole,
+        });
         console.log(
-          `vxpg Postgres proxy listening on 127.0.0.1:${running.pgPort} (mode=${running.mode}, tls=${running.tlsEnabled ? "on" : "off"})`,
+          `vxpg Postgres proxy listening on ${pgHost}:${running.pgPort} (mode=${running.mode}, tls=${running.tlsEnabled ? "on" : "off"})`,
         );
-        console.log(`vxpg Live Lineage UI listening on http://127.0.0.1:${running.uiPort}`);
+        console.log(
+          `vxpg Live Lineage UI listening on http://${uiHost}:${running.uiPort} (auth=${apiToken ? "bearer" : "open"}, sqlConsole=${enableSqlConsole ? "enabled" : "disabled"})`,
+        );
         console.log(
           `Connect with: psql "postgres://postgres:vxpg@127.0.0.1:${running.pgPort}/<branch>${running.tlsEnabled ? "?sslmode=require" : ""}"`,
         );

@@ -87,7 +87,18 @@ jobs:
           docker build \
             --provenance=false \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
-            --label "org.opencontainers.image.description=vxpg native Virtax host service (WhoIs + Hosted/Call)" \
+            --label "org.opencontainers.image.description=vxpg native Virtax host service (WhoIs + Hosted/Call + CoW telemetry)" \
             -t "${HOST_LATEST}" -t "${HOST_SHA}" ./services/host
           docker push "${HOST_LATEST}"
           docker push "${HOST_SHA}"
+
+          CP_LATEST="ghcr.io/${REPO_LC}/controlplane:latest"
+          CP_SHA="ghcr.io/${REPO_LC}/controlplane:${{ github.sha }}"
+          docker build \
+            --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.description=vxpg cluster-native control plane & multiplexed TLS+SCRAM PostgreSQL proxy" \
+            -f ./Dockerfile.controlplane \
+            -t "${CP_LATEST}" -t "${CP_SHA}" .
+          docker push "${CP_LATEST}"
+          docker push "${CP_SHA}"

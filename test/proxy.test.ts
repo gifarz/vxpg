@@ -14,6 +14,7 @@ import {
   encodeAuthSASLFinal,
   encodeBackendKeyData,
   encodeCancelRequest,
+  encodeErrorResponse,
   encodePgFrame,
   encodeReadyForQuery,
   encodeSASLInitialResponse,
@@ -100,8 +101,11 @@ function decodeFirstDataRow(frames: PgFrame[]): string | null {
 
 function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "vxpg") {
   const phases = new Map<string, BranchPhase>(Object.entries(initialPhases));
+  const machineWorkers = new Map<string, string>();
+  for (const id of Object.keys(initialPhases)) machineWorkers.set(id, "worker-0");
   let wakeCalls = 0;
   let hibernateCalls = 0;
+  let moveCalls = 0;
   let pointCounter = 0;
   const receivedStartups: Array<{ machineId: string; params: Record<string, string> }> = [];
   const receivedQueries: string[] = [];
@@ -110,9 +114,46 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
   const activeTunnels = new Set<Duplex>();
 
   const client = {
+    node: {
+      async list() {
+        return [
+          { kind: "worker", name: "worker-0", health: "alive", membership: "serving" },
+          { kind: "worker", name: "worker-1", health: "alive", membership: "serving" },
+        ];
+      },
+    },
     machine: {
       async get(id: string) {
-        return { id, phase: phases.get(id) ?? "running" };
+        return { id, phase: phases.get(id) ?? "running", on: machineWorkers.get(id) ?? "worker-0" };
+      },
+      async move(id: string, opts?: { to?: string }) {
+        moveCalls++;
+        const dest = opts?.to ?? "worker-1";
+        machineWorkers.set(id, dest);
+        return { arrived: { id, phase: phases.get(id) ?? "running", on: dest } };
+      },
+      async create(opts: { name: string; on?: string }) {
+        const id = `mch_fo_${++pointCounter}`;
+        phases.set(id, "running");
+        machineWorkers.set(id, opts.on ?? "worker-1");
+        return { arrived: { id, name: opts.name, phase: "running", on: opts.on ?? "worker-1" } };
+      },
+      async stop(id: string) {
+        phases.set(id, "stopped");
+        return { arrived: { id, phase: "stopped" } };
+      },
+      async remove(id: string) {
+        phases.delete(id);
+        return { removed: id, left: [] };
+      },
+      device: {
+        net(cfg: Record<string, unknown>) {
+          return { kind: "net", ...cfg };
+        },
+      },
+      async *moving(id: string) {
+        yield { machine: id, from: "worker-0", to: machineWorkers.get(id) ?? "worker-1", step: "copying-memory", round: 0, remaining: 4096 };
+        yield { machine: id, from: "worker-0", to: machineWorkers.get(id) ?? "worker-1", step: "done", round: 1, remaining: 0, heldStill: 14 };
       },
       async wake(id: string) {
         wakeCalls++;
@@ -154,6 +195,10 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
         const scram = createScramServerSession(password);
         const myPid = nextBackendPid++;
         const mySecret = myPid * 17;
+        const prepared = new Map<string, string>();
+        let boundStmtSql: string | null = null;
+        let boundError: string | null = null;
+        let sessionTz = "UTC";
 
         const duplex = makeInMemoryDuplex((buf, reply) => {
           acc = Buffer.concat([acc, buf]);
@@ -205,6 +250,22 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
               } else if (/^COMMIT\b/i.test(sql)) {
                 inTx = false;
                 reply(Buffer.concat([encodeCommandComplete("COMMIT"), encodeReadyForQuery("I")]));
+              } else if (/^DISCARD\s+ALL/i.test(sql)) {
+                prepared.clear();
+                sessionTz = "UTC";
+                reply(Buffer.concat([encodeCommandComplete("DISCARD ALL"), encodeReadyForQuery("I")]));
+              } else if (/^SET\s+TimeZone\s*=\s*'([^']+)'/i.test(sql)) {
+                const m = /^SET\s+TimeZone\s*=\s*'([^']+)'/i.exec(sql);
+                if (m) sessionTz = m[1]!;
+                reply(Buffer.concat([encodeCommandComplete("SET"), encodeReadyForQuery(inTx ? "T" : "I")]));
+              } else if (/^SHOW\s+TimeZone/i.test(sql)) {
+                reply(
+                  Buffer.concat([
+                    encodeDataRow(`${machineId}@${machineWorkers.get(machineId)}:tz=${sessionTz}`),
+                    encodeCommandComplete("SHOW"),
+                    encodeReadyForQuery(inTx ? "T" : "I"),
+                  ]),
+                );
               } else {
                 reply(
                   Buffer.concat([
@@ -214,6 +275,45 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
                   ]),
                 );
               }
+            } else if (stage === "ready" && f.type === "P") {
+              const nul1 = f.payload.indexOf(0);
+              const nul2 = f.payload.indexOf(0, nul1 + 1);
+              const stmtName = f.payload.toString("utf8", 0, nul1);
+              const querySql = f.payload.toString("utf8", nul1 + 1, nul2);
+              prepared.set(stmtName, querySql);
+              reply(encodePgFrame("1", Buffer.alloc(0)));
+            } else if (stage === "ready" && f.type === "B") {
+              const nul1 = f.payload.indexOf(0);
+              const nul2 = f.payload.indexOf(0, nul1 + 1);
+              const stmtName = f.payload.toString("utf8", nul1 + 1, nul2);
+              if (!prepared.has(stmtName)) {
+                boundStmtSql = null;
+                boundError = `prepared statement "${stmtName}" does not exist`;
+                reply(encodeErrorResponse(boundError, "26000", "ERROR"));
+              } else {
+                boundError = null;
+                boundStmtSql = prepared.get(stmtName)!;
+                reply(encodePgFrame("2", Buffer.alloc(0)));
+              }
+            } else if (stage === "ready" && f.type === "E") {
+              if (!boundError && boundStmtSql !== null) {
+                reply(
+                  Buffer.concat([
+                    encodeDataRow(`${machineId}@${machineWorkers.get(machineId)}:exec:${boundStmtSql}`),
+                    encodeCommandComplete("SELECT 1"),
+                  ]),
+                );
+              }
+            } else if (stage === "ready" && f.type === "C") {
+              if (f.payload[0] === 0x53) {
+                const nul = f.payload.indexOf(0, 1);
+                prepared.delete(f.payload.toString("utf8", 1, nul));
+              }
+              reply(encodePgFrame("3", Buffer.alloc(0)));
+            } else if (stage === "ready" && f.type === "S") {
+              boundError = null;
+              boundStmtSql = null;
+              reply(encodeReadyForQuery(inTx ? "T" : "I"));
             }
           }
         });
@@ -224,7 +324,17 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
     },
     point: {
       async get(id: string) {
-        return { id, phase: "ready", bootDiskId: `dsk_${id}` };
+        return { id, phase: "ready", bootDiskId: `dsk_${id}`, disks: { boot: `dsk_${id}` } };
+      },
+    },
+    disk: {
+      async copy(id: string) {
+        return { id: `dsk_copy_${id}` };
+      },
+    },
+    image: {
+      async point(pt: { id: string }, opts?: { disk?: string }) {
+        return { kind: "point", pointId: pt.id, disk: opts?.disk };
       },
     },
   } as unknown as Client;
@@ -234,6 +344,7 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
     phases,
     getWakeCalls: () => wakeCalls,
     getHibernateCalls: () => hibernateCalls,
+    getMoveCalls: () => moveCalls,
     receivedStartups,
     receivedQueries,
     receivedCancels,
@@ -808,6 +919,196 @@ describe("Multiplexed TLS PostgreSQL v3 Proxy", () => {
       expect(proxy.getMetrics().totalCancelRequestsForwarded).toBe(1);
 
       expect((await pg.query("COMMIT")).txStatus).toBe("I");
+    } finally {
+      pg.close();
+    }
+  });
+
+  it("enforces Bearer API auth when apiToken is set and disables /api/sql by default", async () => {
+    const store = setupStore();
+    const now = new Date().toISOString();
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: "pnt_tpl",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+
+    const mock = makeMockClient({ mch_main: "running" });
+    const proxy = await startProxy({
+      client: mock.client,
+      store,
+      pgPort: 0,
+      uiPort: 0,
+      apiToken: "top-secret-bearer-token",
+      reaperIntervalMs: 60_000,
+    });
+    proxies.push(proxy);
+
+    const unauth = await fetch(`http://127.0.0.1:${proxy.uiPort}/api/state`);
+    expect(unauth.status).toBe(401);
+
+    const badAuth = await fetch(`http://127.0.0.1:${proxy.uiPort}/api/state`, {
+      headers: { Authorization: "Bearer wrong-token" },
+    });
+    expect(badAuth.status).toBe(401);
+
+    const authed = await fetch(`http://127.0.0.1:${proxy.uiPort}/api/state`, {
+      headers: { Authorization: "Bearer top-secret-bearer-token" },
+    });
+    expect(authed.status).toBe(200);
+    const stateJson = (await authed.json()) as { authRequired: boolean; sqlConsoleEnabled: boolean };
+    expect(stateJson.authRequired).toBe(true);
+    expect(stateJson.sqlConsoleEnabled).toBe(false);
+
+    const sqlBlocked = await fetch(`http://127.0.0.1:${proxy.uiPort}/api/sql`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer top-secret-bearer-token",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ branch: "main", sql: "SELECT 1" }),
+    });
+    expect(sqlBlocked.status).toBe(403);
+  });
+
+  it("rehydrates named Extended Query prepared statements (Parse/Bind) and session SETs across Hibernate -> Wake, Live Move, and Promote", async () => {
+    const store = setupStore();
+    const now = new Date().toISOString();
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      workerNode: "worker-0",
+      parentBranch: null,
+      sourcePointId: "pnt_tpl",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+    store.upsertBranch({
+      name: "release",
+      machineId: "mch_release",
+      networkId: "net_2",
+      workerNode: "worker-1",
+      parentBranch: "main",
+      sourcePointId: "pnt_rel",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+
+    const mock = makeMockClient({ mch_main: "running", mch_release: "running" });
+    const proxy = await startProxy({
+      client: mock.client,
+      store,
+      pgPort: 0,
+      uiPort: 0,
+      reaperIntervalMs: 60_000,
+    });
+    proxies.push(proxy);
+
+    const encodeParse = (stmt: string, sql: string) =>
+      encodePgFrame("P", Buffer.concat([Buffer.from(stmt + "\0" + sql + "\0", "utf8"), Buffer.from([0, 0])]));
+    const encodeBind = (stmt: string) =>
+      encodePgFrame("B", Buffer.concat([Buffer.from("\0" + stmt + "\0", "utf8"), Buffer.from([0, 0, 0, 0, 0, 0])]));
+    const encodeExecute = () => encodePgFrame("E", Buffer.concat([Buffer.from([0]), Buffer.from([0, 0, 0, 0])]));
+    const encodeSync = () => encodePgFrame("S", Buffer.alloc(0));
+
+    const { client: pg, tlsSock } = await openTlsPgClient(proxy.pgPort);
+    const runExtended = async (frames: Buffer[]) => {
+      tlsSock.write(Buffer.concat(frames));
+      const collected: PgFrame[] = [];
+      while (true) {
+        const f = await pg.nextFrame();
+        if (!f) throw new Error("unexpected EOF");
+        collected.push(f);
+        if (f.type === "Z") break;
+      }
+      return collected;
+    };
+
+    try {
+      expect((await pg.startupAndAuth({ user: "postgres", database: "main" }, "vxpg")).ok).toBe(true);
+
+      // 1. Set session GUC + prepare a named Extended Query statement on main (worker-0)
+      await pg.query("SET TimeZone = 'Asia/Jakarta'");
+      const p1 = await runExtended([
+        encodeParse("stmt_orders", "SELECT count(*) FROM orders"),
+        encodeBind("stmt_orders"),
+        encodeExecute(),
+        encodeSync(),
+      ]);
+      expect(p1.some((f) => f.type === "E")).toBe(false);
+      expect(decodeFirstDataRow(p1)).toBe("mch_main@worker-0:exec:SELECT count(*) FROM orders");
+
+      // 2. Hibernate main -> open TLS client stays parked -> Bind+Execute WITHOUT re-sending Parse!
+      await proxy.hibernateBranch("main");
+      const p2 = await runExtended([encodeBind("stmt_orders"), encodeExecute(), encodeSync()]);
+      expect(p2.some((f) => f.type === "E")).toBe(false);
+      expect(decodeFirstDataRow(p2)).toBe("mch_main@worker-0:exec:SELECT count(*) FROM orders");
+      expect((await pg.query("SHOW TimeZone")).value).toBe("mch_main@worker-0:tz=Asia/Jakarta");
+
+      // 3. Live-migrate main from worker-0 -> worker-1 -> Bind+Execute still succeeds with 0 drops!
+      const moved = await proxy.moveBranch("main", { to: "worker-1", heldStillAtMostMs: 50 });
+      expect(moved.fromWorker).toBe("worker-0");
+      expect(moved.toWorker).toBe("worker-1");
+      expect(mock.getMoveCalls()).toBe(1);
+      const p3 = await runExtended([encodeBind("stmt_orders"), encodeExecute(), encodeSync()]);
+      expect(p3.some((f) => f.type === "E")).toBe(false);
+      expect(decodeFirstDataRow(p3)).toBe("mch_main@worker-1:exec:SELECT count(*) FROM orders");
+
+      // 4. Promote release -> main (different machine!) -> SAME named prepared statement + TimeZone rehydrated!
+      await proxy.promoteBranch("release", "main");
+      const p4 = await runExtended([encodeBind("stmt_orders"), encodeExecute(), encodeSync()]);
+      expect(p4.some((f) => f.type === "E")).toBe(false);
+      expect(decodeFirstDataRow(p4)).toBe("mch_release@worker-0:exec:SELECT count(*) FROM orders");
+      expect((await pg.query("SHOW TimeZone")).value).toBe("mch_release@worker-0:tz=Asia/Jakarta");
+
+      const metrics = proxy.getMetrics();
+      expect(metrics.totalStatementsRehydrated).toBeGreaterThanOrEqual(3);
+      expect(metrics.totalSetsRehydrated).toBeGreaterThanOrEqual(3);
+      expect(metrics.totalMovesPreservingClients).toBe(1);
+      expect(metrics.totalPromotesPreservingClients).toBe(1);
+
+      // 5. Hard worker-loss failover from worker-0 -> worker-1 (different VM from Point) preserves client + stmt!
+      store.addPoint({
+        id: "pnt_fo_latest",
+        name: "vxpg-main-fo",
+        branchName: "main",
+        parentMachineId: "mch_release",
+        bootDiskId: "dsk_fo_latest",
+        createdAt: new Date(Date.now() - 2500).toISOString(),
+        lsn: "0/2B00000",
+      });
+      const fo = await proxy.failoverBranch("main", { to: "worker-1", fromPointId: "pnt_fo_latest" });
+      expect(fo.fromWorker).toBe("worker-0");
+      expect(fo.toWorker).toBe("worker-1");
+      expect(fo.pointId).toBe("pnt_fo_latest");
+      expect(fo.rpoSeconds).toBeGreaterThanOrEqual(2);
+      const p5 = await runExtended([encodeBind("stmt_orders"), encodeExecute(), encodeSync()]);
+      expect(p5.some((f) => f.type === "E")).toBe(false);
+      expect(decodeFirstDataRow(p5)).toBe(`${fo.newMachineId}@worker-1:exec:SELECT count(*) FROM orders`);
+      expect(proxy.getMetrics().totalFailoversPreservingClients).toBe(1);
     } finally {
       pg.close();
     }

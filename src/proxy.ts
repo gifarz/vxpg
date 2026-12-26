@@ -1,10 +1,10 @@
-import { randomInt } from "node:crypto";
+import { randomInt, timingSafeEqual } from "node:crypto";
 import { createServer as createTcpServer, type Socket } from "node:net";
 import { createServer as createHttpServer, type ServerResponse } from "node:http";
 import { performance } from "node:perf_hooks";
 import { TLSSocket } from "node:tls";
 import type { Duplex as NodeDuplex } from "node:stream";
-import type { Client, MachineId } from "virtax";
+import type { Client, MachineId, NodeName } from "virtax";
 import { openBackendConnection, type PgBackendConnection } from "./pg-backend.js";
 import { createScramServerSession } from "./pg-scram.js";
 import {
@@ -39,10 +39,13 @@ import {
 import { getOrCreateSelfSignedCert, type SelfSignedCert } from "./tls-cert.js";
 import type { StateStore } from "./store.js";
 import {
+  failoverBranch as virtaxFailoverBranch,
   forkBranch,
   getBranchStatus,
   hibernateBranch as virtaxHibernateBranch,
+  moveBranch as virtaxMoveBranch,
   promoteBranch as virtaxPromoteBranch,
+  queryHostCowTelemetryFromBranch,
   queryHostEventsFromBranch,
   rollbackBranch,
   runBranchSQL,
@@ -70,6 +73,10 @@ export interface ProxyOptions {
   authMode?: "scram" | "trust";
   /** Optional custom TLS cert/key override. */
   tlsCert?: SelfSignedCert;
+  /** Optional bearer token protecting all /api/* endpoints (falls back to VXPG_API_TOKEN env var). */
+  apiToken?: string;
+  /** Enable arbitrary SQL execution via POST /api/sql (disabled by default for safety). */
+  enableSqlConsole?: boolean;
 }
 
 export interface RunningProxy {
@@ -83,6 +90,14 @@ export interface RunningProxy {
     target?: string,
     options?: { shadowGate?: ShadowGatePolicy; captureSafetyPoint?: boolean; destroyOld?: boolean },
   ): Promise<Awaited<ReturnType<typeof virtaxPromoteBranch>>>;
+  moveBranch(
+    branchName: string,
+    options?: { to?: NodeName; heldStillAtMostMs?: number },
+  ): Promise<Awaited<ReturnType<typeof virtaxMoveBranch>>>;
+  failoverBranch(
+    branchName: string,
+    options?: { to?: NodeName; fromPointId?: string },
+  ): Promise<Awaited<ReturnType<typeof virtaxFailoverBranch>>>;
   startShadow(
     sourceBranch: string,
     candidateBranch: string,
@@ -101,12 +116,65 @@ export interface RunningProxy {
     totalCancelRequestsForwarded: number;
     totalHibernatesPreservingClients: number;
     totalPromotesPreservingClients: number;
+    totalMovesPreservingClients: number;
+    totalFailoversPreservingClients: number;
+    totalStatementsRehydrated: number;
+    totalSetsRehydrated: number;
     activeShadows: number;
   };
   close(): Promise<void>;
 }
 
 const MAX_IDLE_BACKENDS_PER_KEY = 16;
+
+const REHYDRATABLE_GUCS = new Set([
+  "search_path",
+  "timezone",
+  "time zone",
+  "statement_timeout",
+  "lock_timeout",
+  "idle_in_transaction_session_timeout",
+  "application_name",
+  "extra_float_digits",
+  "datestyle",
+  "client_encoding",
+]);
+
+export function extractParseStatementName(frame: PgFrame): string | null {
+  if (frame.type !== "P") return null;
+  const nul = frame.payload.indexOf(0);
+  if (nul <= 0) return null; // empty name = unnamed statement (not persisted across transactions)
+  return frame.payload.toString("utf8", 0, nul);
+}
+
+export function extractCloseStatementName(frame: PgFrame): string | null {
+  if (frame.type !== "C" || frame.payload.length < 2) return null;
+  if (frame.payload[0] !== 0x53) return null; // 'S' = prepared statement ('P' = portal)
+  const nul = frame.payload.indexOf(0, 1);
+  if (nul <= 1) return null;
+  return frame.payload.toString("utf8", 1, nul);
+}
+
+export function extractSessionSetGuc(sql: string): { key: string; sql: string } | null {
+  const trimmed = sql.trim().replace(/;+\s*$/, "");
+  if (!trimmed || trimmed.includes(";")) return null;
+  // Ignore transaction-scoped SET LOCAL
+  if (/^SET\s+LOCAL\b/i.test(trimmed)) return null;
+  const m = /^SET\s+(?:SESSION\s+)?(TIME\s+ZONE|[a-zA-Z_][a-zA-Z0-9_]*)\s*(?:=|TO)\s+(.+)$/i.exec(trimmed);
+  if (!m) return null;
+  const key = m[1]!.toLowerCase().replace(/\s+/g, " ");
+  if (!REHYDRATABLE_GUCS.has(key)) return null;
+  return { key: key === "time zone" ? "timezone" : key, sql: `${trimmed};` };
+}
+
+export function extractDeallocateAction(sql: string): "all" | "discard" | string | null {
+  const trimmed = sql.trim().replace(/;+\s*$/, "");
+  if (/^DISCARD\s+ALL$/i.test(trimmed)) return "discard";
+  if (/^DEALLOCATE\s+(?:PREPARE\s+)?ALL$/i.test(trimmed)) return "all";
+  const m = /^DEALLOCATE\s+(?:PREPARE\s+)?("[^"]+"|[a-zA-Z_][a-zA-Z0-9_$]*)$/i.exec(trimmed);
+  if (!m) return null;
+  return m[1]!.replace(/^"|"$/g, "");
+}
 
 function writeToStream(stream: NodeDuplex, data: Buffer | Uint8Array): Promise<void> {
   return new Promise<void>((resolve, reject) => {
@@ -172,6 +240,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   let totalCancelRequestsForwarded = 0;
   let totalHibernatesPreservingClients = 0;
   let totalPromotesPreservingClients = 0;
+  let totalMovesPreservingClients = 0;
+  let totalFailoversPreservingClients = 0;
+  let totalStatementsRehydrated = 0;
+  let totalSetsRehydrated = 0;
 
   // Map "${clientId}:${clientSecret}" -> active multiplexed session for PG CancelRequest (Ctrl+C) forwarding.
   const clientSessions = new Map<string, { branchName: string; getPinned: () => PgBackendConnection | null }>();
@@ -559,6 +631,54 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     }
   };
 
+  const drainAndMove = async (
+    branchName: string,
+    moveOpts?: { to?: NodeName; heldStillAtMostMs?: number },
+  ) => {
+    const release = await acquireDrain(branchName);
+    try {
+      store.reload();
+      const existing = store.requireBranch(branchName);
+      await closeIdleBackendsForMachine(existing.machineId);
+      const parked = parkedConns.get(branchName) ?? 0;
+      const result = await virtaxMoveBranch(client, store, branchName, moveOpts);
+      if (parked > 0) totalMovesPreservingClients++;
+      emit({
+        type: "move",
+        branch: branchName,
+        durationMs: result.durationMs,
+        detail: `Live-migrated ${branchName} ${result.fromWorker} -> ${result.toWorker} (${result.durationMs} ms, ${parked} parked TLS client${parked === 1 ? "" : "s"} preserved)`,
+      });
+      return result;
+    } finally {
+      release();
+    }
+  };
+
+  const drainAndFailover = async (
+    branchName: string,
+    foOpts?: { to?: NodeName; fromPointId?: string },
+  ) => {
+    const release = await acquireDrain(branchName);
+    try {
+      store.reload();
+      const existing = store.requireBranch(branchName);
+      await closeIdleBackendsForMachine(existing.machineId);
+      const parked = parkedConns.get(branchName) ?? 0;
+      const result = await virtaxFailoverBranch(client, store, branchName, foOpts);
+      if (parked > 0) totalFailoversPreservingClients++;
+      emit({
+        type: "failover",
+        branch: branchName,
+        durationMs: result.failoverMs,
+        detail: `Failed over ${branchName} ${result.fromWorker} -> ${result.toWorker} from ${result.pointId} (${result.failoverMs} ms, RPO ${result.rpoSeconds}s, ${parked} parked client${parked === 1 ? "" : "s"} preserved)`,
+      });
+      return result;
+    } finally {
+      release();
+    }
+  };
+
   // ─── PostgreSQL v3 Connection Handler ───
 
   const handlePassthroughClient = (rawSocket: Socket) => {
@@ -768,6 +888,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     let txStatus: "I" | "T" | "E" = "I";
     let backendPumpPromise: Promise<void> | null = null;
 
+    // Virtual client session state rehydrated transparently across Hibernate -> Wake, Move & Promote
+    const clientPreparedStmts = new Map<string, Buffer>();
+    const clientSessionSets = new Map<string, string>();
+
     // Transaction-scoped shadow capture state (active only when sourceBranch has an active ShadowSession)
     let txShadowSession: ShadowSession | null = null;
     let txShadowAborted = false;
@@ -861,9 +985,16 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       await ensureAwake(branchName);
       store.reload();
       const freshBranch = store.requireBranch(branchName);
-      return openBackendConnection(client, freshBranch.machineId, user, targetDb, freshBranch.password, {
+      const fresh = await openBackendConnection(client, freshBranch.machineId, user, targetDb, freshBranch.password, {
         application_name: clientAppName,
       });
+      if (clientSessionSets.size > 0 || clientPreparedStmts.size > 0) {
+        const re = await fresh.rehydrateClientState(clientSessionSets, clientPreparedStmts);
+        totalSetsRehydrated += re.setsRehydrated;
+        totalStatementsRehydrated += re.stmtsRehydrated;
+      }
+      fresh.lastClientId = clientId;
+      return fresh;
     };
 
     const runBackendPump = async (initialConn: PgBackendConnection, branchName: string): Promise<void> => {
@@ -1008,6 +1139,11 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           });
         }
         conn.lastClientId = clientId;
+        if (clientSessionSets.size > 0 || clientPreparedStmts.size > 0) {
+          const re = await conn.rehydrateClientState(clientSessionSets, clientPreparedStmts);
+          totalSetsRehydrated += re.setsRehydrated;
+          totalStatementsRehydrated += re.stmtsRehydrated;
+        }
         if (closed) {
           conn.close().catch(() => undefined);
           bumpActiveTxn(branchName, -1);
@@ -1114,6 +1250,28 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           if (f.type === "Q" || f.type === "F") {
             pendingSyncs++;
             totalQueriesRouted++;
+            if (f.type === "Q") {
+              const sql = extractSqlFromFrame(f) ?? "";
+              const dealloc = extractDeallocateAction(sql);
+              if (dealloc === "discard") {
+                clientPreparedStmts.clear();
+                clientSessionSets.clear();
+                conn.preparedStmts.clear();
+                conn.appliedSets.clear();
+              } else if (dealloc === "all") {
+                clientPreparedStmts.clear();
+                conn.preparedStmts.clear();
+              } else if (typeof dealloc === "string") {
+                clientPreparedStmts.delete(dealloc);
+                conn.preparedStmts.delete(dealloc);
+              } else {
+                const setInfo = extractSessionSetGuc(sql);
+                if (setInfo) {
+                  clientSessionSets.set(setInfo.key, setInfo.sql);
+                  conn.appliedSets.set(setInfo.key, setInfo.sql);
+                }
+              }
+            }
           } else if (f.type === "S") {
             pendingSyncs++;
             hasUnsyncedExtended = false;
@@ -1127,6 +1285,20 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
             f.type === "H"
           ) {
             hasUnsyncedExtended = true;
+            if (f.type === "P") {
+              const stmtName = extractParseStatementName(f);
+              if (stmtName) {
+                const rawCopy = Buffer.from(f.raw);
+                clientPreparedStmts.set(stmtName, rawCopy);
+                conn.preparedStmts.set(stmtName, rawCopy);
+              }
+            } else if (f.type === "C") {
+              const stmtName = extractCloseStatementName(f);
+              if (stmtName) {
+                clientPreparedStmts.delete(stmtName);
+                conn.preparedStmts.delete(stmtName);
+              }
+            }
           }
 
           if (!forwardedAnyInTurn && turnReplayBufs.length < 32) {
@@ -1160,8 +1332,14 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
                 if (pNul !== -1 && sNul > pNul + 1) {
                   const stmtName = f.payload.toString("utf8", pNul + 1, sNul);
                   if (!definedStmtsInTurn.has(stmtName)) {
-                    // References a named prepared statement created outside this transaction turn.
-                    txShadowAborted = true;
+                    const cachedParse = clientPreparedStmts.get(stmtName);
+                    if (cachedParse) {
+                      curFrontendFrames.push(Buffer.from(cachedParse));
+                      definedStmtsInTurn.add(stmtName);
+                    } else {
+                      // References an unknown named prepared statement created outside this proxy session.
+                      txShadowAborted = true;
+                    }
                   }
                 }
               }
@@ -1384,9 +1562,32 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     return n;
   };
 
+  const apiToken = opts.apiToken ?? process.env.VXPG_API_TOKEN ?? "";
+  const enableSqlConsole = opts.enableSqlConsole === true;
+
+  const isAuthorized = (req: import("node:http").IncomingMessage, url: URL): boolean => {
+    if (!apiToken) return true;
+    const authHeader = req.headers.authorization ?? "";
+    const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const provided = bearer || (url.pathname === "/api/events" ? (url.searchParams.get("token") ?? "") : "");
+    const a = Buffer.from(provided);
+    const b = Buffer.from(apiToken);
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+  };
+
   const uiServer = createHttpServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", `http://${uiHost}:${uiPort}`);
+
+      if (url.pathname.startsWith("/api/") && !isAuthorized(req, url)) {
+        res.writeHead(401, {
+          "Content-Type": "application/json",
+          "WWW-Authenticate": 'Bearer realm="vxpg"',
+        });
+        res.end(JSON.stringify({ error: "Unauthorized: valid Authorization: Bearer <token> required" }));
+        return;
+      }
 
       if (req.method === "GET" && url.pathname === "/") {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -1424,11 +1625,24 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           pgPort,
           proxyMode: mode,
           tlsEnabled,
+          authRequired: Boolean(apiToken),
+          sqlConsoleEnabled: enableSqlConsole,
           idleBackends: countIdleBackends(),
           tlsSessions,
           totalQueriesRouted,
           shadows: listAllShadowReports(),
         });
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/cow-telemetry") {
+        const running = store.listBranches().find((b) => b.lastPhase === "running");
+        if (!running) {
+          json(res, 200, { vmms: [], note: "No running branch to query vxpg-host /cow-telemetry" });
+          return;
+        }
+        const cowData = await queryHostCowTelemetryFromBranch(client, store, running.name);
+        json(res, 200, cowData);
         return;
       }
 
@@ -1555,7 +1769,41 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         return;
       }
 
+      if (req.method === "POST" && url.pathname === "/api/move") {
+        const body = JSON.parse(await readBody(req)) as {
+          branch: string;
+          to?: NodeName;
+          heldStillAtMostMs?: number;
+        };
+        const result = await drainAndMove(body.branch, {
+          to: body.to,
+          heldStillAtMostMs: body.heldStillAtMostMs,
+        });
+        json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/failover") {
+        const body = JSON.parse(await readBody(req)) as {
+          branch: string;
+          to?: NodeName;
+          fromPointId?: string;
+        };
+        const result = await drainAndFailover(body.branch, {
+          to: body.to,
+          fromPointId: body.fromPointId,
+        });
+        json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
+        return;
+      }
+
       if (req.method === "POST" && url.pathname === "/api/sql") {
+        if (!enableSqlConsole) {
+          json(res, 403, {
+            error: "SQL console endpoint /api/sql is disabled by default. Restart proxy with --enable-sql-console to opt in.",
+          });
+          return;
+        }
         const body = JSON.parse(await readBody(req)) as { branch: string; sql: string; database?: string };
         const result = await runBranchSQL(client, store, body.branch, body.sql, body.database ?? "postgres");
         lastActiveMs.set(body.branch, Date.now());
@@ -1597,6 +1845,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     ) {
       return drainAndPromote(source, target, promoteOpts);
     },
+    async moveBranch(branchName: string, moveOpts?: { to?: NodeName; heldStillAtMostMs?: number }) {
+      return drainAndMove(branchName, moveOpts);
+    },
+    async failoverBranch(branchName: string, foOpts?: { to?: NodeName; fromPointId?: string }) {
+      return drainAndFailover(branchName, foOpts);
+    },
     async startShadow(
       sourceBranch: string,
       candidateBranch: string,
@@ -1626,6 +1880,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         totalCancelRequestsForwarded,
         totalHibernatesPreservingClients,
         totalPromotesPreservingClients,
+        totalMovesPreservingClients,
+        totalFailoversPreservingClients,
+        totalStatementsRehydrated,
+        totalSetsRehydrated,
         activeShadows: shadowSessions.size,
       };
     },

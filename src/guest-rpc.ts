@@ -98,21 +98,36 @@ export async function guestMetrics(
   return parsed;
 }
 
+export interface GuestPrepareCaptureOptions {
+  freeze?: boolean;
+  tables?: string[];
+  timeoutSec?: number;
+}
+
 export interface GuestPrepareCaptureResponse {
   ok: boolean;
   machineId: string;
   lsn: string;
   durationMs: number;
+  freeze?: boolean;
+  frozenTables?: string[];
+  freezeDurationMs?: number;
+  checkpointDurationMs?: number;
   error?: string;
 }
 
 export async function guestPrepareCapture(
   client: Client,
   machineId: string,
+  options: GuestPrepareCaptureOptions = {},
 ): Promise<GuestPrepareCaptureResponse> {
+  const payload =
+    options.freeze || options.tables?.length || options.timeoutSec
+      ? encodeField1String(JSON.stringify(options))
+      : new Uint8Array(0);
   const answer = await client.machine
     .service(machineId as MachineId, GUEST_SERVICE_NAME)
-    .unary("/vxpg.Guest/PrepareCapture", new Uint8Array(0));
+    .unary("/vxpg.Guest/PrepareCapture", payload);
   const json = decodeField1String(answer);
   return JSON.parse(json) as GuestPrepareCaptureResponse;
 }

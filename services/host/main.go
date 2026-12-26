@@ -284,6 +284,10 @@ func main() {
 		_, _ = w.Write([]byte(payload))
 	})
 
+	mux.HandleFunc("GET /cow-telemetry", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, collectCowTelemetry("/proc"))
+	})
+
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
 		st.mu.Lock()
 		keys := make([]string, 0, len(st.counts))
@@ -303,6 +307,25 @@ func main() {
 		b.WriteString("# TYPE vxpg_machines_seen gauge\n")
 		fmt.Fprintf(&b, "vxpg_machines_seen %d\n", len(st.seen))
 		st.mu.Unlock()
+
+		cow := collectCowTelemetry("/proc")
+		b.WriteString("# HELP vxpg_worker_mem_used_bytes Worker host memory currently in use (MemTotal - MemAvailable).\n")
+		b.WriteString("# TYPE vxpg_worker_mem_used_bytes gauge\n")
+		fmt.Fprintf(&b, "vxpg_worker_mem_used_bytes %d\n", cow.MemUsedKB*1024)
+		b.WriteString("# HELP vxpg_vmm_count Running virtax-vmm processes observed on this worker.\n")
+		b.WriteString("# TYPE vxpg_vmm_count gauge\n")
+		fmt.Fprintf(&b, "vxpg_vmm_count %d\n", cow.VmmCount)
+		b.WriteString("# HELP vxpg_vmm_minflt_total Cumulative minor page faults (CoW demand/copy-up faults) per virtax-vmm process.\n")
+		b.WriteString("# TYPE vxpg_vmm_minflt_total counter\n")
+		for _, v := range cow.Vmms {
+			fmt.Fprintf(&b, "vxpg_vmm_minflt_total{pid=%q} %d\n", fmt.Sprintf("%d", v.PID), v.Minflt)
+		}
+		b.WriteString("# HELP vxpg_vmm_rss_bytes Resident set size per virtax-vmm process.\n")
+		b.WriteString("# TYPE vxpg_vmm_rss_bytes gauge\n")
+		for _, v := range cow.Vmms {
+			fmt.Fprintf(&b, "vxpg_vmm_rss_bytes{pid=%q} %d\n", fmt.Sprintf("%d", v.PID), v.VmRssKB*1024)
+		}
+
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		_, _ = w.Write([]byte(b.String()))
 	})

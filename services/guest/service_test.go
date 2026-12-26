@@ -227,3 +227,22 @@ func TestPreparedStateTakeAndClear(t *testing.T) {
 		t.Fatalf("expected empty LSN after clearPrepared, got %q", lsn3)
 	}
 }
+
+func TestQuotePGLiteralEscapesQuotes(t *testing.T) {
+	got := quotePGLiteral("a'b''c; DROP TABLE x;--")
+	want := "'a''b''''c; DROP TABLE x;--'"
+	if got != want {
+		t.Fatalf("quotePGLiteral = %s, want %s", got, want)
+	}
+}
+
+func TestParsePrepareCaptureReq(t *testing.T) {
+	empty := parsePrepareCaptureReq("")
+	if empty.Freeze || len(empty.Tables) != 0 || empty.TimeoutSec != 0 {
+		t.Fatalf("unexpected empty parse: %+v", empty)
+	}
+	parsed := parsePrepareCaptureReq(`{"freeze":true,"tables":["public.accounts","d_rows"],"timeoutSec":90}`)
+	if !parsed.Freeze || len(parsed.Tables) != 2 || parsed.Tables[0] != "public.accounts" || parsed.TimeoutSec != 90 {
+		t.Fatalf("unexpected parsed req: %+v", parsed)
+	}
+}

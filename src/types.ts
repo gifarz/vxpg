@@ -17,6 +17,11 @@ export interface BranchRecord {
   name: string;
   machineId: string;
   networkId: string;
+  isolatedNetwork?: boolean;
+  egressAllowed?: boolean;
+  secretStoreId?: string;
+  secretName?: string;
+  workerNode?: string;
   parentBranch: string | null;
   sourcePointId: string | null;
   cpus: number;
@@ -55,7 +60,7 @@ export interface TemplateRecord {
 
 export interface PendingOp {
   id: string;
-  kind: "fork" | "promote" | "rollback";
+  kind: "fork" | "promote" | "rollback" | "move" | "failover";
   startedAt: string;
   branch: string;
   source?: string;
@@ -64,6 +69,7 @@ export interface PendingOp {
   createdMachineIds: string[];
   createdDiskIds: string[];
   createdPointIds: string[];
+  createdNetworkIds?: string[];
 }
 
 export interface ClusterState {
@@ -158,6 +164,8 @@ export interface ProxyEvent {
     | "branch"
     | "rollback"
     | "promote"
+    | "move"
+    | "failover"
     | "shadow-start"
     | "shadow-stop"
     | "shadow-divergence"

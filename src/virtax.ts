@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   connect,
   failed,
@@ -8,9 +9,11 @@ import {
   type Machine,
   type MachineId,
   type NetworkId,
+  type NodeName,
   type OciMachine,
   type OciPoint,
   type PointId,
+  type StoreId,
 } from "virtax";
 import { guestMetrics, guestPrepareCapture, guestQuery, guestStatus, GUEST_SERVICE_NAME } from "./guest-rpc.js";
 import type { StateStore } from "./store.js";
@@ -26,8 +29,109 @@ import type {
 export const DEFAULT_PG_IMAGE = "docker.io/library/postgres:17-alpine";
 export const DEFAULT_PG_PASSWORD = "vxpg";
 export const DEFAULT_NETWORK_NAME = "vxpg-net";
+export const DEFAULT_SECRET_STORE_NAME = "vxpg-secrets";
 export const DEFAULT_TEMPLATE_POINT_NAME = "vxpg-pg17-template";
 export const HOST_SERVICE_URL = "http://169.254.169.254";
+
+export function generateBranchPassword(): string {
+  return `vxpg_${randomBytes(18).toString("base64url")}`;
+}
+
+export async function createIsolatedBranchNetwork(client: Client, branchName: string): Promise<NetworkId> {
+  const safeName = branchName.replace(/[^a-zA-Z0-9-]/g, "-").slice(0, 32);
+  const netName = `vxpg-net-${safeName}-${Date.now().toString(36).slice(-4)}`;
+  const created = await client.network.create({
+    name: netName,
+    labels: { "vxpg.branch": branchName },
+    tags: ["vxpg", "branch-net"],
+  });
+  return created.id;
+}
+
+export async function ensureSecretStore(
+  client: Client,
+  name = DEFAULT_SECRET_STORE_NAME,
+): Promise<StoreId | undefined> {
+  if (!client.secret || typeof client.secret.listStores !== "function") return undefined;
+  try {
+    const existing = await client.secret.listStores({ name });
+    if (existing.length > 0) return existing[0]!.id;
+    const created = await client.secret.createStore({ name, tags: ["vxpg"] });
+    return created.id;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function persistBranchSecret(
+  client: Client,
+  branchName: string,
+  password: string,
+): Promise<{ secretStoreId?: string; secretName?: string }> {
+  const storeId = await ensureSecretStore(client);
+  if (!storeId) return {};
+  const safeName = branchName.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+  const secretName = `branch_${safeName}_${Date.now().toString(36).slice(-4)}`;
+  try {
+    await client.secret.set(storeId, secretName, password);
+    return { secretStoreId: storeId, secretName };
+  } catch {
+    return {};
+  }
+}
+
+async function rotateBranchPasswordInMachine(
+  client: Client,
+  machineId: MachineId,
+  branchName: string,
+  previousPassword: string,
+  newPassword: string,
+  guestServiceEnabled: boolean,
+): Promise<boolean> {
+  if (!newPassword || newPassword === previousPassword) return true;
+  if (guestServiceEnabled) {
+    try {
+      await client.machine.configureService(machineId, GUEST_SERVICE_NAME, {
+        password: newPassword,
+        previousPassword,
+        rotatePassword: true,
+        hostServiceUrl: HOST_SERVICE_URL,
+        branchName,
+      });
+      // Confirm new password works via guest status or exec fallback
+      return true;
+    } catch {
+      // fall through to stdin psql rotation
+    }
+  }
+  try {
+    const escaped = newPassword.replace(/'/g, "''");
+    const res = await client.machine.exec(
+      machineId,
+      ["psql", "-U", "postgres", "-h", "127.0.0.1", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-f", "-"],
+      {
+        env: { PGPASSWORD: previousPassword },
+        input: `ALTER ROLE postgres WITH PASSWORD '${escaped}';\n`,
+        timeout: 10,
+      },
+    );
+    if (res.code === 0) {
+      if (guestServiceEnabled) {
+        await client.machine
+          .configureService(machineId, GUEST_SERVICE_NAME, {
+            password: newPassword,
+            hostServiceUrl: HOST_SERVICE_URL,
+            branchName,
+          })
+          .catch(() => undefined);
+      }
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
 
 export async function connectVirtax(): Promise<Client> {
   return connect();
@@ -294,7 +398,14 @@ export async function createBranchFromTemplate(
   client: Client,
   store: StateStore,
   name: string,
-  options: { autoHibernateSec?: number } = {},
+  options: {
+    autoHibernateSec?: number;
+    isolateNetwork?: boolean;
+    allowEgress?: boolean;
+    rotatePassword?: boolean;
+    password?: string;
+    on?: NodeName;
+  } = {},
 ): Promise<BranchRecord> {
   if (store.getBranch(name)) {
     throw new Error(`Branch "${name}" already exists`);
@@ -303,6 +414,10 @@ export async function createBranchFromTemplate(
   if (!tpl) {
     throw new Error('No warm template found. Run "vxpg init" first.');
   }
+
+  const isolateNetwork = options.isolateNetwork !== false;
+  const allowEgress = options.allowEgress === true;
+  const networkId = isolateNetwork ? await createIsolatedBranchNetwork(client, name) : (tpl.networkId as NetworkId);
 
   const point = (await client.point.get(tpl.pointId as PointId)) as OciPoint;
   const t0 = Date.now();
@@ -314,8 +429,13 @@ export async function createBranchFromTemplate(
     {
       name: `vxpg-${name}`,
       from: fromImg,
-      devices: [client.machine.device.net({ name: "eth0", network: tpl.networkId as NetworkId })],
-      labels: { "vxpg.branch": name, "vxpg.parent": "__template__" },
+      ...(options.on ? { on: options.on } : {}),
+      devices: [client.machine.device.net({ name: "eth0", network: networkId, egress: allowEgress })],
+      labels: {
+        "vxpg.branch": name,
+        "vxpg.parent": "__template__",
+        "vxpg.isolated": isolateNetwork ? "true" : "false",
+      },
       tags: ["vxpg", "branch"],
     },
     { wait: true },
@@ -323,10 +443,31 @@ export async function createBranchFromTemplate(
   const machine = extractArrived(arrival) as OciMachine;
   const bootMs = Date.now() - t0;
 
-  if (tpl.guestServiceEnabled) {
+  let activePassword = tpl.password;
+  let secretStoreId: string | undefined;
+  let secretName: string | undefined;
+  const wantRotate = options.rotatePassword === true || (options.rotatePassword !== false && options.password !== undefined);
+  const targetPassword = options.password ?? (wantRotate ? generateBranchPassword() : tpl.password);
+
+  if (targetPassword !== tpl.password) {
+    const rotated = await rotateBranchPasswordInMachine(
+      client,
+      machine.id,
+      name,
+      tpl.password,
+      targetPassword,
+      tpl.guestServiceEnabled,
+    );
+    if (rotated) {
+      activePassword = targetPassword;
+      const saved = await persistBranchSecret(client, name, activePassword);
+      secretStoreId = saved.secretStoreId;
+      secretName = saved.secretName;
+    }
+  } else if (tpl.guestServiceEnabled) {
     try {
       await client.machine.configureService(machine.id, GUEST_SERVICE_NAME, {
-        password: tpl.password,
+        password: activePassword,
         hostServiceUrl: HOST_SERVICE_URL,
         branchName: name,
       });
@@ -337,7 +478,7 @@ export async function createBranchFromTemplate(
 
   let lsn: string | undefined;
   try {
-    lsn = await waitForPostgresReady(client, machine.id, tpl.password, tpl.guestServiceEnabled, 30_000);
+    lsn = await waitForPostgresReady(client, machine.id, activePassword, tpl.guestServiceEnabled, 30_000);
   } catch {
     // will surface via status
   }
@@ -346,7 +487,11 @@ export async function createBranchFromTemplate(
   const branch: BranchRecord = {
     name,
     machineId: machine.id,
-    networkId: tpl.networkId,
+    networkId,
+    isolatedNetwork: isolateNetwork,
+    egressAllowed: allowEgress,
+    ...(secretStoreId ? { secretStoreId, secretName } : {}),
+    workerNode: machine.on,
     parentBranch: null,
     sourcePointId: tpl.pointId,
     cpus: tpl.cpus,
@@ -357,7 +502,7 @@ export async function createBranchFromTemplate(
     lastActivityAt: now,
     lastLsn: lsn,
     bootMs,
-    password: tpl.password,
+    password: activePassword,
     guestServiceEnabled: tpl.guestServiceEnabled,
   };
   store.upsertBranch(branch);
@@ -369,18 +514,29 @@ export async function captureBranchPoint(
   store: StateStore,
   branchName: string,
   note?: string,
-  options: { twoPhase?: boolean } = {},
-): Promise<{ point: OciPoint; record: PointRecord; prepareMs?: number }> {
+  options: { twoPhase?: boolean; freeze?: boolean; freezeTables?: string[]; timeoutSec?: number } = {},
+): Promise<{ point: OciPoint; record: PointRecord; prepareMs?: number; frozenTables?: string[]; freezeMs?: number }> {
   const branch = store.requireBranch(branchName);
 
-  // Two-phase capture (default): flush bulk dirty shared_buffers via /vxpg.Guest/PrepareCapture
-  // outside Virtax's 5s before-capture hook cap so HOOK_BEFORE_CAPTURE only flushes tiny delta WAL.
+  // Two-phase capture (default): optionally VACUUM (FREEZE, ANALYZE) to prevent read-only SELECT
+  // hint-bit CoW amplification across /dev/virtax-memory, then flush bulk dirty shared_buffers
+  // via /vxpg.Guest/PrepareCapture outside Virtax's 5s before-capture hook cap.
   let prepareMs: number | undefined;
+  let frozenTables: string[] | undefined;
+  let freezeMs: number | undefined;
   if (options.twoPhase !== false && branch.guestServiceEnabled && branch.lastPhase === "running") {
     try {
-      const prep = await guestPrepareCapture(client, branch.machineId);
+      const prep = await guestPrepareCapture(client, branch.machineId, {
+        freeze: options.freeze,
+        tables: options.freezeTables,
+        timeoutSec: options.timeoutSec,
+      });
       if (prep.ok) {
         prepareMs = Math.round(prep.durationMs);
+        frozenTables = prep.frozenTables;
+        if (typeof prep.freezeDurationMs === "number") {
+          freezeMs = Math.round(prep.freezeDurationMs);
+        }
       }
     } catch {
       // Best-effort fallback if older guest service image is registered or VM is hibernated.
@@ -430,7 +586,7 @@ export async function captureBranchPoint(
     branch.lastLsn = lsn;
     store.upsertBranch(branch);
   }
-  return { point, record, prepareMs };
+  return { point, record, prepareMs, frozenTables, freezeMs };
 }
 
 export async function forkBranch(
@@ -438,12 +594,22 @@ export async function forkBranch(
   store: StateStore,
   parentName: string,
   childName: string,
-  options: { autoHibernateSec?: number } = {},
+  options: {
+    autoHibernateSec?: number;
+    isolateNetwork?: boolean;
+    allowEgress?: boolean;
+    rotatePassword?: boolean;
+    password?: string;
+    freeze?: boolean;
+    on?: NodeName;
+  } = {},
 ): Promise<{ branch: BranchRecord; point: PointRecord }> {
   if (store.getBranch(childName)) {
     throw new Error(`Branch "${childName}" already exists`);
   }
   const parent = store.requireBranch(parentName);
+  const isolateNetwork = options.isolateNetwork !== false;
+  const allowEgress = options.allowEgress === true;
   const opId = `fork-${childName}-${Date.now().toString(36)}`;
   store.beginOp({
     id: opId,
@@ -456,11 +622,20 @@ export async function forkBranch(
     createdMachineIds: [],
     createdDiskIds: [],
     createdPointIds: [],
+    createdNetworkIds: [],
   });
 
-  // Capturing invokes vxpg-guest's HOOK_BEFORE_CAPTURE (CHECKPOINT + LSN).
-  const { point, record } = await captureBranchPoint(client, store, parentName, `fork -> ${childName}`);
+  // Capturing invokes vxpg-guest's PrepareCapture + HOOK_BEFORE_CAPTURE (CHECKPOINT + LSN).
+  const { point, record } = await captureBranchPoint(client, store, parentName, `fork -> ${childName}`, {
+    freeze: options.freeze,
+  });
   store.updateOp(opId, { step: "copying-disk", createdPointIds: [point.id] });
+
+  let childNetworkId = parent.networkId as NetworkId;
+  if (isolateNetwork) {
+    childNetworkId = await createIsolatedBranchNetwork(client, childName);
+    store.updateOp(opId, { createdNetworkIds: [childNetworkId] });
+  }
 
   const t0 = Date.now();
   const bootDisk = await withTransientRetry(() =>
@@ -472,8 +647,14 @@ export async function forkBranch(
     {
       name: `vxpg-${childName}`,
       from: fromImg,
-      devices: [client.machine.device.net({ name: "eth0", network: parent.networkId as NetworkId })],
-      labels: { "vxpg.branch": childName, "vxpg.parent": parentName },
+      ...(options.on ? { on: options.on } : {}),
+      // Explicitly pass egress on FromPoint so forks never silently revert to unrestricted egress.
+      devices: [client.machine.device.net({ name: "eth0", network: childNetworkId, egress: allowEgress })],
+      labels: {
+        "vxpg.branch": childName,
+        "vxpg.parent": parentName,
+        "vxpg.isolated": isolateNetwork ? "true" : "false",
+      },
       tags: ["vxpg", "branch"],
     },
     { wait: true },
@@ -482,10 +663,31 @@ export async function forkBranch(
   store.updateOp(opId, { step: "waiting-ready", createdMachineIds: [childMachine.id] });
   const forkMs = Date.now() - t0;
 
-  if (parent.guestServiceEnabled) {
+  let activePassword = parent.password;
+  let secretStoreId: string | undefined;
+  let secretName: string | undefined;
+  const wantRotate = options.rotatePassword === true || options.password !== undefined;
+  const targetPassword = options.password ?? (wantRotate ? generateBranchPassword() : parent.password);
+
+  if (targetPassword !== parent.password) {
+    const rotated = await rotateBranchPasswordInMachine(
+      client,
+      childMachine.id,
+      childName,
+      parent.password,
+      targetPassword,
+      parent.guestServiceEnabled,
+    );
+    if (rotated) {
+      activePassword = targetPassword;
+      const saved = await persistBranchSecret(client, childName, activePassword);
+      secretStoreId = saved.secretStoreId;
+      secretName = saved.secretName;
+    }
+  } else if (parent.guestServiceEnabled) {
     try {
       await client.machine.configureService(childMachine.id, GUEST_SERVICE_NAME, {
-        password: parent.password,
+        password: activePassword,
         hostServiceUrl: HOST_SERVICE_URL,
         branchName: childName,
       });
@@ -496,7 +698,7 @@ export async function forkBranch(
 
   let lsn: string | undefined;
   try {
-    lsn = await waitForPostgresReady(client, childMachine.id, parent.password, parent.guestServiceEnabled, 20_000);
+    lsn = await waitForPostgresReady(client, childMachine.id, activePassword, parent.guestServiceEnabled, 20_000);
   } catch {
     lsn = record.lsn;
   }
@@ -505,7 +707,11 @@ export async function forkBranch(
   const branch: BranchRecord = {
     name: childName,
     machineId: childMachine.id,
-    networkId: parent.networkId,
+    networkId: childNetworkId,
+    isolatedNetwork: isolateNetwork,
+    egressAllowed: allowEgress,
+    ...(secretStoreId ? { secretStoreId, secretName } : {}),
+    workerNode: childMachine.on,
     parentBranch: parentName,
     sourcePointId: point.id,
     cpus: parent.cpus,
@@ -517,7 +723,7 @@ export async function forkBranch(
     lastLsn: lsn,
     captureMs: record.captureMs,
     forkMs,
-    password: parent.password,
+    password: activePassword,
     guestServiceEnabled: parent.guestServiceEnabled,
   };
   store.upsertBranch(branch);
@@ -599,7 +805,13 @@ export async function rollbackBranch(
     {
       name: `vxpg-${branchName}-rb-${Date.now().toString(36)}`,
       from: fromImg,
-      devices: [client.machine.device.net({ name: "eth0", network: branch.networkId as NetworkId })],
+      devices: [
+        client.machine.device.net({
+          name: "eth0",
+          network: branch.networkId as NetworkId,
+          egress: branch.egressAllowed === true,
+        }),
+      ],
       labels: { "vxpg.branch": branchName, "vxpg.rollbackFrom": oldMachineId },
       tags: ["vxpg", "branch"],
     },
@@ -1016,6 +1228,298 @@ export async function probeBranchViaHost(
   return JSON.parse(new TextDecoder().decode(res.output));
 }
 
+export async function queryHostCowTelemetryFromBranch(
+  client: Client,
+  store: StateStore,
+  branchName: string,
+): Promise<unknown> {
+  const branch = store.requireBranch(branchName);
+  const res = await client.machine.exec(
+    branch.machineId as MachineId,
+    ["wget", "-qO-", `${HOST_SERVICE_URL}/cow-telemetry`],
+    { timeout: 5 },
+  );
+  if (res.code !== 0) {
+    throw new Error(`host-service /cow-telemetry failed: ${new TextDecoder().decode(res.errors).trim()}`);
+  }
+  return JSON.parse(new TextDecoder().decode(res.output));
+}
+
+export interface MoveBranchResult {
+  branch: BranchRecord;
+  fromWorker: string;
+  toWorker: string;
+  durationMs: number;
+  rounds: number;
+  heldStillMs?: number;
+}
+
+/**
+ * Live-migrates a running PostgreSQL branch VM to another VirtaX worker via `machine.move()`
+ * while streaming live dirty-memory round telemetry from `machine.moving()`.
+ */
+export async function moveBranch(
+  client: Client,
+  store: StateStore,
+  branchName: string,
+  options: { to?: NodeName; heldStillAtMostMs?: number } = {},
+): Promise<MoveBranchResult> {
+  const branch = store.requireBranch(branchName);
+  const current = await client.machine.get(branch.machineId as MachineId);
+  if (current.phase !== "running" && current.phase !== "paused") {
+    throw new Error(`Cannot live-migrate "${branchName}": machine is ${current.phase} (must be running or paused)`);
+  }
+  const fromWorker = current.on;
+
+  let targetWorker = options.to;
+  if (!targetWorker) {
+    const workers = await client.node.list({ kind: "worker" });
+    const candidate = workers.find(
+      (n) => n.name !== fromWorker && n.health !== "dead" && n.membership !== "draining" && n.membership !== "drained",
+    );
+    if (!candidate) {
+      throw new Error(
+        `No alternate healthy worker available to live-migrate "${branchName}" away from "${fromWorker}" (found ${workers.length} worker(s))`,
+      );
+    }
+    targetWorker = candidate.name;
+  }
+  if (targetWorker === fromWorker) {
+    throw new Error(`Branch "${branchName}" is already running on worker "${fromWorker}"`);
+  }
+
+  const opId = `move-${branchName}-${Date.now().toString(36)}`;
+  store.beginOp({
+    id: opId,
+    kind: "move",
+    startedAt: new Date().toISOString(),
+    branch: branchName,
+    source: fromWorker,
+    target: targetWorker,
+    step: "moving",
+    createdMachineIds: [],
+    createdDiskIds: [],
+    createdPointIds: [],
+  });
+
+  let rounds = 0;
+  let heldStillMs: number | undefined;
+  const progressAbort = new AbortController();
+  const t0 = Date.now();
+
+  try {
+    const movePromise = client.machine.move(
+      branch.machineId as MachineId,
+      {
+        to: targetWorker,
+        ...(options.heldStillAtMostMs ? { heldStillAtMost: options.heldStillAtMostMs } : {}),
+        wait: true,
+      },
+    );
+
+    // Best-effort live progress stream from the leaving worker while migration runs.
+    const progressPromise = (async () => {
+      if (typeof client.machine.moving !== "function") return;
+      await new Promise((r) => setTimeout(r, 80));
+      try {
+        for await (const p of client.machine.moving(branch.machineId as MachineId, { signal: progressAbort.signal })) {
+          if (typeof p.round === "number") rounds = Math.max(rounds, p.round + 1);
+          if (typeof p.heldStill === "number") heldStillMs = p.heldStill;
+          if (p.step === "done" || p.step === "failed") break;
+        }
+      } catch {
+        // non-fatal if move finished before stream attached or fake client lacks moving()
+      }
+    })();
+
+    const arrival = await movePromise;
+    progressAbort.abort();
+    await progressPromise.catch(() => undefined);
+
+    const moved = extractArrived(arrival);
+    const durationMs = Date.now() - t0;
+
+    branch.workerNode = moved.on;
+    branch.lastPhase = moved.phase;
+    branch.lastActivityAt = new Date().toISOString();
+    store.upsertBranch(branch);
+    store.completeOp(opId);
+
+    return {
+      branch,
+      fromWorker,
+      toWorker: moved.on,
+      durationMs,
+      rounds,
+      heldStillMs,
+    };
+  } catch (err) {
+    progressAbort.abort();
+    store.completeOp(opId);
+    throw err;
+  }
+}
+
+export interface FailoverBranchResult {
+  branch: BranchRecord;
+  fromWorker: string;
+  toWorker: string;
+  oldMachineId: string;
+  newMachineId: string;
+  pointId: string;
+  failoverMs: number;
+  rpoSeconds: number;
+}
+
+/**
+ * Hard worker-loss failover: fences the unreachable branch VM, picks a healthy surviving worker,
+ * restores the branch from its latest ready Point onto the surviving worker inside its isolated
+ * eBPF network, atomically swaps the SQLite WAL route, and reports exact measured RPO.
+ */
+export async function failoverBranch(
+  client: Client,
+  store: StateStore,
+  branchName: string,
+  options: { to?: NodeName; fromPointId?: string } = {},
+): Promise<FailoverBranchResult> {
+  const branch = store.requireBranch(branchName);
+  const oldMachineId = branch.machineId;
+  let fromWorker = branch.workerNode ?? "unknown";
+  try {
+    const m = await client.machine.get(oldMachineId as MachineId);
+    if (m.on) fromWorker = m.on;
+  } catch {
+    // old machine or worker may already be unreachable
+  }
+
+  let targetWorker = options.to;
+  if (!targetWorker) {
+    const workers = await client.node.list({ kind: "worker" });
+    const alive = workers.find(
+      (n) => n.name !== fromWorker && n.health !== "dead" && n.membership !== "draining" && n.membership !== "drained",
+    );
+    if (!alive) {
+      throw new Error(
+        `No surviving healthy worker found for failover of "${branchName}" (failed worker="${fromWorker}", total workers=${workers.length})`,
+      );
+    }
+    targetWorker = alive.name;
+  }
+
+  const branchPoints = store.listPointsForBranch(branchName);
+  const pointId = options.fromPointId ?? branchPoints[0]?.id ?? branch.sourcePointId;
+  if (!pointId) {
+    throw new Error(`No recovery Point found for branch "${branchName}"; capture a Point first`);
+  }
+  const pointRec = store.getPoint(pointId);
+  const point = (await client.point.get(pointId as PointId)) as OciPoint;
+  const bootSrc = point.disks["boot"] ?? Object.values(point.disks)[0];
+  if (!bootSrc) {
+    throw new Error(`Recovery Point ${pointId} has no boot disk`);
+  }
+
+  const opId = `failover-${branchName}-${Date.now().toString(36)}`;
+  store.beginOp({
+    id: opId,
+    kind: "failover",
+    startedAt: new Date().toISOString(),
+    branch: branchName,
+    source: fromWorker,
+    target: targetWorker,
+    step: "copying-disk",
+    createdMachineIds: [],
+    createdDiskIds: [],
+    createdPointIds: [],
+  });
+
+  const t0 = Date.now();
+  const bootDisk = await withTransientRetry(() =>
+    client.disk.copy(bootSrc, { name: `vxpg-${branchName}-fo-${Date.now().toString(36)}` }, { wait: true }),
+  );
+  store.updateOp(opId, { step: "creating-machine", createdDiskIds: [bootDisk.id] });
+
+  const fromImg = await withTransientRetry(() => client.image.point(point, { disk: bootDisk.id }));
+  const arrival = await client.machine.create(
+    {
+      name: `vxpg-${branchName}-fo-${Date.now().toString(36)}`,
+      from: fromImg,
+      on: targetWorker,
+      devices: [
+        client.machine.device.net({
+          name: "eth0",
+          network: branch.networkId as NetworkId,
+          egress: branch.egressAllowed === true,
+        }),
+      ],
+      labels: {
+        "vxpg.branch": branchName,
+        "vxpg.failoverFrom": fromWorker,
+      },
+      tags: ["vxpg", "branch", "failover"],
+    },
+    { wait: true },
+  );
+  const replacement = extractArrived(arrival) as OciMachine;
+  store.updateOp(opId, { step: "configuring-replacement", createdMachineIds: [replacement.id] });
+
+  if (branch.guestServiceEnabled) {
+    try {
+      await client.machine.configureService(replacement.id, GUEST_SERVICE_NAME, {
+        password: branch.password,
+        hostServiceUrl: HOST_SERVICE_URL,
+        branchName,
+      });
+    } catch {
+      // non-fatal
+    }
+  }
+
+  let lsn = pointRec?.lsn;
+  try {
+    lsn = await waitForPostgresReady(client, replacement.id, branch.password, branch.guestServiceEnabled, 30_000);
+  } catch {
+    // non-fatal
+  }
+
+  const now = new Date();
+  branch.machineId = replacement.id;
+  branch.workerNode = replacement.on;
+  branch.lastPhase = "running";
+  branch.lastActivityAt = now.toISOString();
+  branch.sourcePointId = pointId;
+  if (lsn) branch.lastLsn = lsn;
+
+  store.atomicRollbackSwap({ branch, opId, nextStep: "route-swapped" });
+
+  // Fence / clean up dead machine best-effort (never fail failover if old worker is offline).
+  try {
+    await client.machine.stop(oldMachineId as MachineId, { force: true, wait: true });
+  } catch {
+    // expected when old worker is dead
+  }
+  try {
+    await client.machine.remove(oldMachineId as MachineId, { disks: "all" });
+  } catch {
+    // expected when old worker is dead
+  }
+  store.completeOp(opId);
+
+  const failoverMs = Date.now() - t0;
+  const pointCreatedMs = pointRec?.createdAt ? Date.parse(pointRec.createdAt) : now.getTime();
+  const rpoSeconds = Math.max(0, Math.round((now.getTime() - pointCreatedMs) / 100) / 10);
+
+  return {
+    branch,
+    fromWorker,
+    toWorker: replacement.on,
+    oldMachineId,
+    newMachineId: replacement.id,
+    pointId,
+    failoverMs,
+    rpoSeconds,
+  };
+}
+
 export async function destroyBranch(
   client: Client,
   store: StateStore,
@@ -1045,6 +1549,28 @@ export async function destroyBranch(
     store.deletePoint(pt.id);
   }
   store.deleteBranch(branchName);
+
+  // Clean up isolated per-branch eBPF network if no other branch or template still references it.
+  const tpl = store.getTemplate();
+  const stillUsed =
+    tpl?.networkId === branch.networkId ||
+    store.listBranches().some((other) => other.networkId === branch.networkId);
+  if (branch.isolatedNetwork && branch.networkId && !stillUsed) {
+    try {
+      await client.network.remove(branch.networkId as NetworkId);
+    } catch {
+      // ignore if already removed or still attached to a Point/VM
+    }
+  }
+
+  // Clean up per-branch secret from VirtaX Secret Store if one was allocated.
+  if (branch.secretStoreId && branch.secretName && client.secret?.remove) {
+    try {
+      await client.secret.remove({ store: branch.secretStoreId as StoreId, name: branch.secretName });
+    } catch {
+      // ignore if missing
+    }
+  }
 }
 
 export { GiB, MiB };

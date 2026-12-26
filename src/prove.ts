@@ -7,6 +7,13 @@ import { promisify } from "node:util";
 import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type OciMachine, type OciPoint } from "virtax";
 import { bisectPoints, type BisectReport, type BisectStep } from "./bisect.js";
 import { GUEST_SERVICE_NAME } from "./guest-rpc.js";
+import {
+  runProofV7Extensions,
+  type CowHintBitABResult,
+  type EbpfIsolationAndSecretsResult,
+  type ExtendedQueryRehydrationResult,
+  type MultiWorkerMoveFailoverResult,
+} from "./prove-v7.js";
 import { collectProvenance } from "./provenance.js";
 import { startProxy } from "./proxy.js";
 import { reconcileCluster } from "./reconcile.js";
@@ -296,6 +303,10 @@ export interface ProofReport {
   liveSigkillRecovery?: LiveSigkillRecoveryResult;
   liveTrafficShadow?: LiveTrafficShadowResult;
   livePointBisect?: LivePointBisectResult;
+  cowHintBitAB?: CowHintBitABResult;
+  ebpfIsolationAndSecrets?: EbpfIsolationAndSecretsResult;
+  extendedQueryRehydration?: ExtendedQueryRehydrationResult;
+  multiWorkerMoveAndFailover?: MultiWorkerMoveFailoverResult;
 }
 
 function median(values: number[]): number {
@@ -995,7 +1006,12 @@ export async function runWorkloadProof(
 
       try {
         const tf0 = Date.now();
-        const forked = await forkBranch(client, store, mainName, forkName, { autoHibernateSec: 0 });
+        // Keep Exp A on the shared network so fork_does_not_pull_upstream proves ALTER SUBSCRIPTION DISABLE
+        // specifically (per-branch eBPF network isolation is proven independently in Experiment J).
+        const forked = await forkBranch(client, store, mainName, forkName, {
+          autoHibernateSec: 0,
+          isolateNetwork: false,
+        });
         const totalForkReadyMs = Date.now() - tf0;
         prepareMs = forked.point.prepareMs;
         captureMs = forked.point.captureMs ?? 0;
@@ -1291,8 +1307,10 @@ export async function runWorkloadProof(
     store.deleteBranch(restoreName);
     await removeMachineSafe(client, restoreVm.id);
     restoreRemoved = true;
-    console.log(`[prove] Experiment B · ${cachePairs} alternating warm-vs-cold shared_buffers pairs...`);
-    await psqlExec(mainDsn, "SELECT count(*), sum(balance), sum(length(payload)) FROM accounts; CHECKPOINT;", 60_000);
+    console.log(`[prove] Experiment B · ${cachePairs} alternating warm-vs-cold shared_buffers pairs (with VACUUM FREEZE pre-capture)...`);
+    await psqlExec(mainDsn, "VACUUM (FREEZE, ANALYZE) accounts;", 120_000);
+    await psqlExec(mainDsn, "SELECT count(*), sum(balance), sum(length(payload)) FROM accounts;", 60_000);
+    await psqlExec(mainDsn, "CHECKPOINT;", 60_000);
     const cachePoint = (await withTransientRetry(() =>
       client.machine.capture(mainVm.id, { name: `prove-cache-${stamp}` }, { wait: true }),
     )) as OciPoint;
@@ -1396,13 +1414,17 @@ export async function runWorkloadProof(
       try {
         await waitForPostgresReady(client, srcVm.id, DEFAULT_PG_PASSWORD, guestEnabled, 120_000);
         const srcDsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${srcName}`;
-        const seedDensitySql = `
-          CREATE TABLE d_rows (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-          INSERT INTO d_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, 80000) g;
-          SELECT count(*), sum(length(payload)) FROM d_rows;
-          CHECKPOINT;
-        `;
-        await psqlExec(srcDsn, seedDensitySql, 120_000);
+        await psqlExec(
+          srcDsn,
+          `CREATE TABLE d_rows (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+           INSERT INTO d_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, 80000) g;`,
+          120_000,
+        );
+        // Freeze hint bits & visibility map before capture (separate statements!) so read-only SELECTs
+        // across all 12 CoW forks do not trigger /dev/virtax-memory hint-bit CoW copy-ups (A/B proven in Exp I).
+        await psqlExec(srcDsn, "VACUUM (FREEZE, ANALYZE) d_rows;", 120_000);
+        await psqlExec(srcDsn, "SELECT count(*), sum(length(payload)) FROM d_rows;", 60_000);
+        await psqlExec(srcDsn, "CHECKPOINT;", 60_000);
         dPoint = (await withTransientRetry(() =>
           client.machine.capture(srcVm.id, { name: `prove-dpt-${stamp}` }, { wait: true }),
         )) as OciPoint;
@@ -2241,6 +2263,18 @@ export async function runWorkloadProof(
       }
     }
 
+    // ─── Proof v7 Extensions: Exp I (CoW Hint-Bit A/B), Exp J (eBPF+Secrets+Auth), Exp K (Parse/Bind), Exp L (Move/Failover) ───
+    const v7 = await runProofV7Extensions({
+      client,
+      store,
+      proxy,
+      baseDiskId,
+      sharedNetId: netId,
+      guestEnabled,
+      stamp,
+      workerMemCmd: opts.workerMemCmd,
+    });
+
     const passedChecks = loadTrials.reduce((acc, t) => acc + t.invariantsPassed, 0);
     const totalChecks = loadTrials.reduce((acc, t) => acc + t.invariantsTotal, 0);
     const totalCommittedTxns = loadTrials.reduce((acc, t) => acc + t.committedTxns, 0);
@@ -2312,6 +2346,10 @@ export async function runWorkloadProof(
       liveSigkillRecovery,
       liveTrafficShadow,
       livePointBisect,
+      cowHintBitAB: v7.cowHintBitAB,
+      ebpfIsolationAndSecrets: v7.ebpfIsolationAndSecrets,
+      extendedQueryRehydration: v7.extendedQueryRehydration,
+      multiWorkerMoveAndFailover: v7.multiWorkerMoveAndFailover,
     };
   } finally {
     await proxy.close().catch(() => undefined);
@@ -2353,6 +2391,34 @@ export function formatProofMarkdown(r: ProofReport): string {
   if (r.livePointBisect) {
     const h = r.livePointBisect;
     lines.push(`- **Automated \`O(log N)\` VirtaX CoW Point bisection:** pinpointed silent corruption at **Point #${h.firstBadIndex}** (\`${h.firstBadPointId}\`) across **${h.totalPoints} Points** in strictly **${h.forksTested} CoW forks** (${h.bisectTotalMs} ms total, **${h.leakedMachines} leaked VMs**)`);
+  }
+  if (r.cowHintBitAB) {
+    const i = r.cowHintBitAB;
+    lines.push(
+      `- **\`virtax_host.ko\` PostgreSQL hint-bit CoW A/B (Exp I):** unfrozen read-only \`SELECT\` dirtied **${i.unfrozen.sharedDirtiedBlocks} blocks** (+${i.unfrozen.privateDirtyDeltaMiB ?? "?"} MiB \`Private_Dirty\`, +${i.unfrozen.minfltDelta} \`minflt\`, ${i.unfrozen.executionMs} ms) → CoW-freeze \`PrepareCapture\` cut it to **${i.frozen.sharedDirtiedBlocks} dirtied blocks** (+${i.frozen.privateDirtyDeltaMiB ?? "?"} MiB \`Private_Dirty\`, **${i.privateDirtyReductionPct ?? "?"}% less CoW dirty RAM**, **${i.speedupRatio}× faster**, **${i.minfltReductionPct}% fewer \`minflt\`**)`,
+    );
+  }
+  if (r.ebpfIsolationAndSecrets) {
+    const j = r.ebpfIsolationAndSecrets;
+    lines.push(
+      `- **Per-branch eBPF isolation + Secret Store rotation + Bearer auth (Exp J):** distinct networks=\`${j.distinctNetworks}\`, cross-branch TCP blocked=\`${j.crossBranchTcpBlocked}\`, internet egress blocked=\`${j.internetEgressBlocked}\`, VirtaX Secret Store=\`${j.secretStoreUsed}\`, cross-branch password rejected=\`${j.crossBranchPasswordRejected}\`, API 401/200/403=\`${j.apiUnauthRejected401}/${j.apiBearerAccepted200}/${j.apiSqlDisabled403}\``,
+    );
+  }
+  if (r.extendedQueryRehydration) {
+    const k = r.extendedQueryRehydration;
+    lines.push(
+      `- **Real PG17 Extended Query \`Parse\`/\`Bind\` + \`SET\` rehydration (Exp K):** named statement \`${k.statementName}\` + \`TimeZone='${k.sessionTimeZone}'\` survived Hibernate→Wake (\`${k.afterHibernateWakeResult}\`) & Promote (\`${k.afterPromoteResult}\`) with **${k.droppedConnections} dropped TLS connections** (\`${k.statementsRehydrated}\` statements + \`${k.setsRehydrated}\` GUCs rehydrated)`,
+    );
+  }
+  if (r.multiWorkerMoveAndFailover) {
+    const l = r.multiWorkerMoveAndFailover;
+    if (l.liveMove && l.workerFailover) {
+      lines.push(
+        `- **2-worker live migration & failover (Exp L):** \`machine.move\` ${l.liveMove.fromWorker}→${l.liveMove.toWorker} in **${l.liveMove.durationMs} ms** (0 drops, named stmt survived=\`${l.liveMove.namedStatementSurvived}\`); failover → ${l.workerFailover.toWorker} in **${l.workerFailover.failoverMs} ms** (RPO ${l.workerFailover.rpoSeconds}s)`,
+      );
+    } else if (l.skippedReason) {
+      lines.push(`- **2-worker live migration & failover (Exp L):** skipped (${l.skippedReason})`);
+    }
   }
   return lines.join("\n");
 }

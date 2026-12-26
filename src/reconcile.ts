@@ -1,9 +1,9 @@
-import type { Client, DiskId, MachineId, PointId } from "virtax";
+import type { Client, DiskId, MachineId, NetworkId, PointId } from "virtax";
 import type { StateStore } from "./store.js";
 import type { PendingOp } from "./types.js";
 
 export interface ReconcileFinding {
-  kind: "orphan-machine" | "orphan-point" | "orphan-disk" | "stale-branch" | "pending-op";
+  kind: "orphan-machine" | "orphan-point" | "orphan-disk" | "orphan-network" | "stale-branch" | "pending-op";
   id: string;
   name?: string;
   detail: string;
@@ -20,6 +20,7 @@ export interface ReconcileReport {
     orphanMachines: number;
     orphanPoints: number;
     orphanDisks: number;
+    orphanNetworks: number;
     staleBranches: number;
     pendingOps: number;
     cleanedCount: number;
@@ -43,9 +44,11 @@ export async function reconcileCluster(
   const pendingOps = store.listPendingOps();
 
   const knownBranchMachineIds = new Set(store.listBranches().map((b) => b.machineId));
+  const knownNetworkIds = new Set(store.listBranches().map((b) => b.networkId).filter(Boolean));
   const knownPointIds = new Set(store.listPoints().map((p) => p.id));
   const knownDiskIds = new Set<string>(store.listPoints().map((p) => p.bootDiskId).filter(Boolean));
   const tpl = store.getTemplate();
+  if (tpl?.networkId) knownNetworkIds.add(tpl.networkId);
   if (tpl?.pointId) knownPointIds.add(tpl.pointId);
   if (tpl?.baseDiskId) knownDiskIds.add(tpl.baseDiskId);
   if (tpl?.pointDiskId) knownDiskIds.add(tpl.pointDiskId);
@@ -169,6 +172,35 @@ export async function reconcileCluster(
     // non-fatal
   }
 
+  // 3c. Scan cluster for orphaned isolated per-branch eBPF networks (vxpg-net-*)
+  try {
+    if (client.network && typeof client.network.list === "function") {
+      const nets = await client.network.list();
+      for (const n of nets) {
+        if (typeof n.name === "string" && n.name.startsWith("vxpg-net-") && !knownNetworkIds.has(n.id)) {
+          const finding: ReconcileFinding = {
+            kind: "orphan-network",
+            id: n.id,
+            name: n.name,
+            detail: `Isolated eBPF network "${n.name}" (${n.id}) is untracked in SQLite WAL state`,
+            cleaned: false,
+          };
+          if (apply) {
+            try {
+              await client.network.remove(n.id as NetworkId);
+              finding.cleaned = true;
+            } catch (err) {
+              finding.error = err instanceof Error ? err.message : String(err);
+            }
+          }
+          findings.push(finding);
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
   // 4. Inspect interrupted pending operations from the local crash-safe journal
   for (const op of pendingOps) {
     const finding: ReconcileFinding = {
@@ -198,6 +230,15 @@ export async function reconcileCluster(
           }
         }
       }
+      for (const nid of op.createdNetworkIds ?? []) {
+        if (!knownNetworkIds.has(nid)) {
+          try {
+            await client.network.remove(nid as NetworkId);
+          } catch {
+            // already removed or still attached
+          }
+        }
+      }
       const shouldPurgeOpPoints =
         (op.kind === "fork" && !store.getBranch(op.branch)) ||
         ((op.kind === "promote" || op.kind === "rollback") && op.step !== "route-swapped");
@@ -221,6 +262,7 @@ export async function reconcileCluster(
     orphanMachines: findings.filter((f) => f.kind === "orphan-machine").length,
     orphanPoints: findings.filter((f) => f.kind === "orphan-point").length,
     orphanDisks: findings.filter((f) => f.kind === "orphan-disk").length,
+    orphanNetworks: findings.filter((f) => f.kind === "orphan-network").length,
     staleBranches: findings.filter((f) => f.kind === "stale-branch").length,
     pendingOps: findings.filter((f) => f.kind === "pending-op").length,
     cleanedCount: findings.filter((f) => f.cleaned).length,
@@ -237,11 +279,11 @@ export async function reconcileCluster(
 
 export function formatReconcileReport(r: ReconcileReport): string {
   if (r.findings.length === 0) {
-    return `[OK] Cluster state is clean (0 orphan machines, 0 orphan points, 0 orphan disks, 0 stale branches, 0 pending ops).`;
+    return `[OK] Cluster state is clean (0 orphan machines, 0 orphan points, 0 orphan disks, 0 orphan networks, 0 stale branches, 0 pending ops).`;
   }
   const lines: string[] = [];
   lines.push(
-    `Reconcile (${r.applied ? "APPLY" : "DRY-RUN"}): ${r.summary.orphanMachines} orphan machine(s), ${r.summary.orphanPoints} orphan point(s), ${r.summary.orphanDisks} orphan disk(s), ${r.summary.staleBranches} stale branch(es), ${r.summary.pendingOps} pending op(s)`,
+    `Reconcile (${r.applied ? "APPLY" : "DRY-RUN"}): ${r.summary.orphanMachines} orphan machine(s), ${r.summary.orphanPoints} orphan point(s), ${r.summary.orphanDisks} orphan disk(s), ${r.summary.orphanNetworks} orphan network(s), ${r.summary.staleBranches} stale branch(es), ${r.summary.pendingOps} pending op(s)`,
   );
   for (const f of r.findings) {
     const tag = f.cleaned ? "[CLEANED]" : f.error ? "[ERROR]  " : "[FOUND]  ";

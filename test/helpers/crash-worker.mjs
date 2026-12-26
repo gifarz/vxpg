@@ -80,6 +80,17 @@ function makeHttpClient() {
         return rpc("/point/remove", { id });
       },
     },
+    network: {
+      async create(opts) {
+        return rpc("/network/create", { name: opts?.name });
+      },
+      async list() {
+        return rpc("/network/list");
+      },
+      async remove(id) {
+        return rpc("/network/remove", { id });
+      },
+    },
   };
 }
 
@@ -166,6 +177,20 @@ async function main() {
       async point(...args) {
         await gate();
         return baseClient.image.point(...args);
+      },
+    },
+    network: {
+      async create(...args) {
+        await gate();
+        return baseClient.network.create(...args);
+      },
+      async list(...args) {
+        await gate();
+        return baseClient.network.list(...args);
+      },
+      async remove(...args) {
+        await gate();
+        return baseClient.network.remove(...args);
       },
     },
   };
