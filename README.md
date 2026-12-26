@@ -2,7 +2,7 @@
 
 # `vxpg`
 
-**Cluster-native, branchable PostgreSQL 17 on stock VirtaX `0.1.21`: `virtax_host.ko` CoW hint-bit optimization (`95.1%` less `Private_Dirty` RAM, `87.4%` 12-branch post-scan RAM savings), per-branch eBPF isolation & Secret Stores, zero-disconnect TLS + Extended Query `Parse`/`Bind` rehydration, wire-level traffic shadowing (`--shadow-gate`), and `O(log N)` Point bisection.**
+**Cluster-native, branchable PostgreSQL 17 on stock VirtaX `0.1.21` — live-proven across all 12 experiments (`Exp A–L`) on a 2-worker NVMe-oF TCP cluster: `virtax_host.ko` CoW hint-bit optimization (`94.9%` less `Private_Dirty` RAM, `88.2%` 12-branch post-scan RAM savings), `298 ms` live cross-worker `machine.move()` + `1,844 ms` failover with `0` dropped Extended Query TLS sessions, per-branch eBPF isolation & Secret Stores, wire-level traffic shadowing (`--shadow-gate`), and `O(log N)` Point bisection.**
 
 `virtax_host.ko` CoW-freeze `PrepareCapture` · Per-branch VirtaX eBPF + Secret Stores · Extended Query `Parse`/`Bind` + `SET` rehydration · Wire-level TLS shadowing & `vxpg migrate` · `O(log N)` CoW Point bisector · Cluster-native `vxpg deploy` · Multi-worker `move`/`failover` · `protoc` Go guest/host services · Crash-atomic SQLite WAL
 
@@ -21,7 +21,7 @@
 [Live Site](https://vxpg.pages.dev) ·
 [Tutorial](https://vxpg.pages.dev/tutorial) ·
 [Architecture](#-architecture) ·
-[11-Exp Proof v7](#-workload-correctness-security--cow-proof-proof-v7--11-live-experiments-on-virtax-0121) ·
+[12-Exp Proof](#-workload-correctness-security--cow-proof-12-live-experiments-on-2-worker-virtax-0121) ·
 [Benchmarks](#-benchmarks) ·
 [Quickstart](#-quickstart) ·
 [CLI Reference](#-cli-reference) ·
@@ -33,10 +33,10 @@
 
 <table>
   <tr>
-    <td align="center" width="25%"><b>95.1% CoW Fix · 87.4% RAM</b><br/><sub><code>virtax_host.ko</code> hint-bit fix: <b>5,715 → 0</b> dirtied blocks (<b>20.3×</b> less <code>Private_Dirty</code>), <b>87.4%</b> 12-branch post-scan RAM, <b>3.66×</b> warm 1st query</sub></td>
-    <td align="center" width="25%"><b>0 Drops · Parse/Bind + Shadow</b><br/><sub>4/4 TLS sessions + PG17 named prepared statements &amp; <code>SET</code> survive Hibernate &amp; Promote (67 ms cancel) + live TLS <code>--shadow-gate</code></sub></td>
-    <td align="center" width="25%"><b>eBPF + Secrets · 4-Fork Bisect</b><br/><sub>Per-branch <code>egress=false</code> networks, Secret Store rotated passwords, Bearer API auth (<code>/api/sql 403</code>) &amp; Point #11/16 bisect in 4 forks</sub></td>
-    <td align="center" width="25%"><b>58 / 58 CI · 11 Live Proofs</b><br/><sub>43 TS · 15 Go tests · <b>76/76</b> load invariants (3.01×) · <b>28 ms</b> <code>PrepareCapture</code> hook · 2/2 live <code>SIGKILL</code> WAL · cluster-native <code>vxpg deploy</code></sub></td>
+    <td align="center" width="25%"><b>94.9% CoW Fix · 88.2% RAM</b><br/><sub><code>virtax_host.ko</code> hint-bit fix: <b>5,715 → 0</b> dirtied blocks (<b>19.6×</b> less <code>Private_Dirty</code>, <b>2.34×</b> scan), <b>88.2%</b> 12-branch post-scan RAM</sub></td>
+    <td align="center" width="25%"><b>2-Worker Live Move · 298 ms</b><br/><sub>Live <code>machine.move()</code> (<code>worker-0→1</code>, <b>298 ms</b>) + failover (<b>1,844 ms</b>, RPO 1.7s) + Hibernate &amp; Promote: <b>0 dropped</b> TLS <code>Parse/Bind</code> sessions</sub></td>
+    <td align="center" width="25%"><b>eBPF + Secrets · 4-Fork Bisect</b><br/><sub>Per-branch <code>egress=false</code> networks, Secret Store rotated passwords, Bearer auth (<code>/api/sql 403</code>), TLS <code>--shadow-gate</code> &amp; #11/16 bisect in 4 forks</sub></td>
+    <td align="center" width="25%"><b>58 / 58 CI · 12 Live Proofs</b><br/><sub>43 TS · 15 Go tests · <b>76/76</b> load invariants (<b>6.08×</b> fork) · <b>36 ms</b> <code>PrepareCapture</code> hook · 2/2 live <code>SIGKILL</code> WAL · cluster-native <code>vxpg deploy</code></sub></td>
   </tr>
 </table>
 
@@ -52,8 +52,8 @@ npm ci && npm run build && npm test && npm run verify:evidence
 Expected output:
 ```text
 Test Files  8 passed (8) | Tests  43 passed (43)   # + 15 Go tests (58/58 total in CI)
-[OK]   docs/bench-results-virtax-0.1.21-l3.json (7 metrics, n>=3, commit=4873acf, sha256=ab6ed584ac29411a)
-[OK]   docs/proof-virtax-0.1.21.json (76/76 invariants, 3.01x median / 1.9x ratio vs pg_dump/restore, 3.66x warm first query, repeat 36.54ms warm vs 30.14ms cold, 85.8% idle / 87.4% post-query RAM saved, PrepareCapture hook 28ms vs 3506ms (125.21x in-hook, e2e 18615ms vs 8813ms), TLS 4/4 survived + CancelRequest 67ms, live SIGKILL 2/2 clean, TLS shadow 64q safe / 10 err + 10 hash blocked, Point bisect #11/16 in 4 forks, CoW freeze 95.1% less Private_Dirty (2.05x), eBPF+Secrets+Auth OK, Parse/Bind+SET (2 rehydrated, 0 drops), sha256=323d1fd517533c31)
+[OK]   docs/bench-results-virtax-0.1.21-l3.json (7 metrics, n>=3, commit=f5272cb, sha256=b3d3f57c8c24db25)
+[OK]   docs/proof-virtax-0.1.21.json (76/76 invariants, 6.08x median / 7.08x ratio vs pg_dump/restore, 2.64x warm first query, repeat 32.78ms warm vs 30.78ms cold, 86.5% idle / 88.2% post-query RAM saved, PrepareCapture hook 36ms vs 3506ms (97.39x in-hook, e2e 15581ms vs 5392ms), TLS 4/4 survived + CancelRequest 61ms, live SIGKILL 2/2 clean, TLS shadow 64q safe / 10 err + 10 hash blocked, Point bisect #11/16 in 4 forks, CoW freeze 94.9% less Private_Dirty (2.34x), eBPF+Secrets+Auth OK, Parse/Bind+SET (2 rehydrated, 0 drops), 2-worker move 298ms + failover 1844ms (0 drops), sha256=948884d981b5000b)
 [OK]   mirror site/bench-results.json === docs/bench-results-virtax-0.1.21-l3.json (byte-for-byte)
 [OK]   mirror site/proof-results.json === docs/proof-virtax-0.1.21.json (byte-for-byte)
 Evidence verification PASSED.
@@ -69,18 +69,18 @@ Profiling `/dev/virtax-memory` directly on the worker via `/proc/<vmm_pid>/smaps
 
 1. VirtaX maps guest RAM as 4 KiB CoW pages over `/dev/virtax-memory` (`AnonHugePages: 0`).
 2. When rows are loaded without freezing visibility metadata, PostgreSQL leaves tuple visibility hint bits (`HEAP_XMIN_COMMITTED`) unset.
-3. On every CoW fork, even a **read-only `SELECT`** lazily sets hint bits directly inside `shared_buffers`, dirtying **100% of scanned heap pages (`5,715 / 5,715`)** and forcing `virtax_host.ko` to copy-up **`+49.82 MiB` of `Private_Dirty` RAM per fork** (`+25,631` `minflt`)!
+3. On every CoW fork, even a **read-only `SELECT`** lazily sets hint bits directly inside `shared_buffers`, dirtying **100% of scanned heap pages (`5,715 / 5,715`)** and forcing `virtax_host.ko` to copy-up **`+49.89 MiB` of `Private_Dirty` RAM per fork** (`+25,664` `minflt`)!
 
 **The fix:** We added CoW-freeze support (`freeze: true` → `VACUUM (FREEZE, ANALYZE)`) directly inside `vxpg-guest`'s `/vxpg.Guest/PrepareCapture` RPC (exposed via `vxpg capture --freeze` and `vxpg branch --freeze`), plus live worker CoW telemetry in `vxpg-host` (`/cow-telemetry` + Prometheus `vxpg_worker_mem_used_bytes`, `vxpg_vmm_count`, `vxpg_vmm_minflt_total`, `vxpg_vmm_rss_bytes`):
 
-| Measurement (VirtaX `0.1.21`, Live Exp I / C / B) | Unfrozen CoW Fork | CoW-Freeze `PrepareCapture` | Improvement |
+| Measurement (2-Worker VirtaX `0.1.21`, Live Exp I / C / B) | Unfrozen CoW Fork | CoW-Freeze `PrepareCapture` | Improvement |
 |---|---:|---:|---:|
 | Read-only `SELECT` Shared Dirtied Blocks (80k rows, Exp I) | `5,715` blocks | **`0` blocks** | **100% eliminated** |
-| VMM `Private_Dirty` CoW copy-up delta per fork (Exp I) | `+49.82 MiB` | **`+2.45 MiB`** | **95.1% / 20.3× less CoW RAM** |
-| VMM minor page faults (`minflt`, Exp I) | `+25,631` | **`+13,354`** | **47.9% fewer faults** |
-| Read-only `SELECT` execution latency (Exp I) | `4,254.89 ms` | **`2,072.16 ms`** | **2.05× faster** |
-| 12-branch **post-identical-scan** worker RAM savings (Exp C) | `42.5%` (`+1,390 MiB`) | **`87.4%` (`+335.7 MiB` = `27.98 MiB/br`)** | **4.1× lower post-scan RAM** |
-| Warm vs Cold repeat-query latency (Exp B) | `62.69 ms` vs `31.44 ms` | **`36.54 ms` vs `30.14 ms`** | **2× regression eliminated** |
+| VMM `Private_Dirty` CoW copy-up delta per fork (Exp I) | `+49.89 MiB` | **`+2.55 MiB`** | **94.9% / 19.6× less CoW RAM** |
+| VMM minor page faults (`minflt`, Exp I) | `+25,664` | **`+13,450`** | **47.6% fewer faults** |
+| Read-only `SELECT` execution latency (Exp I) | `4,471.09 ms` | **`1,909.17 ms`** | **2.34× faster** |
+| 12-branch **post-identical-scan** worker RAM savings (Exp C) | `42.5%` (`+1,390 MiB`) | **`88.2%` (`+282.44 MiB` = `23.54 MiB/br`)** | **4.9× lower post-scan RAM** |
+| Warm vs Cold repeat-query latency (Exp B) | `62.69 ms` vs `31.44 ms` | **`32.78 ms` vs `30.78 ms`** | **2× regression eliminated** |
 
 ---
 
@@ -90,14 +90,15 @@ Instead of wrapping plain VMs, `vxpg` exercises VirtaX's full native surface —
 
 | System Layer | How `vxpg` Solves It |
 |---|---|
-| **`virtax_host.ko` CoW-Freeze & Live Telemetry (`services/guest`, `services/host/cow.go`)** | Eliminates read-only PostgreSQL hint-bit CoW copy-ups (`5,715 → 0` dirtied blocks, `95.1%` less `Private_Dirty`, `87.4%` 12-branch post-scan RAM savings) via `PrepareCapture({ freeze: true })`, while `vxpg-host` exposes live `/cow-telemetry` and Prometheus metrics from `/proc/meminfo`, `/proc/vmstat`, and per-VMM `/proc/<pid>/{comm,stat,status}`. |
+| **`virtax_host.ko` CoW-Freeze & Live Telemetry (`services/guest`, `services/host/cow.go`)** | Eliminates read-only PostgreSQL hint-bit CoW copy-ups (`5,715 → 0` dirtied blocks, `94.9%` less `Private_Dirty`, `88.2%` 12-branch post-scan RAM savings) via `PrepareCapture({ freeze: true })`, while `vxpg-host` exposes live `/cow-telemetry` and Prometheus metrics from `/proc/meminfo`, `/proc/vmstat`, and per-VMM `/proc/<pid>/{comm,stat,status}`. |
+| **2-Worker Live Migration (`machine.move`) & Cross-Worker Failover (`src/virtax.ts`, `src/proxy.ts`)** | Live-proven on a real **2-worker NVMe-oF TCP VirtaX `0.1.21` cluster (`worker-0` ↔ `worker-1`)**: `vxpg move` streams dirty-memory rounds via `machine.moving()` and migrates running Postgres in **`298 ms` (`rounds=2`)**, and `vxpg failover` reconstructs on the surviving worker from a pinned Point in **`1,844 ms` (`RPO 1.7 s`)** — keeping open TLS Extended Query `Parse`/`Bind` sessions alive with **`0` drops** (Exp L). |
 | **Per-Branch VirtaX eBPF Isolation, Secret Stores & API Lockdown (`src/virtax.ts`, `src/proxy.ts`)** | Every branch boots on its own isolated VirtaX eBPF network with `egress: false` repeated on every `FromPoint` (verified live in Exp J: lateral branch TCP & internet egress blocked while `127.0.0.1:5432` positive control succeeds). Supports per-branch password rotation stored in VirtaX Secret Stores (`client.secret`), Bearer API auth (`--api-token` / `VXPG_API_TOKEN`, `401`/`200`), and `/api/sql` disabled by default (`403` unless `--enable-sql-console`). |
-| **Extended Query `Parse`/`Bind` + `SET` Rehydration & Multiplexed TLS Proxy (`src/proxy.ts`, `src/pg-backend.ts`, `src/pg-scram.ts`)** | Terminates real **TLS (`SSLRequest → 'S'`)** + **RFC 7677 SCRAM-SHA-256**, forwards PostgreSQL **`CancelRequest (80877102)`** (`67 ms` live), parks idle sessions at `ReadyForQuery('I')`, runs `DISCARD ALL` across client reuse, and tracks/rehydrates named **Extended Query `Parse`/`Bind`/`Close` prepared statements and session `SET` GUCs** across both **Hibernate→Wake** and **zero-DSN Promote** (`0` dropped sessions in Exp E & K). |
+| **Extended Query `Parse`/`Bind` + `SET` Rehydration & Multiplexed TLS Proxy (`src/proxy.ts`, `src/pg-backend.ts`, `src/pg-scram.ts`)** | Terminates real **TLS (`SSLRequest → 'S'`)** + **RFC 7677 SCRAM-SHA-256**, forwards PostgreSQL **`CancelRequest (80877102)`** (`61 ms` live), parks idle sessions at `ReadyForQuery('I')`, runs `DISCARD ALL` across client reuse, and tracks/rehydrates named **Extended Query `Parse`/`Bind`/`Close` prepared statements and session `SET` GUCs** across **Hibernate→Wake, Live Move, Failover, and zero-DSN Promote** (`0` dropped sessions in Exp E, K & L). |
 | **Wire-Level TLS+SCRAM Traffic Shadowing, `--shadow-gate` & `vxpg migrate` (`src/shadow.ts`, `src/migrate.ts`)** | Tees decrypted Simple & Extended Query transactions at `ReadyForQuery('I')` onto a live CoW fork via a zero-stall bounded queue, compares **SQLSTATE errors**, streaming **`DataRow` SHA-256** checksums, and **p50/p95 latency ratios**, and gates `vxpg promote --shadow-gate` and `vxpg migrate` (including `lock_timeout` / `ACCESS EXCLUSIVE` guards). |
-| **Automated `O(log N)` VirtaX CoW Point Bisector (`src/bisect.ts`)** | `vxpg bisect <branch> --check "<SQL>"` runs `git bisect`-style binary search directly over chronological VirtaX CoW Points, booting ephemeral CoW microVMs (`⌈log₂(N-1)⌉` forks), checking SQL invariants or latency SLAs (`--max-ms`), and cleaning up every VM + disk in `finally` (`#11/16` isolated in `4` forks, `0` leaks). |
-| **LSN-Aware Two-Phase Pre-Checkpoint (`/vxpg.Guest/PrepareCapture`)** | Flushes bulk dirty buffers *outside* VirtaX's 5 s `before-capture` hook cap and records `(preparedLSN, preparedAt)`; `HOOK_BEFORE_CAPTURE` checks `pg_wal_lsn_diff` and skips redundant second flushes when `walDelta == 0`. Cuts median in-hook time from `3,506 ms` (aborted) → **`28 ms`** (**`125.2×` / `99.2%` lower**, `3/3` < 200 ms; honest end-to-end trade-off: `18.6 s` vs `8.8 s` so heavy `CHECKPOINT`s finish cleanly). |
-| **Cluster-Native `vxpg deploy` & Multi-Worker `move`/`failover` (`src/deploy.ts`, `Dockerfile.controlplane`)** | Deploys `vxpg` itself as a VirtaX microVM (`ghcr.io/gifarz/vxpg/controlplane:5b819f2`) with a detached VirtaX WAL `Disk` mounted at `/var/lib/vxpg`, VirtaX Secret Store `SecretRef` env vars, Bearer auth, and optional Ingress `--wakes` (live-verified on VirtaX `0.1.21`). Also implements `vxpg move` (`machine.move()` + `moving()` stream) and `vxpg failover` with drain-gated TLS continuity. |
-| **Official `protoc` Go Services & Crash-Atomic SQLite WAL (`proto/`, `src/store.ts`, `src/reconcile.ts`)** | Zero hand-rolled protobuf wire bytes (`initpb`, `hostedpb`, `vxpgpb`). Post-fork `forkAudit` repairs cloned RAM identity via `Hosted/WhoIs`, terminates stale backends, drops replication slots, disables logical subscriptions, and stamps `_vxpg_lineage`. All routes and `pending_ops` persist in `node:sqlite` WAL (`synchronous=FULL`), cleaning orphaned **Machines, Disks, Points, and Networks** (live OS `SIGKILL` Exp F: `2/2` clean, `0` leaks). |
+| **Automated `O(log N)` VirtaX CoW Point Bisector (`src/bisect.ts`)** | `vxpg bisect <branch> --check "<SQL>"` runs `git bisect`-style binary search directly over chronological VirtaX CoW Points, booting ephemeral CoW microVMs (`⌈log₂(N-1)⌉` forks), checking SQL invariants or latency SLAs (`--max-ms`), and cleaning up every VM + disk in `finally` (`#11/16` isolated in `4` forks, `7,928 ms`, `0` leaks). |
+| **LSN-Aware Two-Phase Pre-Checkpoint (`/vxpg.Guest/PrepareCapture`)** | Flushes bulk dirty buffers *outside* VirtaX's 5 s `before-capture` hook cap and records `(preparedLSN, preparedAt)`; `HOOK_BEFORE_CAPTURE` checks `pg_wal_lsn_diff` and skips redundant second flushes when `walDelta == 0`. Cuts median in-hook time from `3,506 ms` (aborted) → **`36 ms`** (**`97.39×` / `99.0%` lower**, `3/3` < 50 ms; honest end-to-end trade-off: `15.6 s` vs `5.4 s` so heavy `CHECKPOINT`s finish cleanly). |
+| **Cluster-Native `vxpg deploy` (`src/deploy.ts`, `Dockerfile.controlplane`)** | Deploys `vxpg` itself as a VirtaX microVM (`ghcr.io/gifarz/vxpg/controlplane:5b819f2`) with a detached VirtaX WAL `Disk` mounted at `/var/lib/vxpg`, VirtaX Secret Store `SecretRef` env vars, Bearer auth, and optional Ingress `--wakes` (live-verified on VirtaX `0.1.21`). |
+| **Official `protoc` Go Services & Crash-Atomic SQLite WAL (`proto/`, `src/store.ts`, `src/reconcile.ts`)** | Zero hand-rolled protobuf wire bytes (`initpb`, `hostedpb`, `vxpgpb`). Post-fork `forkAudit` repairs cloned RAM identity via `Hosted/WhoIs`, terminates stale backends, drops replication slots, disables logical subscriptions, and stamps `_vxpg_lineage`. All routes and `pending_ops` persist in `node:sqlite` WAL (`synchronous=FULL`), cleaning orphaned **Machines, Disks, Points, and Networks** (live OS `SIGKILL` Exp F: `2/2` clean, `61 ms` & `479 ms`, `0` leaks). |
 
 ---
 
@@ -118,9 +119,9 @@ flowchart LR
 
 ---
 
-## 🧪 Workload, Correctness, Security & CoW Proof (Proof v7 — 11 Live Experiments on VirtaX `0.1.21`)
+## 🧪 Workload, Correctness, Security & CoW Proof (12 Live Experiments on 2-Worker VirtaX `0.1.21`)
 
-Measured with **`vxpg prove`** on **VirtaX `0.1.21`** (build `8c7846ee18fee6db`, rules `10`, runtime-recorded commit `4873acf`, live-queried pinned GHCR services `5b819f2`) inside **L3 nested KVM** (`6 vCPU / 22 GiB` QEMU/KVM Ubuntu 24.04 guest on an `8 vCPU / 32 GiB` boxd machine).  
+Measured with **`vxpg prove`** on a **2-worker VirtaX `0.1.21` cluster** (build `8c7846ee18fee6db`, rules `10`, runtime-recorded commit `f5272cb`, live-queried pinned GHCR services `5b819f2`) backed by a **real Linux kernel NVMe-oF TCP shared storage target (`nvmet-tcp`)** inside **L3 nested KVM** (`worker-0` `5 vCPU / 15 GiB` + `worker-1` `3 vCPU / 10 GiB` Ubuntu 24.04.5 HWE `6.17` guests on an `8 vCPU / 32 GiB` boxd machine).  
 Raw unedited artifact emitted directly by `vxpg prove` at [`docs/proof-virtax-0.1.21.json`](docs/proof-virtax-0.1.21.json) — see [`docs/REPRODUCE.md`](docs/REPRODUCE.md) for exact commands, or verify offline:
 
 ```bash
@@ -129,61 +130,67 @@ npm run verify:evidence
 
 | Experiment | Metric | Result | Notes |
 |---|---|---:|---|
-| **I. `virtax_host.ko` Hint-Bit CoW A/B** (`80,000` rows, `384 MiB` VM, read-only `SELECT`) | Dirtied blocks & `Private_Dirty` CoW RAM | **5,715 → 0 blocks · 95.1% less RAM** | Unfrozen read-only scan dirtied `5,715` blocks (`+49.82 MiB` `Private_Dirty`, `+25,631` `minflt`, `4,254.89 ms`); CoW-freeze `PrepareCapture` dropped to **`0` dirtied blocks**, **`+2.45 MiB` `Private_Dirty` (`20.3×` less)**, **`-47.9%` `minflt`**, **`2.05×` faster** (`2,072.16 ms`), plus live `vxpg-host /cow-telemetry` (`3` VMMs, `52,330` `minflt`) |
-| **C. CoW RAM Density** (**12 running branches**, `384 MiB` each, **symmetric scan 12/12 both sides**, with `VACUUM FREEZE`) | Idle & post-identical-scan worker RAM delta | **85.8% idle · 87.4% post-scan saved** | Idle: `+303.86` vs `+2,135.54 MiB` (`25.32` vs `177.96 MiB/br`). After all `12/12` branches on both groups ran `SELECT count(*), sum(length(payload)) FROM d_rows;`: **`+335.70` vs `+2,674.48 MiB` (`27.98` vs `222.87 MiB/br` — up from `42.5%` before the hint-bit fix!)** |
-| **B. Warm `shared_buffers`** (6 alternating pairs, 5,000-key lookup, with `VACUUM FREEZE`) | First query, disk reads & repeats | **3.66× faster · 0 reads · repeats fixed** | First query: `1,889.12 ms` (`0` reads, `20,000` hits) vs `6,854.86 ms` (`6,235` reads) — **3.66× median / 3.63× ratio** (`3.23×–4.29×`). Repeat-query regression eliminated (`36.54 ms` warm vs `30.14 ms` cold; honest note: cold stays ~6 ms faster, `3.66×` is **first-query only**) |
-| **A. Live Under-Load Fork** (`212.7 MiB`, 450k accounts, **8 persistent pooled writers**, live logical publisher VM, 4 trials) | Invariants, writer stalls & fork vs `pg_dump` | **76 / 76 PASS · 3.01× faster** | `1,173` committed txns, **`0` failed**, max writer gap **`2,483 ms`** (down from `8,986 ms`), all 4 trials beat `pg_dump -Fc`/`pg_restore -j 2`: `15,296 ms` vs `29,117 ms` (**3.01× median / 1.90× ratio**, range `1.35×–3.77×`; Trial 4 forked in `7,089 ms` with `676 ms` capture); proves `terminatedBackends >= 1`, `droppedReplicationSlots: 1`, `disabledSubscriptions: 1`, & uncommitted parent txn lock-free isolation every trial |
-| **D. LSN-Aware Two-Phase `PrepareCapture` A/B** (**150,000 dirty rows**, 3 alternating pairs) | `HOOK_BEFORE_CAPTURE` vs honest end-to-end | **28 ms vs 3,506 ms in-hook (125.2×)** | **Timeout fix, not a free speedup:** single-phase aborted at 3.5 s cap all 3 pairs (`3,503–3,520 ms`); two-phase flushed outside cap and cut in-hook time to **`28 ms` median** (`196.3`, `19.8`, `28.4 ms`, **`99.2%` lower**, `3/3` < 200 ms) at honest end-to-end median `18,615 ms` vs `8,813 ms` |
-| **E. Multiplexed TLS Continuity + `CancelRequest`** (**4 persistent `sslmode=require` sessions**) | Hibernate→Wake, Promote & Ctrl+C cancel | **4 / 4 survived · 0 drops · 67 ms cancel** | All 4 open TLS + SCRAM-SHA-256 sessions survived Hibernate (`39.0 s`, `hibernated`) → Wake (`6.0 s`) AND Promote (`6,356 ms`, `mch_6fdf… → mch_8bde…`, `124 ms` next query) with **`0` drops** + **`67 ms`** `CancelRequest (80877102)` |
-| **K. Real PG17 Extended Query `Parse`/`Bind` + `SET` Rehydration** (`sslmode=require`) | Named prepared stmt & GUC across transitions | **2+2 rehydrated · 0 drops** | Client defined named statement `vxpg_live_stmt` + `SET TimeZone = 'Asia/Jakarta'` (`3\|Asia/Jakarta`), survived **Hibernate→Wake** (`3\|Asia/Jakarta`) AND **Promote** (`mch_80a2… → mch_ee6f…`, `5\|Asia/Jakarta`) with **`0` drops** |
-| **J. Per-Branch VirtaX eBPF Isolation, Secret Stores & API Auth** | Network firewall, rotated passwords & API | **All 13 assertions PASS** | Distinct isolated networks (`net_fef24e08` / `net_84f41fa1`), `egress: false` on both, positive `127.0.0.1:5432` probe control PASS, cross-branch TCP & internet egress **blocked**, Secret Store rotated passwords (cross-branch rejected, own accepted), API Bearer **`401` / `200`**, `/api/sql` **`403`** |
-| **F. Live-Cluster OS `SIGKILL` Recovery** (real `kill -9` on live VirtaX `0.1.21`, 2 crash points) | SQLite WAL integrity & cluster cleanup | **2 / 2 clean · 0 leaks** | Hard-killed real `forkBranch` after `disk.copy` (`114 ms` reconcile) and after `machine.create` (`348 ms` reconcile): `PRAGMA integrity_check = ok`, `journal_mode = wal`, orphaned machine/disk/point verified deleted on live cluster |
-| **G. Live TLS+SCRAM Wire Traffic Shadowing & `--shadow-gate`** (**4 concurrent `sslmode=require` clients**) | Safe replay & broken migration blocking | **64q safe (0 div) · bad BLOCKED** | Safe indexed candidate: `64` decrypted TLS queries replayed (`0` error/checksum div, shadow p95 `22.50 ms` vs primary `68.80 ms`, gate PASS). Broken candidate: caught **`10` `SQLSTATE 42703`** + **`10` `DataRow` SHA-256** div, **`--shadow-gate` blocked promote**, primary untouched |
-| **H. Automated `O(log N)` CoW Point Bisection** (**16 VirtaX Points**, corruption at `#11`) | Exact culprit isolation & cleanup | **Point `#11` in 4 forks · 0 leaks** | Tested indices `7 (GOOD) → 11 (BAD) → 9 (GOOD) → 10 (GOOD)` in strictly **`4` CoW forks** (`1.57–2.05 s` each, **`8,542 ms` total**), pinpointing `pnt_fb4cc257855ab4989134` with **`0` leaked VMs** |
-| **L. Multi-Worker `move` & `failover`** *(code + unit-tested; live auto-runs on ≥2 workers)* | Live worker migration & failover | **Unit-tested · skipped on 1-worker L3** | `vxpg move` (`machine.move()` + `moving()` stream) & `vxpg failover` verified in `test/proxy.test.ts`; gracefully skipped on single-worker `tame-lark` (`workerCount: 1`) |
+| **I. `virtax_host.ko` Hint-Bit CoW A/B** (`80,000` rows, `384 MiB` VM, read-only `SELECT`) | Dirtied blocks & `Private_Dirty` CoW RAM | **5,715 → 0 blocks · 94.9% less RAM** | Unfrozen read-only scan dirtied `5,715` blocks (`+49.89 MiB` `Private_Dirty`, `+25,664` `minflt`, `4,471.09 ms`); CoW-freeze `PrepareCapture` dropped to **`0` dirtied blocks**, **`+2.55 MiB` `Private_Dirty` (`19.6×` less)**, **`-47.6%` `minflt`**, **`2.34×` faster** (`1,909.17 ms`), plus live `vxpg-host /cow-telemetry` (`3` VMMs, `52,416` `minflt`) |
+| **L. 2-Worker Live Migration (`machine.move`) & Failover** (`worker-0` ↔ `worker-1`, real NVMe-oF TCP, open TLS `Parse`/`Bind`) | Live move, failover & session continuity | **298 ms move · 1,844 ms failover · 0 drops** | **`machine.move()`** migrated running PG17 `worker-0 → worker-1` in **`298 ms` (`rounds=2`)** with `0` dropped TLS sessions (`mw_stmt` survived); **`failover`** reconstructed `worker-1 → worker-0` (`mch_b8ab… → mch_b9f0…`) from pinned Point `pnt_4ae85f…` in **`1,844 ms` (`RPO 1.7 s`)** with **`0` drops** and `mw_stmt` returning `"3"` |
+| **C. CoW RAM Density** (**12 running branches**, `384 MiB` each, **symmetric scan 12/12 both sides**, with `VACUUM FREEZE`) | Idle & post-identical-scan worker RAM delta | **86.5% idle · 88.2% post-scan saved** | Idle: `+269.91` vs `+2,002.00 MiB` (`22.49` vs `166.83 MiB/br`). After all `12/12` branches on both groups ran `SELECT count(*), sum(length(payload)) FROM d_rows;`: **`+282.44` vs `+2,402.85 MiB` (`23.54` vs `200.24 MiB/br` — up from `42.5%` before the hint-bit fix!)** |
+| **B. Warm `shared_buffers`** (6 alternating pairs, 5,000-key lookup, with `VACUUM FREEZE`) | First query, disk reads & repeats | **2.64× faster · 0 reads · repeats converged** | First query: `2,426.75 ms` (`0` reads, `20,000` hits) vs `6,191.32 ms` (`6,234` reads) — **2.64× median / 2.55× ratio** (`2.42×–3.32×`). Repeat-query regression eliminated (`32.78 ms` warm vs `30.78 ms` cold; honest note: `2.64×` is **first-query only**) |
+| **A. Live Under-Load Fork** (`212.7 MiB`, 450k accounts, **8 persistent pooled writers**, live logical publisher VM, 4 trials) | Invariants, writer stalls & fork vs `pg_dump` | **76 / 76 PASS · 6.08× faster** | `1,061` committed txns, **`0` failed**, max writer gap **`2,520 ms`**, all 4 trials beat `pg_dump -Fc`/`pg_restore -j 2`: **`9,949 ms`** vs `70,426 ms` (**6.08× median / 7.08× ratio**, range `2.10×–11.49×`; trials 1 & 4 forked in `9.19–9.22 s`); proves `terminatedBackends >= 1`, `droppedReplicationSlots: 1`, `disabledSubscriptions: 1`, & uncommitted parent txn lock-free isolation every trial |
+| **D. LSN-Aware Two-Phase `PrepareCapture` A/B** (**150,000 dirty rows**, 3 alternating pairs) | `HOOK_BEFORE_CAPTURE` vs honest end-to-end | **36 ms vs 3,506 ms in-hook (97.4×)** | **Timeout fix, not a free speedup:** single-phase aborted at 3.5 s cap all 3 pairs (`3,502–3,514 ms`); two-phase flushed outside cap and cut in-hook time to **`36 ms` median** (`42.8`, `29.4`, `36.1 ms`, **`99.0%` lower**, `3/3` < 50 ms) at honest end-to-end median `15,581 ms` vs `5,392 ms` |
+| **E. Multiplexed TLS Continuity + `CancelRequest`** (**4 persistent `sslmode=require` sessions**) | Hibernate→Wake, Promote & Ctrl+C cancel | **4 / 4 survived · 0 drops · 61 ms cancel** | All 4 open TLS + SCRAM-SHA-256 sessions survived Hibernate (**`4,930 ms`**, `hibernated`) → Wake (`2,107 ms`) AND Promote (`6,496 ms`, `mch_5056… → mch_5d0b…`, `263 ms` next query) with **`0` drops** + **`61 ms`** `CancelRequest (80877102)` |
+| **K. Real PG17 Extended Query `Parse`/`Bind` + `SET` Rehydration** (`sslmode=require`) | Named prepared stmt & GUC across transitions | **2+2 rehydrated · 0 drops** | Client defined named statement `vxpg_live_stmt` + `SET TimeZone = 'Asia/Jakarta'` (`3\|Asia/Jakarta`), survived **Hibernate→Wake** (`3\|Asia/Jakarta`) AND **Promote** (`mch_80a0… → mch_4daa…`, `5\|Asia/Jakarta`) with **`0` drops** |
+| **J. Per-Branch VirtaX eBPF Isolation, Secret Stores & API Auth** | Network firewall, rotated passwords & API | **All 13 assertions PASS** | Distinct isolated networks (`net_ddc36d7f` / `net_c1ac97a0`), `egress: false` on both, positive `127.0.0.1:5432` probe control PASS, cross-branch TCP & internet egress **blocked**, Secret Store rotated passwords (cross-branch rejected, own accepted), API Bearer **`401` / `200`**, `/api/sql` **`403`** |
+| **F. Live-Cluster OS `SIGKILL` Recovery** (real `kill -9` on live VirtaX `0.1.21`, 2 crash points) | SQLite WAL integrity & cluster cleanup | **2 / 2 clean · 0 leaks** | Hard-killed real `forkBranch` after `disk.copy` (`61 ms` reconcile) and after `machine.create` (`479 ms` reconcile): `PRAGMA integrity_check = ok`, `journal_mode = wal`, orphaned machine/disk/point verified deleted on live cluster |
+| **G. Live TLS+SCRAM Wire Traffic Shadowing & `--shadow-gate`** (**4 concurrent `sslmode=require` clients**) | Safe replay & broken migration blocking | **64q safe (0 div) · bad BLOCKED** | Safe indexed candidate: `64` decrypted TLS queries replayed (`0` error/checksum div, shadow p95 `15.80 ms` vs primary `93.78 ms`, gate PASS). Broken candidate: caught **`10` `SQLSTATE 42703`** + **`10` `DataRow` SHA-256** div, **`--shadow-gate` blocked promote**, primary untouched |
+| **H. Automated `O(log N)` CoW Point Bisection** (**16 VirtaX Points**, corruption at `#11`) | Exact culprit isolation & cleanup | **Point `#11` in 4 forks · 0 leaks** | Tested indices `7 (GOOD) → 11 (BAD) → 9 (GOOD) → 10 (GOOD)` in strictly **`4` CoW forks** (`1.56–1.91 s` each, **`7,928 ms` total**), pinpointing `pnt_64582d2f61a4fdb09f07` with **`0` leaked VMs** |
 
 ---
 
 ## ⚡ Benchmarks
 
-Measured with `vxpg bench --runs 3` (`n=3` on every metric) on **VirtaX `0.1.21`** (build `8c7846ee18fee6db`, rules `10`, runtime-recorded commit `4873acf`, pinned GHCR tag `5b819f2`), `docker.io/library/postgres:17-alpine` (1 vCPU, 512 MiB RAM).  
-Raw unedited output committed at [`docs/bench-results-virtax-0.1.21-l3.json`](docs/bench-results-virtax-0.1.21-l3.json) (same commit & cluster build as Proof v7 above).
+Measured with `vxpg bench --runs 3` (`n=3` on every metric) on our **2-worker NVMe-oF TCP VirtaX `0.1.21` cluster** (build `8c7846ee18fee6db`, rules `10`, runtime-recorded commit `f5272cb`, pinned GHCR tag `5b819f2`), `docker.io/library/postgres:17-alpine` (1 vCPU, 512 MiB RAM).  
+Raw unedited output committed at [`docs/bench-results-virtax-0.1.21-l3.json`](docs/bench-results-virtax-0.1.21-l3.json) (same commit & cluster build as the 12-experiment Proof above).
 
-> **Environment & methodology note:** Recorded on a single-node cluster inside **3rd-level nested KVM (L3)** (`6 vCPU / 22 GiB` nested Ubuntu 24.04 QEMU/KVM VM on an `8 vCPU / 32 GiB` boxd machine) — bare-metal hosts will be substantially faster. `client.image.oci(...)` is prefetched before timing, so cold boot measures a **cached OCI image boot** (`initdb` + WAL startup, excluding registry pull). Note that the `1,585 ms` micro-benchmark fork measures an **idle template branch**; under-load fork latencies on a `212.7 MiB` database with 8 writers are reported in Experiment A above.
+> **Environment & methodology note:** Recorded on a 2-worker cluster (`worker-0` `5 vCPU / 15 GiB` + `worker-1` `3 vCPU / 10 GiB` over shared Linux kernel `nvmet-tcp`) running inside **3rd-level nested KVM (L3)** on an `8 vCPU / 32 GiB` boxd machine — bare-metal hosts will be substantially faster. `client.image.oci(...)` is prefetched before timing, so cold boot measures a **cached OCI image boot** (`initdb` + WAL startup, excluding registry pull). Note that the `1,764 ms` micro-benchmark fork measures an **idle template branch**; under-load fork latencies on a `212.7 MiB` database with 8 writers are reported in Experiment A above (`9,949 ms` median, `6.08×` faster than `pg_dump`/`pg_restore`).
 
 | Operation | Median | Min | Max | Notes |
 |---|---:|---:|---:|---|
-| Cold OCI Postgres boot → ready | **11,930 ms** | 11,807 ms | 12,223 ms | cached OCI image + `initdb` + WAL startup |
-| Warm pinned template → ready | **1,684 ms** | 1,634 ms | 1,721 ms | **7.1× faster** — CoW disk copy + memory resume |
-| Live Point capture (`PrepareCapture` + hook) | **440 ms** | 281 ms | 887 ms | LSN-aware `PrepareCapture` + `HOOK_BEFORE_CAPTURE` |
-| Idle template branch fork → ready | **1,585 ms** | 1,568 ms | 1,634 ms | idle CoW fork + `HOOK_AFTER_START_FROM_POINT` + `forkAudit` |
-| Hibernate (`CHECKPOINT` hook) | **1,154 ms** | 1,151 ms | 1,430 ms | includes `HOOK_BEFORE_CAPTURE` |
-| Wake (API → running) | **1,420 ms** | 1,224 ms | 1,482 ms | includes `HOOK_AFTER_WAKE` |
-| Wake-on-Connect (`psql SELECT 1`) | **1,643 ms** | 1,585 ms | 1,650 ms | hibernated → TLS+SCRAM multiplexed proxy → query result |
+| Cold OCI Postgres boot → ready | **11,817 ms** | 11,730 ms | 12,103 ms | cached OCI image + `initdb` + WAL startup |
+| Warm pinned template → ready | **1,553 ms** | 1,544 ms | 1,907 ms | **7.6× faster** — CoW disk copy + memory resume |
+| Live Point capture (`PrepareCapture` + hook) | **391 ms** | 374 ms | 424 ms | LSN-aware `PrepareCapture` + `HOOK_BEFORE_CAPTURE` |
+| Idle template branch fork → ready | **1,764 ms** | 1,755 ms | 2,103 ms | idle CoW fork + `HOOK_AFTER_START_FROM_POINT` + `forkAudit` |
+| Hibernate (`CHECKPOINT` hook) | **913 ms** | 843 ms | 1,017 ms | includes `HOOK_BEFORE_CAPTURE` |
+| Wake (API → running) | **1,470 ms** | 1,279 ms | 1,492 ms | includes `HOOK_AFTER_WAKE` |
+| Wake-on-Connect (`psql SELECT 1`) | **1,548 ms** | 1,530 ms | 1,792 ms | hibernated → TLS+SCRAM multiplexed proxy → query result |
 
 <details>
-<summary><b>Verified live VirtaX 0.1.21 output (Proof v7 Exp I CoW hint-bit A/B, Exp J eBPF+Secrets, Exp K Parse/Bind, live <code>vxpg deploy</code>, Exp D–H)</b></summary>
+<summary><b>Verified live 2-worker VirtaX 0.1.21 output (Exp L 298 ms move + 1,844 ms failover, Exp I CoW hint-bit A/B, Exp J eBPF+Secrets, Exp K Parse/Bind, live <code>vxpg deploy</code>)</b></summary>
 
-From the synchronized VirtaX `0.1.21` run (`4873acf` / `5b819f2` GHCR services, `rules 10`):
+From the synchronized 2-worker VirtaX `0.1.21` run (`f5272cb` / `5b819f2` GHCR services, `rules 10`, real Linux kernel `nvmet-tcp`):
 
 ```text
+[doctor] 2/2 worker(s) alive (worker-0 @ 192.168.100.10, worker-1 @ 192.168.100.11, NVMe-oF TCP storage-1)
+
+[prove] Experiment L · 2-Worker live migration (machine.move) + cross-worker failover (open TLS Parse/Bind)
+  move     worker-0 -> worker-1 in 298 ms  (rounds=2, openTlsClientsPreserved=1, mw_stmt="3" survived=true)
+  failover worker-1 -> worker-0 in 1844 ms (mch_b8ab… -> mch_b9f0…, pnt_4ae85f…, RPO 1.7s, mw_stmt="3" survived=true)
+
 [prove] Experiment I · virtax_host.ko PostgreSQL hint-bit CoW A/B (80,000 rows, read-only SELECT)
-  unfrozen: 4254.89 ms | sharedHit=5715 dirtied=5715 | minflt=+25631 | Private_Dirty=+49.82 MiB (28.93 -> 78.75 MiB)
-  frozen:   2072.16 ms | sharedHit=5715 dirtied=0    | minflt=+13354 | Private_Dirty=+2.45 MiB  (34.31 -> 36.76 MiB)
-  => 95.1% (20.3x) less Private_Dirty CoW RAM | -47.9% minflt | 2.05x faster | vxpg-host /cow-telemetry observed (3 VMMs)
+  unfrozen: 4471.09 ms | sharedHit=5715 dirtied=5715 | minflt=+25664 | Private_Dirty=+49.89 MiB (28.73 -> 78.62 MiB)
+  frozen:   1909.17 ms | sharedHit=5715 dirtied=0    | minflt=+13450 | Private_Dirty=+2.55 MiB  (29.34 -> 31.89 MiB)
+  => 94.9% (19.6x) less Private_Dirty CoW RAM | -47.6% minflt | 2.34x faster | vxpg-host /cow-telemetry observed (3 VMMs)
 
 [prove] Experiment C · 12-branch CoW RAM density (symmetric full-table scan 12/12 both sides, with VACUUM FREEZE)
-  idle:       CoW +303.86 MiB (25.32 MiB/br) vs Independent +2135.54 MiB (177.96 MiB/br) => 85.8% saved
-  post-query: CoW +335.70 MiB (27.98 MiB/br) vs Independent +2674.48 MiB (222.87 MiB/br) => 87.4% saved (up from 42.5%!)
+  idle:       CoW +269.91 MiB (22.49 MiB/br) vs Independent +2002.00 MiB (166.83 MiB/br) => 86.5% saved
+  post-query: CoW +282.44 MiB (23.54 MiB/br) vs Independent +2402.85 MiB (200.24 MiB/br) => 88.2% saved (up from 42.5%!)
 
 [prove] Experiment J · Per-branch VirtaX eBPF isolation + Secret Stores + API Bearer Auth
-  networks: net_fef24e08d68dd918235b vs net_84f41fa1747d991f0681 (distinct=true, egress=false on both)
+  networks: net_ddc36d7f56847ef3836b vs net_c1ac97a0d04c4e98c958 (distinct=true, egress=false on both)
   positive control 127.0.0.1:5432=true | crossBranchTcpBlocked=true | internetEgressBlocked=true
   secretStoreUsed=true | distinctPasswords=true | crossBranchPasswordRejected=true | ownRotatedPasswordAccepted=true
   apiUnauthRejected401=true | apiBearerAccepted200=true | apiSqlDisabled403=true
 
 [prove] Experiment K · Real PG17 Extended Query Parse/Bind + SET TimeZone rehydration (sslmode=require)
-  initial="3|Asia/Jakarta" -> afterHibernateWake="3|Asia/Jakarta" -> afterPromote("5|Asia/Jakarta", mch_80a2… -> mch_ee6f…)
+  initial="3|Asia/Jakarta" -> afterHibernateWake="3|Asia/Jakarta" -> afterPromote("5|Asia/Jakarta", mch_80a0… -> mch_4daa…)
   statementsRehydrated=2, setsRehydrated=2, droppedConnections=0 => allPassed=true
 
 [deploy] Cluster-native vxpg deploy live check on VirtaX 0.1.21
@@ -191,15 +198,12 @@ From the synchronized VirtaX `0.1.21` run (`4873acf` / `5b819f2` GHCR services, 
   walDisk=/dev/vdb -> /var/lib/vxpg/state.db (1 GiB detached VirtaX Disk) | secretStore=sto_1ab4be8daa5e5b68c29c
   GET /api/state (no auth) -> HTTP 401 | GET /api/state (Bearer) -> HTTP 200 (sqlConsoleEnabled=false)
 
-[prove] Experiment D · LSN-aware Two-phase PrepareCapture A/B (150,000 dirty rows)
-  single-phase hook median=3506ms (aborted at 3.5s cap all 3 pairs) vs two-phase hook median=28ms (196.3 / 19.8 / 28.4ms -> 125.21x lower)
-  honest e2e median: two-phase 18615ms vs single-phase 8813ms
-
-[prove] Experiment E, F, G, H · TLS Continuity, Live SIGKILL, TLS Shadow Gate & O(log N) Point Bisect
-  Exp E: 4/4 TLS sessions survived Hibernate->Wake & Promote (0 drops) + CancelRequest 67ms
-  Exp F: live kill -9 after disk.copy (114ms) & machine.create (348ms) -> WAL ok/wal, 0 leaks
-  Exp G: safe 64q (0 div, p95 22.5 vs 68.8ms, PASS); broken 10x 42703 + 10x SHA-256 -> promote BLOCKED
-  Exp H: Point #11/16 (pnt_fb4cc257855ab4989134) isolated in 4 CoW forks (8542ms, 0 leaked VMs)
+[prove] Experiment D, E, F, G, H · PrepareCapture, TLS Continuity, SIGKILL, Shadow Gate & O(log N) Bisect
+  Exp D: single-phase hook 3506ms (aborted) vs two-phase 36ms (97.39x lower in-hook; honest e2e 15581ms vs 5392ms)
+  Exp E: 4/4 TLS sessions survived Hibernate (4930ms)->Wake (2107ms) & Promote (6496ms) (0 drops) + CancelRequest 61ms
+  Exp F: live kill -9 after disk.copy (61ms) & machine.create (479ms) -> WAL ok/wal, 0 leaks
+  Exp G: safe 64q (0 div, p95 15.80 vs 93.78ms, PASS); broken 10x 42703 + 10x SHA-256 -> promote BLOCKED
+  Exp H: Point #11/16 (pnt_64582d2f61a4fdb09f07) isolated in 4 CoW forks (7928ms, 0 leaked VMs)
 ```
 
 </details>
@@ -322,8 +326,8 @@ node dist/cli.js tree
 | `vxpg cow-telemetry [name]` | Query live worker `vxpg-host /cow-telemetry` (`/proc/meminfo`, `/proc/vmstat`, per-VMM `minflt`/RSS) |
 | `vxpg proxy [--port 5432] [--ui-port 7543] [--api-token <tok>] [--enable-sql-console] [--no-tls] [--passthrough]` | Extended Query TLS + SCRAM-SHA-256 proxy + wire shadowing + Bearer-protected Live Lineage UI |
 | `vxpg bench [--runs 3] [--out bench-results.json]` | Run reproducible micro-benchmarks (`n=3`) |
-| `vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12]` | Run all **11 live Proof v7 experiments (`Exp A–K`)** plus optional multi-worker `Exp L` — see [`docs/REPRODUCE.md`](docs/REPRODUCE.md) |
-| `npm run verify:evidence` | Offline strict verifier checking all 11 Proof v7 experiments, bench medians & byte-for-byte mirrors |
+| `vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12]` | Run all **12 live Proof experiments (`Exp A–L`)** including 2-worker `move`/`failover` — see [`docs/REPRODUCE.md`](docs/REPRODUCE.md) |
+| `npm run verify:evidence` | Offline strict verifier checking all 12 live experiments, bench medians & byte-for-byte mirrors |
 | `vxpg destroy <name>` | Cleanly remove branch machine, disks, points, and isolated eBPF network |
 
 ---
@@ -337,7 +341,7 @@ cluster/services.snippet.toml      cluster.toml snippet pinned to verified 5b819
 proto/                             Protobuf definitions (virtax_init.proto, virtax_hosted.proto, vxpg_guest.proto)
 scripts/gen-proto.sh               Reproducible protoc Go gRPC stub generator
 scripts/verify-evidence.mjs        Strict offline evidence verifier (all 11 Proof v7 experiments + bench + mirrors)
-docs/                              Raw Proof v7 & benchmark artifacts (VirtaX 0.1.21, commit 4873acf) + REPRODUCE.md
+docs/                              Raw 12-experiment Proof & benchmark artifacts (2-worker VirtaX 0.1.21, commit f5272cb) + REPRODUCE.md
 services/
   guest/                           Static Go Guest Service (protoc stubs, PrepareCapture + VACUUM FREEZE, forkAudit, role rotation)
   host/                            Static Go Host Service (protoc stubs, WhoIs, Hosted/Call, /cow-telemetry, Prometheus /metrics)
@@ -351,7 +355,7 @@ src/
   virtax.ts                        Per-branch eBPF networks, Secret Stores, CoW-freeze capture, fork, rollback, ACID promote, move/failover
   deploy.ts                        Cluster-native `vxpg deploy` (detached WAL Disk, SecretRef env, Ingress --wakes)
   reconcile.ts                     Crash-safe orphan VM/Disk/Point/Network & SQLite WAL pending-op reconciler
-  prove.ts / prove-v7.ts / bench.ts  11-experiment Proof v7 harness (Exp A–K + multi-worker Exp L) & micro-benchmarks
+  prove.ts / prove-v7.ts / bench.ts  12-experiment Proof harness (Exp A–L incl. live 2-worker move/failover) & micro-benchmarks
   doctor.ts / demo.ts / ui.ts / cli.ts  Doctor, 7-stage demo, Live Lineage + Shadow UI, and CLI entrypoint
 test/                              43 TS + 15 Go unit, TLS/Extended Query, shadow gate, bisect, deploy, fake control plane & SIGKILL tests
 ```
@@ -360,9 +364,9 @@ test/                              43 TS + 15 Go unit, TLS/Extended Query, shado
 
 ## 🛡 Consistency Model, Security Boundaries & Limitations
 
-- **Two-phase checkpointing & the 5s hook window:** On heavy dirty buffers, running a full `CHECKPOINT` inside VirtaX's 5 s `HOOK_BEFORE_CAPTURE` timeout hits our 3.5 s internal hook budget and gets cancelled (Experiment D: `3,503–3,520 ms` single-phase on 150k dirty rows). By default, `captureBranchPoint()` invokes `/vxpg.Guest/PrepareCapture` *outside* the 5 s cap (with optional `--freeze` `VACUUM (FREEZE, ANALYZE)`) and records `(preparedLSN, preparedAt)`; `HOOK_BEFORE_CAPTURE` skips redundant flushes when `walDelta == 0`. That cuts median in-hook time from `3,506 ms` → **`28 ms`** (`125.2×` / `99.2%` lower, `3/3` < 200 ms) at an honest end-to-end trade-off of `18.6 s` vs `8.8 s` median so heavy `CHECKPOINT`s finish instead of aborting.
-- **Extended Query multiplexing & drain timeout:** Idle clients park at `ReadyForQuery('I')`, backends run `DISCARD ALL` across client reuse, and named `Parse`/`Bind`/`Close` prepared statements plus session `SET` GUCs rehydrate automatically across Hibernate/Wake and Promote (verified live in Exp K). `acquireDrain()` waits up to `15 s` for in-flight transactions; session-scoped temp tables, `LISTEN`/`NOTIFY`, and advisory locks still require `--passthrough`.
-- **Multi-worker `move` & `failover` (Exp L):** `vxpg move` (`machine.move()` + `machine.moving()` stream) and `vxpg failover` are fully implemented and unit-tested (`test/proxy.test.ts`, `58/58` CI tests). Because our free nested-KVM testbed (`tame-lark`) has 1 worker, Exp L gracefully records `skippedReason` in the L3 proof artifact and executes live automatically on any `>= 2`-worker cluster.
+- **Two-phase checkpointing & the 5s hook window:** On heavy dirty buffers, running a full `CHECKPOINT` inside VirtaX's 5 s `HOOK_BEFORE_CAPTURE` timeout hits our 3.5 s internal hook budget and gets cancelled (Experiment D: `3,502–3,514 ms` single-phase on 150k dirty rows). By default, `captureBranchPoint()` invokes `/vxpg.Guest/PrepareCapture` *outside* the 5 s cap (with optional `--freeze` `VACUUM (FREEZE, ANALYZE)`) and records `(preparedLSN, preparedAt)`; `HOOK_BEFORE_CAPTURE` skips redundant flushes when `walDelta == 0`. That cuts median in-hook time from `3,506 ms` → **`36 ms`** (`97.39×` / `99.0%` lower, `3/3` < 50 ms) at an honest end-to-end trade-off of `15.6 s` vs `5.4 s` median so heavy `CHECKPOINT`s finish instead of aborting.
+- **Extended Query multiplexing & drain timeout:** Idle clients park at `ReadyForQuery('I')`, backends run `DISCARD ALL` across client reuse, and named `Parse`/`Bind`/`Close` prepared statements plus session `SET` GUCs rehydrate automatically across Hibernate/Wake, Live Move, Failover, and Promote (verified live in Exp K & L). `acquireDrain()` waits up to `15 s` for in-flight transactions; session-scoped temp tables, `LISTEN`/`NOTIFY`, and advisory locks still require `--passthrough`.
+- **2-worker `move` & `failover` (Exp L) on L3 nested KVM:** Live cross-worker `machine.move()` (`298 ms`, `rounds=2`) and cross-worker `failover` (`1,844 ms`, `RPO 1.7 s`) with `0` dropped TLS Extended Query sessions are **100% live-proven** on our 2-worker Linux kernel NVMe-oF TCP VirtaX `0.1.21` cluster (running inside L3 nested KVM on boxd `8x32G`; bare-metal L1 clusters will deliver even lower under-load fork latencies than our `9.95 s` L3 median).
 - **Security model & remaining dev edges:** Branches default to per-branch isolated VirtaX eBPF networks (`egress: false` repeated on every `FromPoint`), support per-branch password rotation persisted in VirtaX Secret Stores (`--rotate-password`), protect the dashboard API with Bearer tokens (`--api-token` / `VXPG_API_TOKEN`, auto-provisioned by `vxpg deploy`), and disable `/api/sql` by default (`403` unless `--enable-sql-console`). Remaining dev boundaries: localhost TLS uses an auto-generated self-signed X.509v3 certificate (`sslmode=require`; supply a CA-signed cert for `verify-full`), and `vxpg-host` (`169.254.169.254`) authenticates `POST /event` via `Hosted/WhoIs` while trusting cluster-local callers on read endpoints.
 - **Runtime, host permissions & image architecture:** Requires **Node.js `>= 22.5`** for built-in `node:sqlite`. `vxpg-host` runs unprivileged in the host PID namespace (reads `/proc/meminfo`, `/proc/vmstat`, and per-VMM `stat`/`status`; `/proc/<pid>/smaps_rollup` requires root) and stores the last 500 `/events` in memory. Published GHCR images (`guest`, `host`, `controlplane`) target **`linux/amd64`**; arm64 clusters should rebuild from source.
 
@@ -376,7 +380,7 @@ test/                              43 TS + 15 Go unit, TLS/Extended Query, shado
 - Per-branch VirtaX eBPF network isolation (`egress: false`), VirtaX Secret Store password rotation, Bearer API auth (`/api/sql 403`), and cluster-native `vxpg deploy` (`Dockerfile.controlplane` + detached WAL `Disk` + Ingress `--wakes`)
 - Extended Query multiplexed TLS + SCRAM-SHA-256 proxy with named `Parse`/`Bind` + `SET` GUC rehydration, live `CancelRequest (80877102)`, wire-level TLS traffic shadowing (`--shadow-gate`), `vxpg migrate`, and `O(log N)` CoW Point bisection (`src/bisect.ts`)
 - Multi-worker `vxpg move` / `vxpg failover`, crash-atomic `node:sqlite` WAL intent ledger (`src/store.ts`), `vxpg reconcile`, and OS `SIGKILL` crash tests
-- 11-experiment live Proof v7 harness (`src/prove.ts`, `src/prove-v7.ts`), micro-benchmarks, strict offline verifier (`scripts/verify-evidence.mjs`), Live Lineage UI, docs/tutorial site (`vxpg.pages.dev`), and CI + 3-image GHCR publishing
+- 12-experiment live 2-worker Proof harness (`src/prove.ts`, `src/prove-v7.ts`), micro-benchmarks, strict offline verifier (`scripts/verify-evidence.mjs`), Live Lineage UI, docs/tutorial site (`vxpg.pages.dev`), and CI + 3-image GHCR publishing
 
 Third-party dependencies (`virtax`, `vitest`, `typescript`, `tsx`, `google.golang.org/grpc`, `google.golang.org/protobuf`, `github.com/jackc/pgx/v5`, `postgres:17-alpine`) are used under their respective open-source licenses.
 

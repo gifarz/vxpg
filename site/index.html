@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>vxpg · Cluster Native Branchable PostgreSQL 17 on Virtax</title>
-  <meta name="description" content="Cluster native, branchable PostgreSQL 17 on Virtax 0.1.21 with virtax_host.ko CoW hint bit freeze (95.1% less dirty RAM), per branch eBPF isolation, Secret Stores, Extended Query TLS proxy, wire shadowing, and O(log N) Point bisection." />
+  <meta name="description" content="Cluster native, branchable PostgreSQL 17 on 2 worker Virtax 0.1.21 with virtax_host.ko CoW hint bit freeze (94.9% less dirty RAM, 88.2% 12 branch RAM), 298 ms live cross worker move, per branch eBPF isolation, Secret Stores, Extended Query TLS proxy, wire shadowing, and O(log N) Point bisection." />
   <meta property="og:title" content="vxpg · Cluster Native Branchable PostgreSQL 17 on Virtax" />
-  <meta property="og:description" content="95.1% less CoW dirty RAM, 87.4% 12 branch post scan RAM savings, per branch eBPF isolation, zero disconnect TLS + Parse/Bind rehydration, and 11 live Proof v7 experiments on Virtax 0.1.21." />
+  <meta property="og:description" content="94.9% less CoW dirty RAM, 88.2% 12 branch post scan RAM savings, 298 ms live 2 worker migration, per branch eBPF isolation, zero disconnect TLS + Parse/Bind rehydration, and all 12 live proofs on Virtax 0.1.21." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://vxpg.pages.dev/" />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
@@ -52,15 +52,15 @@
 
   <main id="main">
     <section class="container hero">
-      <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>Verified on Virtax 0.1.21 · Proof v7</span>
+      <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>Verified on 2 Worker Virtax 0.1.21 · 12 Live Proofs</span>
       <h1 class="heading-1 hero-title">Branch PostgreSQL like Git.<br/>Hibernate to zero.</h1>
-      <p class="body-3 hero-sub">Cluster native PostgreSQL 17 on Virtax: CoW hint bit freeze (95.1% less dirty RAM), per branch eBPF isolation &amp; Secret Stores, zero disconnect TLS with Parse/Bind rehydration, wire shadowing, and O(log N) Point bisection.</p>
+      <p class="body-3 hero-sub">Cluster native PostgreSQL 17 on Virtax: CoW hint bit freeze (94.9% less dirty RAM), 298 ms live 2 worker migration, per branch eBPF isolation &amp; Secret Stores, zero disconnect TLS with Parse/Bind rehydration, wire shadowing, and O(log N) Point bisection.</p>
       <div class="hero-actions">
         <a class="btn btn-primary button-md" href="#demo-video">Watch 2:57 demo</a>
         <a class="btn btn-ghost button-md" href="/tutorial">Start the tutorial</a>
         <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
-      <p class="caption-4 hero-proof">11 live Virtax 0.1.21 proofs · 95.1% less CoW dirty RAM · 87.4% 12 branch RAM saved · eBPF &amp; Secret Stores · 58 of 58 CI tests</p>
+      <p class="caption-4 hero-proof">12 live 2 worker Virtax 0.1.21 proofs · 94.9% less CoW dirty RAM · 88.2% 12 branch RAM saved · 298 ms live move · 58 of 58 CI tests</p>
 
       <div class="showcase" role="region" aria-label="Live Virtax execution preview">
         <div class="showcase-grid">
@@ -72,40 +72,40 @@
                 <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="whois">eBPF + WhoIs</button>
               </div>
               <div class="pane-actions">
-                <span class="caption-5 t-dim pane-meta">virtax 0.1.21 · commit 4873acf</span>
+                <span class="caption-5 t-dim pane-meta">2-worker virtax 0.1.21 · f5272cb</span>
                 <button class="copy-btn caption-5" id="showcase-copy-btn" type="button">Copy</button>
               </div>
             </div>
             <pre class="terminal-body" data-showcase-panel="fork"><span class="t-dim">$</span> node dist/cli.js branch main dev --freeze
 
 <span class="t-info">━━━ Exp I · virtax_host.ko PostgreSQL Hint-Bit CoW A/B (80k rows) ━━━</span>
-unfrozen SELECT: <span class="t-warn">4,254.89 ms</span> | dirtied=<span class="t-warn">5,715</span> blocks | Private_Dirty=<span class="t-warn">+49.82 MiB</span>
-frozen   SELECT: <span class="t-ok">2,072.16 ms</span> | dirtied=<span class="t-ok">0</span>     blocks | Private_Dirty=<span class="t-ok">+2.45 MiB</span>
+unfrozen SELECT: <span class="t-warn">4,471.09 ms</span> | dirtied=<span class="t-warn">5,715</span> blocks | Private_Dirty=<span class="t-warn">+49.89 MiB</span>
+frozen   SELECT: <span class="t-ok">1,909.17 ms</span> | dirtied=<span class="t-ok">0</span>     blocks | Private_Dirty=<span class="t-ok">+2.55 MiB</span>
 
-Result: <span class="t-ok">95.1% (20.3x) less Private_Dirty CoW RAM</span> · <span class="t-ok">-47.9% minflt</span> · <span class="t-ok">2.05x faster</span>
-12-branch post-scan RAM savings jumped <span class="t-dim">42.5%</span> → <span class="t-ok">87.4%</span> (27.98 vs 222.87 MiB/branch)
+Result: <span class="t-ok">94.9% (19.6x) less Private_Dirty CoW RAM</span> · <span class="t-ok">-47.6% minflt</span> · <span class="t-ok">2.34x faster</span>
+12-branch post-scan RAM savings jumped <span class="t-dim">42.5%</span> → <span class="t-ok">88.2%</span> (23.54 vs 200.24 MiB/branch)
 
-<span class="t-dim">$</span> node dist/cli.js cow-telemetry main
-<span class="t-ok">[vxpg-host]</span> /cow-telemetry observed: vmmCount=3 · totalMinflt=52,330</pre>
+<span class="t-dim">$</span> node dist/cli.js move main --to worker-1   <span class="t-dim"># Exp L · 2-worker NVMe-oF TCP</span>
+<span class="t-ok">[move]</span> worker-0 → worker-1 in <span class="t-ok">298 ms</span> (rounds=2) · failover <span class="t-ok">1,844 ms</span> · <span class="t-ok">0 drops</span></pre>
 
             <pre class="terminal-body hidden" data-showcase-panel="wake"><span class="t-dim">$</span> psql "postgres://postgres:&lt;secret&gt;@127.0.0.1:5432/main?sslmode=require"
 <span class="t-info">[proxy]</span> SSLRequest → 'S' (TLS) · RFC 7677 SCRAM-SHA-256 OK
 <span class="t-info">[proxy]</span> Extended Query: Parse(vxpg_live_stmt) + SET TimeZone='Asia/Jakarta'
   initial result:            <span class="t-ok">3|Asia/Jakarta</span>
 
-<span class="t-dim"># Hibernate (39.0s) → Wake → Promote (mch_80a2... → mch_ee6f...)</span>
+<span class="t-dim"># Hibernate (4.93s) → Wake (2.11s) → Promote (mch_80a0... → mch_4daa...)</span>
   after Hibernate → Wake:    <span class="t-ok">3|Asia/Jakarta</span>  (rehydrated, 0 drops)
   after zero-DSN Promote:    <span class="t-ok">5|Asia/Jakarta</span>  (rehydrated, 0 drops)
-  Ctrl+C CancelRequest:      <span class="t-ok">67 ms</span>           (4/4 TLS sessions survived)</pre>
+  Ctrl+C CancelRequest:      <span class="t-ok">61 ms</span>           (4/4 TLS sessions survived)</pre>
 
             <pre class="terminal-body hidden" data-showcase-panel="whois"><span class="t-dim">$</span> node dist/cli.js prove  <span class="t-dim"># Exp J · eBPF + Secret Stores + API Auth</span>
-<span class="t-ok">[eBPF]</span> net_fef24e08 vs net_84f41fa1 · egress=false on both
+<span class="t-ok">[eBPF]</span> net_ddc36d7f vs net_c1ac97a0 · egress=false on both
 <span class="t-ok">[eBPF]</span> local 127.0.0.1:5432 OK · lateral TCP blocked · internet blocked
 <span class="t-ok">[Sec]</span>  VirtaX Secret Store rotated passwords: cross-branch 28P01, own OK
 <span class="t-ok">[API]</span>  unauth=401 · Bearer=200 · /api/sql=403 (disabled by default)
 
 <span class="t-dim">$</span> node dist/cli.js host-events main
-<span class="t-ok">[WhoIs]</span> prepare-capture (VACUUM FREEZE) · LSN delta=0 → hook <span class="t-ok">28 ms</span>
+<span class="t-ok">[WhoIs]</span> prepare-capture (VACUUM FREEZE) · LSN delta=0 → hook <span class="t-ok">36 ms</span>
 <span class="t-ok">[WhoIs]</span> after-start-from-point · term=11 · slots=1 · subs=1 · errs=0</pre>
           </div>
 
@@ -162,20 +162,20 @@ Result: <span class="t-ok">95.1% (20.3x) less Private_Dirty CoW RAM</span> · <s
     <section class="container metric-section reveal" aria-label="Verified benchmark highlights">
       <div class="grid-4">
         <div class="card card-hover">
-          <div class="heading-4 metric-val metric-accent">95.1% · 87.4%</div>
-          <p class="caption-2 metric-label">Less CoW Private Dirty RAM (5,715 to 0 dirtied blocks) lifting 12 branch post scan RAM savings to 87.4%</p>
+          <div class="heading-4 metric-val metric-accent">94.9% · 88.2%</div>
+          <p class="caption-2 metric-label">Less CoW Private Dirty RAM (5,715 to 0 dirtied blocks) lifting 12 branch post scan RAM savings to 88.2%</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">0 Drops · Parse</div>
-          <p class="caption-2 metric-label">4 of 4 TLS sessions plus real PG17 Parse/Bind &amp; SET TimeZone survive Hibernate and Promote (67 ms cancel)</p>
+          <div class="heading-4 metric-val">298 ms · 0 Drops</div>
+          <p class="caption-2 metric-label">Live 2 worker move (298 ms) &amp; failover (1,844 ms) plus Hibernate &amp; Promote keeping Parse/Bind TLS alive</p>
         </div>
         <div class="card card-hover">
           <div class="heading-4 metric-val">eBPF · 4 Forks</div>
           <p class="caption-2 metric-label">Per branch egress off networks, Secret Store passwords, TLS shadow gate, and Point 11 of 16 bisect in 4 forks</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">58 / 58 · 11 Exp</div>
-          <p class="caption-2 metric-label">CI tests (43 TS, 15 Go), 76/76 load invariants, 28 ms PrepareCapture hook, 2/2 SIGKILL WAL, &amp; vxpg deploy</p>
+          <div class="heading-4 metric-val">58 / 58 · 12 Exp</div>
+          <p class="caption-2 metric-label">CI tests (43 TS, 15 Go), 76/76 load invariants (6.08× fork), 36 ms hook, 2/2 SIGKILL WAL, &amp; vxpg deploy</p>
         </div>
       </div>
     </section>
@@ -212,7 +212,7 @@ Result: <span class="t-ok">95.1% (20.3x) less Private_Dirty CoW RAM</span> · <s
             </svg>
           </span>
           <h3 class="title-1" style="margin-bottom:8px">CoW freeze PrepareCapture &amp; Guest hooks</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Static Go binary compiled from official <code class="ic">protoc</code> stubs. Runs <code class="ic">VACUUM (FREEZE, ANALYZE)</code> to eliminate read only hint bit CoW copy ups, pre flushes dirty buffers outside Virtax's 5s hook cap (28 ms median in hook), and runs full post fork <code class="ic">forkAudit</code>.</p>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Static Go binary compiled from official <code class="ic">protoc</code> stubs. Runs <code class="ic">VACUUM (FREEZE, ANALYZE)</code> to eliminate read only hint bit CoW copy ups, pre flushes dirty buffers outside Virtax's 5s hook cap (36 ms median in hook), and runs full post fork <code class="ic">forkAudit</code>.</p>
         </article>
         <article class="card card-hover">
           <span class="icon-tile" aria-hidden="true">
@@ -300,43 +300,43 @@ Result: <span class="t-ok">95.1% (20.3x) less Private_Dirty CoW RAM</span> · <s
 
     <section class="container section section-sep reveal" id="benchmarks">
       <div class="section-head">
-        <span class="caption-3 badge">Measured evidence · Proof v7</span>
-        <h2 class="heading-2">11 live proofs from Virtax 0.1.21</h2>
-        <p class="body-3 section-sub">Synchronized artifacts (commit <code class="ic">4873acf</code>, GHCR <code class="ic">5b819f2</code>, <code class="ic">n=3</code> micro benchmarks) measured on <code class="ic">postgres:17-alpine</code> inside third level nested KVM. <a class="doc-link" href="bench-results.json">Benchmark JSON</a> · <a class="doc-link" href="proof-results.json">Proof v7 JSON</a>.</p>
+        <span class="caption-3 badge">Measured evidence · 2 Worker VirtaX 0.1.21</span>
+        <h2 class="heading-2">All 12 live proofs from 2 worker Virtax 0.1.21</h2>
+        <p class="body-3 section-sub">Synchronized artifacts (commit <code class="ic">f5272cb</code>, GHCR <code class="ic">5b819f2</code>, <code class="ic">n=3</code> micro benchmarks) measured on a 2 worker NVMe oF TCP cluster inside third level nested KVM. <a class="doc-link" href="bench-results.json">Benchmark JSON</a> · <a class="doc-link" href="proof-results.json">12 Experiment Proof JSON</a>.</p>
       </div>
       <div class="card" style="margin-bottom:24px">
         <div class="grid-3">
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp I · virtax_host.ko hint bit A/B</div>
-            <div class="title-1" style="margin-bottom:8px">5,715 → 0 blocks · 95.1% less RAM</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Unfrozen read only SELECT on 80k rows dirtied 5,715 blocks (+49.82 MiB <code class="ic">Private_Dirty</code>, +25,631 <code class="ic">minflt</code>, 4,254.89 ms). CoW freeze <code class="ic">PrepareCapture</code> cut that to 0 dirtied blocks (+2.45 MiB, 20.3× less CoW RAM, 47.9% fewer faults, 2.05× faster).</p>
+            <div class="title-1" style="margin-bottom:8px">5,715 → 0 blocks · 94.9% less RAM</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Unfrozen read only SELECT on 80k rows dirtied 5,715 blocks (+49.89 MiB <code class="ic">Private_Dirty</code>, +25,664 <code class="ic">minflt</code>, 4,471.09 ms). CoW freeze <code class="ic">PrepareCapture</code> cut that to 0 dirtied blocks (+2.55 MiB, 19.6× less CoW RAM, 47.6% fewer faults, 2.34× faster).</p>
+          </div>
+          <div class="card-inner">
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp L · 2 worker NVMe oF TCP move &amp; failover</div>
+            <div class="title-1" style="margin-bottom:8px">298 ms move · 1,844 ms failover</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Live <code class="ic">machine.move()</code> migrated running PG17 from <code class="ic">worker-0</code> to <code class="ic">worker-1</code> in 298 ms (2 rounds), and cross worker <code class="ic">failover</code> reconstructed on <code class="ic">worker-0</code> in 1,844 ms (RPO 1.7 s) while keeping open TLS <code class="ic">Parse</code>/<code class="ic">Bind</code> sessions alive with 0 drops.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp C · 12 branches · symmetric scan</div>
-            <div class="title-1" style="margin-bottom:8px">85.8% idle · 87.4% post query</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Idle CoW forks added 303.86 vs 2,135.54 MiB. After all 12 branches on both sides ran the identical full table scan, CoW freeze held added RAM to 335.70 vs 2,674.48 MiB (27.98 vs 222.87 MiB/branch, jumping from 42.5% to 87.4%).</p>
-          </div>
-          <div class="card-inner">
-            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp B · Warm shared buffers</div>
-            <div class="title-1" style="margin-bottom:8px">0 vs 6,235 reads · 3.66× faster</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Across 6 alternating pairs, warm forks answered first queries in 1,889.12 vs 6,854.86 ms (3.66× median / 3.63× ratio, 20,000 cache hits). Repeat query regression eliminated (36.54 ms warm vs 30.14 ms cold; 3.66× is first query only).</p>
+            <div class="title-1" style="margin-bottom:8px">86.5% idle · 88.2% post query</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Idle CoW forks added 269.91 vs 2,002.00 MiB. After all 12 branches on both sides ran the identical full table scan, CoW freeze held added RAM to 282.44 vs 2,402.85 MiB (23.54 vs 200.24 MiB/branch, jumping from 42.5% to 88.2%).</p>
           </div>
         </div>
         <div class="grid-3" style="margin-top:16px">
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp A · 8 writers · 212.7 MiB</div>
-            <div class="title-1" style="margin-bottom:8px">76/76 pass · 3.01× faster</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">1,173 committed transfers with 0 failures, max writer gap 2,483 ms, and live proven backend kill, slot drop, subscription disable, and uncommitted txn isolation. Every trial beat <code class="ic">pg_dump</code> restore (3.01× median / 1.90× ratio, 1.35× to 3.77×).</p>
+            <div class="title-1" style="margin-bottom:8px">76/76 pass · 6.08× faster</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">1,061 committed transfers with 0 failures, max writer gap 2,520 ms, and live proven backend kill, slot drop, subscription disable, and uncommitted txn isolation. Every trial beat <code class="ic">pg_dump</code> restore (9,949 vs 70,426 ms: 6.08× median / 7.08× ratio, 2.10× to 11.49×).</p>
           </div>
           <div class="card-inner">
-            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp D · LSN aware PrepareCapture</div>
-            <div class="title-1" style="margin-bottom:8px">28 ms vs 3,506 ms in hook (125×)</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Single phase aborted at the 3.5 s cap on all 3 pairs (150k dirty rows). Flushing via <code class="ic">PrepareCapture</code> cut median in hook time to 28 ms (196.3, 19.8, 28.4 ms, 99.2% lower) with an honest end to end median of 18.6 s vs 8.8 s.</p>
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp B + D · Warm cache &amp; PrepareCapture</div>
+            <div class="title-1" style="margin-bottom:8px">2.64× warm · 36 ms hook (97×)</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Warm first query ran in 2,426.75 ms (0 reads) vs 6,191.32 ms cold with repeats converged (32.78 vs 30.78 ms). LSN aware <code class="ic">PrepareCapture</code> cut 150k dirty row hook time from 3,506 ms aborted to 36 ms (honest e2e 15.6 s vs 5.4 s).</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp E + K · TLS + Parse/Bind</div>
             <div class="title-1" style="margin-bottom:8px">4/4 &amp; Parse/Bind · 0 drops</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">4 persistent <code class="ic">sslmode=require</code> sessions plus real PG17 named <code class="ic">vxpg_live_stmt</code> &amp; <code class="ic">SET TimeZone</code> survived Hibernate to Wake and Promote with 0 drops (2+2 rehydrated) plus 67 ms <code class="ic">CancelRequest</code>.</p>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">4 persistent <code class="ic">sslmode=require</code> sessions plus real PG17 named <code class="ic">vxpg_live_stmt</code> &amp; <code class="ic">SET TimeZone</code> survived Hibernate (4.93 s) to Wake (2.11 s) and Promote with 0 drops (2+2 rehydrated) plus 61 ms <code class="ic">CancelRequest</code>.</p>
           </div>
         </div>
         <div class="grid-3" style="margin-top:16px">
@@ -348,12 +348,12 @@ Result: <span class="t-ok">95.1% (20.3x) less Private_Dirty CoW RAM</span> · <s
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp G · Live TLS wire shadowing</div>
             <div class="title-1" style="margin-bottom:8px">64q safe · broken blocked</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">4 concurrent TLS clients replayed 64 queries onto a safe candidate (0 div, p95 22.5 vs 68.8 ms, PASS), then caught 10 <code class="ic">SQLSTATE 42703</code> + 10 <code class="ic">DataRow</code> SHA 256 diffs on a broken candidate, blocking promote automatically.</p>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">4 concurrent TLS clients replayed 64 queries onto a safe candidate (0 div, p95 15.8 vs 93.8 ms, PASS), then caught 10 <code class="ic">SQLSTATE 42703</code> + 10 <code class="ic">DataRow</code> SHA 256 diffs on a broken candidate, blocking promote automatically.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp F + H · SIGKILL WAL &amp; Bisect</div>
             <div class="title-1" style="margin-bottom:8px">2/2 clean · #11/16 in 4 forks</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Real <code class="ic">kill -9</code> mid fork recovered in 114 ms and 348 ms (WAL ok, 0 leaks); O(log N) CoW Point bisection isolated hidden corruption at Point 11 of 16 in strictly 4 forks (8.5 s, 0 leaked VMs).</p>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Real <code class="ic">kill -9</code> mid fork recovered in 61 ms and 479 ms (WAL ok, 0 leaks); O(log N) CoW Point bisection isolated hidden corruption at Point 11 of 16 in strictly 4 forks (7.9 s, 0 leaked VMs).</p>
           </div>
         </div>
       </div>
@@ -362,37 +362,37 @@ Result: <span class="t-ok">95.1% (20.3x) less Private_Dirty CoW RAM</span> · <s
           <div class="bench-row">
             <span class="body-5">Cold OCI Postgres boot</span>
             <div class="bench-track"><div class="bench-fill" style="width:100%"></div></div>
-            <span class="bench-ms body-4">11,930 ms</span>
-          </div>
-          <div class="bench-row">
-            <span class="body-5">Warm pinned template</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:14.1%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,684 ms</span>
-          </div>
-          <div class="bench-row">
-            <span class="body-5">Wake on Connect (TLS psql)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:13.8%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,643 ms</span>
+            <span class="bench-ms body-4">11,817 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Idle template branch fork</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:13.3%"></div></div>
-            <span class="bench-ms body-4 metric-accent">1,585 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:14.9%"></div></div>
+            <span class="bench-ms body-4 metric-accent">1,764 ms</span>
+          </div>
+          <div class="bench-row">
+            <span class="body-5">Warm pinned template</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:13.1%"></div></div>
+            <span class="bench-ms body-4 metric-accent">1,553 ms</span>
+          </div>
+          <div class="bench-row">
+            <span class="body-5">Wake on Connect (TLS psql)</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:13.1%"></div></div>
+            <span class="bench-ms body-4 metric-accent">1,548 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Wake (API to running)</span>
-            <div class="bench-track"><div class="bench-fill" style="width:11.9%"></div></div>
-            <span class="bench-ms body-4">1,420 ms</span>
+            <div class="bench-track"><div class="bench-fill" style="width:12.4%"></div></div>
+            <span class="bench-ms body-4">1,470 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Hibernate (CHECKPOINT)</span>
-            <div class="bench-track"><div class="bench-fill" style="width:9.7%"></div></div>
-            <span class="bench-ms body-4">1,154 ms</span>
+            <div class="bench-track"><div class="bench-fill" style="width:7.7%"></div></div>
+            <span class="bench-ms body-4">913 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Point capture (LSN aware)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:3.7%"></div></div>
-            <span class="bench-ms body-4 metric-accent">440 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:3.3%"></div></div>
+            <span class="bench-ms body-4 metric-accent">391 ms</span>
           </div>
         </div>
       </div>
@@ -404,13 +404,13 @@ Result: <span class="t-ok">95.1% (20.3x) less Private_Dirty CoW RAM</span> · <s
           <div>
             <span class="badge badge-warn caption-3" style="margin-bottom:16px">Kernel &amp; database discovery</span>
             <h2 class="heading-4" style="margin-bottom:16px">Why read only queries broke CoW RAM sharing on Virtax</h2>
-            <p class="body-3" style="color:var(--ink-3);margin:0">Profiling <code class="ic">/dev/virtax-memory</code> via <code class="ic">smaps_rollup</code> and <code class="ic">EXPLAIN (ANALYZE, BUFFERS)</code> revealed that unfrozen PostgreSQL tuple hint bits (<code class="ic">HEAP_XMIN_COMMITTED</code>) dirtied 5,715 of 5,715 heap pages during read only scans, triggering 49.82 MiB of CoW copy ups per fork. Running <code class="ic">VACUUM (FREEZE, ANALYZE)</code> inside <code class="ic">PrepareCapture</code> eliminated 100% of dirtied blocks, cut <code class="ic">Private_Dirty</code> by 95.1%, and lifted 12 branch post scan RAM savings from 42.5% to 87.4%.</p>
+            <p class="body-3" style="color:var(--ink-3);margin:0">Profiling <code class="ic">/dev/virtax-memory</code> via <code class="ic">smaps_rollup</code> and <code class="ic">EXPLAIN (ANALYZE, BUFFERS)</code> revealed that unfrozen PostgreSQL tuple hint bits (<code class="ic">HEAP_XMIN_COMMITTED</code>) dirtied 5,715 of 5,715 heap pages during read only scans, triggering 49.89 MiB of CoW copy ups per fork. Running <code class="ic">VACUUM (FREEZE, ANALYZE)</code> inside <code class="ic">PrepareCapture</code> eliminated 100% of dirtied blocks, cut <code class="ic">Private_Dirty</code> by 94.9%, and lifted 12 branch post scan RAM savings from 42.5% to 88.2%.</p>
           </div>
           <div class="code-box" style="margin:0">
-            <div class="code-head caption-4"><span>Exp I · Live VirtaX 0.1.21 A/B</span></div>
-            <pre>unfrozen  dirtied=5,715  Private_Dirty=+49.82 MiB  4,254.89 ms
-frozen    dirtied=0      Private_Dirty=+2.45 MiB   2,072.16 ms
-delta     100% cleaner   95.1% (20.3x) less RAM    2.05x faster</pre>
+            <div class="code-head caption-4"><span>Exp I · Live 2-Worker VirtaX 0.1.21 A/B</span></div>
+            <pre>unfrozen  dirtied=5,715  Private_Dirty=+49.89 MiB  4,471.09 ms
+frozen    dirtied=0      Private_Dirty=+2.55 MiB   1,909.17 ms
+delta     100% cleaner   94.9% (19.6x) less RAM    2.34x faster</pre>
           </div>
         </div>
       </div>
@@ -423,16 +423,16 @@ delta     100% cleaner   95.1% (20.3x) less RAM    2.05x faster</pre>
       </div>
       <div class="faq-list">
         <details class="faq-item">
-          <summary class="title-2">Why did 12 branch post scan RAM savings jump from 42.5% to 87.4%?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">Unfrozen PostgreSQL heap pages set visibility hint bits on the first read only scan, dirtying every 8 KiB Postgres page in shared buffers and triggering 4 KiB CoW copy ups in <code class="ic">virtax_host.ko</code>. Adding <code class="ic">VACUUM (FREEZE, ANALYZE)</code> in <code class="ic">PrepareCapture({ freeze: true })</code> drops dirtied blocks from 5,715 to 0 and cuts per fork <code class="ic">Private_Dirty</code> by 95.1%.</p>
+          <summary class="title-2">Why did 12 branch post scan RAM savings jump from 42.5% to 88.2%?<span class="faq-plus">+</span></summary>
+          <p class="faq-body body-6">Unfrozen PostgreSQL heap pages set visibility hint bits on the first read only scan, dirtying every 8 KiB Postgres page in shared buffers and triggering 4 KiB CoW copy ups in <code class="ic">virtax_host.ko</code>. Adding <code class="ic">VACUUM (FREEZE, ANALYZE)</code> in <code class="ic">PrepareCapture({ freeze: true })</code> drops dirtied blocks from 5,715 to 0 and cuts per fork <code class="ic">Private_Dirty</code> by 94.9%.</p>
         </details>
         <details class="faq-item">
-          <summary class="title-2">Do open psql connections and prepared statements survive Hibernate and Promote?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">Yes. The multiplexed proxy terminates TLS (<code class="ic">sslmode=require</code>), authenticates with SCRAM SHA 256, tracks named Extended Query <code class="ic">Parse</code>/<code class="ic">Bind</code> prepared statements and session <code class="ic">SET</code> GUCs, and rehydrates them automatically after wake or promote. Experiments E and K proved 4 of 4 TLS sessions plus <code class="ic">vxpg_live_stmt</code> and <code class="ic">SET TimeZone</code> survive both transitions with 0 drops.</p>
+          <summary class="title-2">Do open psql connections and prepared statements survive Hibernate, Live Move, Failover, and Promote?<span class="faq-plus">+</span></summary>
+          <p class="faq-body body-6">Yes. The multiplexed proxy terminates TLS (<code class="ic">sslmode=require</code>), authenticates with SCRAM SHA 256, tracks named Extended Query <code class="ic">Parse</code>/<code class="ic">Bind</code> prepared statements and session <code class="ic">SET</code> GUCs, and rehydrates them automatically after wake, live cross worker move, failover, or promote. Experiments E, K, and L proved 0 dropped TLS sessions across all four transitions.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">What happens if CHECKPOINT exceeds the 5 second hook timeout?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">By default vxpg runs LSN aware two phase capture: it flushes bulk dirty pages via <code class="ic">/vxpg.Guest/PrepareCapture</code> outside Virtax's 5s hook cap and skips redundant second flushes in <code class="ic">HOOK_BEFORE_CAPTURE</code> when <code class="ic">pg_wal_lsn_diff == 0</code> (28 ms median vs 3,506 ms single phase on 150k dirty rows; honest end to end median 18.6 s vs 8.8 s so heavy checkpoints finish cleanly instead of aborting).</p>
+          <p class="faq-body body-6">By default vxpg runs LSN aware two phase capture: it flushes bulk dirty pages via <code class="ic">/vxpg.Guest/PrepareCapture</code> outside Virtax's 5s hook cap and skips redundant second flushes in <code class="ic">HOOK_BEFORE_CAPTURE</code> when <code class="ic">pg_wal_lsn_diff == 0</code> (36 ms median vs 3,506 ms single phase on 150k dirty rows; honest end to end median 15.6 s vs 5.4 s so heavy checkpoints finish cleanly instead of aborting).</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">How are branches isolated and secured?<span class="faq-plus">+</span></summary>
@@ -440,7 +440,7 @@ delta     100% cleaner   95.1% (20.3x) less RAM    2.05x faster</pre>
         </details>
         <details class="faq-item">
           <summary class="title-2">Can vxpg run inside VirtaX itself and move branches across workers?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">Yes. <code class="ic">vxpg deploy</code> boots the control plane microVM (<code class="ic">ghcr.io/gifarz/vxpg/controlplane:5b819f2</code>) with a detached 1 GiB VirtaX WAL <code class="ic">Disk</code>, Secret Store credentials, and Bearer auth (live verified on VirtaX 0.1.21). Multi worker <code class="ic">vxpg move</code> and <code class="ic">vxpg failover</code> are implemented and unit tested, ready to run live on any cluster with two or more workers.</p>
+          <p class="faq-body body-6">Yes. <code class="ic">vxpg deploy</code> boots the control plane microVM (<code class="ic">ghcr.io/gifarz/vxpg/controlplane:5b819f2</code>) with a detached 1 GiB VirtaX WAL <code class="ic">Disk</code>, Secret Store credentials, and Bearer auth (live verified on VirtaX 0.1.21). Experiment L proved live 2 worker <code class="ic">vxpg move</code> (<code class="ic">worker-0</code> to <code class="ic">worker-1</code> in 298 ms, 2 rounds) and cross worker <code class="ic">vxpg failover</code> (1,844 ms, RPO 1.7 s) over real NVMe oF TCP with 0 dropped TLS sessions.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">Does rollback guarantee zero data loss?<span class="faq-plus">+</span></summary>
@@ -450,7 +450,7 @@ delta     100% cleaner   95.1% (20.3x) less RAM    2.05x faster</pre>
     </section>
 
     <section class="container section section-sep reveal" style="text-align:center;display:flex;flex-direction:column;align-items:center;gap:24px">
-      <h2 class="heading-2" style="max-width:680px">Verify all 11 proofs in 60 seconds or run on your Virtax cluster</h2>
+      <h2 class="heading-2" style="max-width:680px">Verify all 12 proofs in 60 seconds or run on your Virtax cluster</h2>
       <p class="body-3 section-sub" style="max-width:680px">Open source under the MIT license with three permanent public container images and 58 of 58 green CI tests.</p>
       <div class="hero-actions">
         <a class="btn btn-primary button-md" href="/tutorial">Start the tutorial</a>

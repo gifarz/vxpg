@@ -338,16 +338,26 @@ function verifyProof(path) {
     assert(k.promotedFromMachineId !== k.promotedToMachineId, `${path}: Exp K promote must change machineId`);
   }
 
-  // 12. Optional Multi-worker Move & Failover (Experiment L, validated when present & not skipped)
+  // 12. Strict Multi-worker Live Move & Failover (Experiment L)
+  assert(Boolean(data.multiWorkerMoveAndFailover), `${path}: missing multiWorkerMoveAndFailover (Experiment L)`);
   if (data.multiWorkerMoveAndFailover) {
     const l = data.multiWorkerMoveAndFailover;
     assert(l.allPassed === true, `${path}: multiWorkerMoveAndFailover.allPassed must be true`);
-    if (l.liveMove) {
-      assert(l.liveMove.fromWorker !== l.liveMove.toWorker && l.liveMove.namedStatementSurvived, `${path}: Exp L liveMove check failed`);
-    }
-    if (l.workerFailover) {
-      assert(l.workerFailover.fromWorker !== l.workerFailover.toWorker && l.workerFailover.namedStatementSurvived, `${path}: Exp L workerFailover check failed`);
-    }
+    assert(l.workerCount >= 2 && !l.skippedReason, `${path}: Exp L must run live on >=2 workers (got workerCount=${l.workerCount})`);
+    assert(
+      Boolean(l.liveMove) &&
+        l.liveMove.fromWorker !== l.liveMove.toWorker &&
+        l.liveMove.openTlsClientsPreserved >= 1 &&
+        l.liveMove.namedStatementSurvived === true,
+      `${path}: Exp L liveMove check failed`,
+    );
+    assert(
+      Boolean(l.workerFailover) &&
+        l.workerFailover.fromWorker !== l.workerFailover.toWorker &&
+        l.workerFailover.oldMachineId !== l.workerFailover.newMachineId &&
+        l.workerFailover.namedStatementSurvived === true,
+      `${path}: Exp L workerFailover check failed`,
+    );
   }
 
   const extraSummary = [
@@ -363,6 +373,9 @@ function verifyProof(path) {
     data.ebpfIsolationAndSecrets ? `eBPF+Secrets+Auth OK` : null,
     data.extendedQueryRehydration
       ? `Parse/Bind+SET (${data.extendedQueryRehydration.statementsRehydrated} rehydrated, 0 drops)`
+      : null,
+    data.multiWorkerMoveAndFailover?.liveMove && data.multiWorkerMoveAndFailover?.workerFailover
+      ? `2-worker move ${data.multiWorkerMoveAndFailover.liveMove.durationMs}ms + failover ${data.multiWorkerMoveAndFailover.workerFailover.failoverMs}ms (0 drops)`
       : null,
   ]
     .filter(Boolean)
