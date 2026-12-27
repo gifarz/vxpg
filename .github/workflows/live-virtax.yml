@@ -128,7 +128,7 @@ jobs:
           if-no-files-found: ignore
 
   live-2worker-exp-l:
-    name: Live 2-Worker NVMe-oF TCP Proof (Exp L: 5x Move + 3x Failover under 8 Active TLS Writers)
+    name: "Live 2-Worker NVMe-oF TCP Proof (Exp L — 5x Move + 3x Failover, 8 Active TLS Writers)"
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-26.04
     timeout-minutes: 45

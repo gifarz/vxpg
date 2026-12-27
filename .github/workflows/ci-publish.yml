@@ -71,8 +71,8 @@ jobs:
             -c shared_buffers=32MB -c shared_preload_libraries=vxpg_cow
           trap 'docker logs vxpg-cow-ci | tail -n 40 || true; docker rm -f vxpg-cow-ci 2>/dev/null || true' EXIT
 
-          for i in $(seq 1 40); do
-            if docker exec vxpg-cow-ci pg_isready -U postgres >/dev/null 2>&1; then break; fi
+          for i in $(seq 1 60); do
+            if docker exec vxpg-cow-ci pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then break; fi
             sleep 0.5
           done
 
