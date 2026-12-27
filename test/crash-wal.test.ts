@@ -278,6 +278,7 @@ describe("SQLite WAL Crash-Atomic Recovery under real OS SIGKILL", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
+    StateStore.closeAll();
     while (cleanups.length > 0) {
       await cleanups.pop()!();
     }

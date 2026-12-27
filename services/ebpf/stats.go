@@ -16,32 +16,38 @@ import (
 const (
 	PolicyModeObserve      uint32 = 0
 	PolicyModePgOnlyEgress uint32 = 1
+
+	PolicyFlagAllowOutboundPg uint32 = 1 << 0
 )
 
-// TapStats matches struct tap_stats_t in vxpg_tap.bpf.c (104 bytes, 8-byte aligned).
+// TapStats matches struct tap_stats_t in vxpg_tap.bpf.c (136 bytes, 8-byte aligned).
 type TapStats struct {
-	PgRxBytes            uint64
-	PgTxBytes            uint64
-	PgPackets            uint64
-	PgTcpRstCount        uint64
-	AllTcpRxBytes        uint64
-	AllTcpTxBytes        uint64
-	AllTcpPackets        uint64
-	AllTcpRstCount       uint64
-	LastPgNs             uint64
-	Ipv6TcpPackets       uint64
-	PolicyDroppedPackets uint64
-	PolicyDroppedBytes   uint64
-	LastGuestIPv4        uint32
-	ReservedPad          uint32
+	PgRxBytes              uint64
+	PgTxBytes              uint64
+	PgPackets              uint64
+	PgTcpRstCount          uint64
+	AllTcpRxBytes          uint64
+	AllTcpTxBytes          uint64
+	AllTcpPackets          uint64
+	AllTcpRstCount         uint64
+	LastPgNs               uint64
+	Ipv6TcpPackets         uint64
+	PolicyDroppedPackets   uint64
+	PolicyDroppedBytes     uint64
+	PolicyDroppedNonTcp    uint64
+	PolicyDroppedFrag      uint64
+	PolicyDroppedSpoof     uint64
+	PolicyDroppedConntrack uint64
+	LastGuestIPv4          uint32
+	ReservedPad            uint32
 }
 
 // TapPolicy matches struct tap_policy_t in vxpg_tap.bpf.c (16 bytes).
 type TapPolicy struct {
-	Mode        uint32
-	AllowedPort uint32
-	Reserved0   uint32
-	Reserved1   uint32
+	Mode              uint32
+	AllowedPort       uint32
+	ExpectedGuestIPv4 uint32
+	Flags             uint32
 }
 
 type TapAttribution struct {
@@ -52,46 +58,57 @@ type TapAttribution struct {
 }
 
 type IfaceTapSnapshot struct {
-	IfIndex              uint32   `json:"ifindex"`
-	IfName               string   `json:"ifname"`
-	VmmPID               int      `json:"vmmPid,omitempty"`
-	GuestIP              string   `json:"guestIp,omitempty"`
-	MachineID            string   `json:"machineId,omitempty"`
-	BranchName           string   `json:"branchName,omitempty"`
-	PolicyMode           string   `json:"policyMode,omitempty"`
-	PgRxBytes            uint64   `json:"pgRxBytes"`
-	PgTxBytes            uint64   `json:"pgTxBytes"`
-	PgPackets            uint64   `json:"pgPackets"`
-	PgTcpRstCount        uint64   `json:"pgTcpRstCount"`
-	AllTcpRxBytes        uint64   `json:"allTcpRxBytes"`
-	AllTcpTxBytes        uint64   `json:"allTcpTxBytes"`
-	AllTcpPackets        uint64   `json:"allTcpPackets"`
-	AllTcpRstCount       uint64   `json:"allTcpRstCount"`
-	Ipv6TcpPackets       uint64   `json:"ipv6TcpPackets,omitempty"`
-	PolicyDroppedPackets uint64   `json:"policyDroppedPackets"`
-	PolicyDroppedBytes   uint64   `json:"policyDroppedBytes"`
-	LastPgNs             uint64   `json:"lastPgNs,omitempty"`
-	IdleSeconds          *float64 `json:"idleSeconds,omitempty"`
+	IfIndex                uint32   `json:"ifindex"`
+	IfName                 string   `json:"ifname"`
+	VmmPID                 int      `json:"vmmPid,omitempty"`
+	GuestIP                string   `json:"guestIp,omitempty"`
+	ExpectedGuestIP        string   `json:"expectedGuestIp,omitempty"`
+	MachineID              string   `json:"machineId,omitempty"`
+	BranchName             string   `json:"branchName,omitempty"`
+	PolicyMode             string   `json:"policyMode,omitempty"`
+	AllowOutboundPg        bool     `json:"allowOutboundPg,omitempty"`
+	PgRxBytes              uint64   `json:"pgRxBytes"`
+	PgTxBytes              uint64   `json:"pgTxBytes"`
+	PgPackets              uint64   `json:"pgPackets"`
+	PgTcpRstCount          uint64   `json:"pgTcpRstCount"`
+	AllTcpRxBytes          uint64   `json:"allTcpRxBytes"`
+	AllTcpTxBytes          uint64   `json:"allTcpTxBytes"`
+	AllTcpPackets          uint64   `json:"allTcpPackets"`
+	AllTcpRstCount         uint64   `json:"allTcpRstCount"`
+	Ipv6TcpPackets         uint64   `json:"ipv6TcpPackets,omitempty"`
+	PolicyDroppedPackets   uint64   `json:"policyDroppedPackets"`
+	PolicyDroppedBytes     uint64   `json:"policyDroppedBytes"`
+	PolicyDroppedNonTcp    uint64   `json:"policyDroppedNonTcp,omitempty"`
+	PolicyDroppedFrag      uint64   `json:"policyDroppedFrag,omitempty"`
+	PolicyDroppedSpoof     uint64   `json:"policyDroppedSpoof,omitempty"`
+	PolicyDroppedConntrack uint64   `json:"policyDroppedConntrack,omitempty"`
+	LastPgNs               uint64   `json:"lastPgNs,omitempty"`
+	IdleSeconds            *float64 `json:"idleSeconds,omitempty"`
 }
 
 type TapProbeSnapshot struct {
-	Attached                  bool               `json:"attached"`
-	ProbeKind                 string             `json:"probeKind"`
-	Timestamp                 string             `json:"timestamp"`
-	PinnedMapPath             string             `json:"pinnedMapPath,omitempty"`
-	AttachedIfaces            int                `json:"attachedIfaces"`
-	TotalIfacesSeen           int                `json:"totalIfacesSeen"`
-	ActivePolicyIfaces        int                `json:"activePolicyIfaces"`
-	TotalPgRxBytes            uint64             `json:"totalPgRxBytes"`
-	TotalPgTxBytes            uint64             `json:"totalPgTxBytes"`
-	TotalPgPackets            uint64             `json:"totalPgPackets"`
-	TotalPgTcpRst             uint64             `json:"totalPgTcpRst"`
-	TotalTcpPkts              uint64             `json:"totalAllTcpPackets"`
-	TotalAllTcpRst            uint64             `json:"totalAllTcpRst"`
-	TotalIpv6TcpPackets       uint64             `json:"totalIpv6TcpPackets"`
-	TotalPolicyDroppedPackets uint64             `json:"totalPolicyDroppedPackets"`
-	TotalPolicyDroppedBytes   uint64             `json:"totalPolicyDroppedBytes"`
-	Interfaces                []IfaceTapSnapshot `json:"interfaces"`
+	Attached                    bool               `json:"attached"`
+	ProbeKind                   string             `json:"probeKind"`
+	Timestamp                   string             `json:"timestamp"`
+	PinnedMapPath               string             `json:"pinnedMapPath,omitempty"`
+	AttachedIfaces              int                `json:"attachedIfaces"`
+	TotalIfacesSeen             int                `json:"totalIfacesSeen"`
+	ActivePolicyIfaces          int                `json:"activePolicyIfaces"`
+	StatefulFirewall            bool               `json:"statefulFirewall"`
+	TotalPgRxBytes              uint64             `json:"totalPgRxBytes"`
+	TotalPgTxBytes              uint64             `json:"totalPgTxBytes"`
+	TotalPgPackets              uint64             `json:"totalPgPackets"`
+	TotalPgTcpRst               uint64             `json:"totalPgTcpRst"`
+	TotalTcpPkts                uint64             `json:"totalAllTcpPackets"`
+	TotalAllTcpRst              uint64             `json:"totalAllTcpRst"`
+	TotalIpv6TcpPackets         uint64             `json:"totalIpv6TcpPackets"`
+	TotalPolicyDroppedPackets   uint64             `json:"totalPolicyDroppedPackets"`
+	TotalPolicyDroppedBytes     uint64             `json:"totalPolicyDroppedBytes"`
+	TotalPolicyDroppedNonTcp    uint64             `json:"totalPolicyDroppedNonTcp"`
+	TotalPolicyDroppedFrag      uint64             `json:"totalPolicyDroppedFrag"`
+	TotalPolicyDroppedSpoof     uint64             `json:"totalPolicyDroppedSpoof"`
+	TotalPolicyDroppedConntrack uint64             `json:"totalPolicyDroppedConntrack"`
+	Interfaces                  []IfaceTapSnapshot `json:"interfaces"`
 }
 
 func PolicyModeName(mode uint32) string {
@@ -126,6 +143,20 @@ func FormatIPv4FromBPF(raw uint32) string {
 	return net.IPv4(b[0], b[1], b[2], b[3]).String()
 }
 
+// ParseIPv4ToBPF converts dotted-quad IPv4 into the exact __u32 representation
+// matching ip->saddr inside the kernel eBPF program.
+func ParseIPv4ToBPF(ipStr string) uint32 {
+	ip := net.ParseIP(strings.TrimSpace(strings.TrimPrefix(ipStr, "::ffff:")))
+	if ip == nil {
+		return 0
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return 0
+	}
+	return binary.NativeEndian.Uint32(v4)
+}
+
 // AggregatePerCPU sums per-CPU BPF_MAP_TYPE_PERCPU_HASH entries into a single TapStats
 // while preserving the latest non-zero monotonic ktime_ns timestamp and observed guest IPv4.
 func AggregatePerCPU(perCPU []TapStats) TapStats {
@@ -143,6 +174,10 @@ func AggregatePerCPU(perCPU []TapStats) TapStats {
 		out.Ipv6TcpPackets += c.Ipv6TcpPackets
 		out.PolicyDroppedPackets += c.PolicyDroppedPackets
 		out.PolicyDroppedBytes += c.PolicyDroppedBytes
+		out.PolicyDroppedNonTcp += c.PolicyDroppedNonTcp
+		out.PolicyDroppedFrag += c.PolicyDroppedFrag
+		out.PolicyDroppedSpoof += c.PolicyDroppedSpoof
+		out.PolicyDroppedConntrack += c.PolicyDroppedConntrack
 		if c.LastPgNs > out.LastPgNs {
 			out.LastPgNs = c.LastPgNs
 		}
@@ -171,22 +206,27 @@ func BuildSnapshotWithRetired(pinnedPath string, nowKtimeNs uint64, entries []If
 		totalIfacesSeen = len(entries)
 	}
 	snap := TapProbeSnapshot{
-		Attached:                  true,
-		ProbeKind:                 "tcx-ebpf",
-		Timestamp:                 time.Now().UTC().Format(time.RFC3339Nano),
-		PinnedMapPath:             pinnedPath,
-		AttachedIfaces:            len(entries),
-		TotalIfacesSeen:           totalIfacesSeen,
-		TotalPgRxBytes:            retired.PgRxBytes,
-		TotalPgTxBytes:            retired.PgTxBytes,
-		TotalPgPackets:            retired.PgPackets,
-		TotalPgTcpRst:             retired.PgTcpRstCount,
-		TotalTcpPkts:              retired.AllTcpPackets,
-		TotalAllTcpRst:            retired.AllTcpRstCount,
-		TotalIpv6TcpPackets:       retired.Ipv6TcpPackets,
-		TotalPolicyDroppedPackets: retired.PolicyDroppedPackets,
-		TotalPolicyDroppedBytes:   retired.PolicyDroppedBytes,
-		Interfaces:                entries,
+		Attached:                    true,
+		ProbeKind:                   "tcx-ebpf",
+		Timestamp:                   time.Now().UTC().Format(time.RFC3339Nano),
+		PinnedMapPath:               pinnedPath,
+		AttachedIfaces:              len(entries),
+		TotalIfacesSeen:             totalIfacesSeen,
+		StatefulFirewall:            true,
+		TotalPgRxBytes:              retired.PgRxBytes,
+		TotalPgTxBytes:              retired.PgTxBytes,
+		TotalPgPackets:              retired.PgPackets,
+		TotalPgTcpRst:               retired.PgTcpRstCount,
+		TotalTcpPkts:                retired.AllTcpPackets,
+		TotalAllTcpRst:              retired.AllTcpRstCount,
+		TotalIpv6TcpPackets:         retired.Ipv6TcpPackets,
+		TotalPolicyDroppedPackets:   retired.PolicyDroppedPackets,
+		TotalPolicyDroppedBytes:     retired.PolicyDroppedBytes,
+		TotalPolicyDroppedNonTcp:    retired.PolicyDroppedNonTcp,
+		TotalPolicyDroppedFrag:      retired.PolicyDroppedFrag,
+		TotalPolicyDroppedSpoof:     retired.PolicyDroppedSpoof,
+		TotalPolicyDroppedConntrack: retired.PolicyDroppedConntrack,
+		Interfaces:                  entries,
 	}
 	for i := range snap.Interfaces {
 		e := &snap.Interfaces[i]
@@ -206,6 +246,10 @@ func BuildSnapshotWithRetired(pinnedPath string, nowKtimeNs uint64, entries []If
 		snap.TotalIpv6TcpPackets += e.Ipv6TcpPackets
 		snap.TotalPolicyDroppedPackets += e.PolicyDroppedPackets
 		snap.TotalPolicyDroppedBytes += e.PolicyDroppedBytes
+		snap.TotalPolicyDroppedNonTcp += e.PolicyDroppedNonTcp
+		snap.TotalPolicyDroppedFrag += e.PolicyDroppedFrag
+		snap.TotalPolicyDroppedSpoof += e.PolicyDroppedSpoof
+		snap.TotalPolicyDroppedConntrack += e.PolicyDroppedConntrack
 	}
 	return snap
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -46,17 +48,61 @@ type verifiedEvent struct {
 	ForkAudit    json.RawMessage `json:"forkAudit,omitempty"`
 }
 
+type hostConfigFile struct {
+	Service        string `json:"service,omitempty"`
+	Version        string `json:"version,omitempty"`
+	AdminListen    string `json:"adminListen,omitempty"`
+	AdminSocket    string `json:"adminSocket,omitempty"`
+	AdminToken     string `json:"adminToken,omitempty"`
+	AdminTokenFile string `json:"adminTokenFile,omitempty"`
+	TapAdminToken  string `json:"tapAdminToken,omitempty"`
+}
+
+type adminEndpoints struct {
+	ProcRoot       string
+	TapProbeURL    string
+	TapPolicyURL   string
+	TapStatsFile   string
+	TapAdminToken  string
+	VirtaxCtrlURL  string
+	VirtaxCtrlFile string
+	AdminToken     string
+}
+
 type hostState struct {
-	mu          sync.Mutex
-	seq         uint64
-	events      []verifiedEvent
-	counts      map[string]uint64
-	seen        map[string]string
-	ipToMachine map[string]string
-	machineToIP map[string]string
-	tapAttrURL  string
-	hosted      hostedpb.HostedClient
-	cfgJSON     json.RawMessage
+	mu            sync.Mutex
+	seq           uint64
+	events        []verifiedEvent
+	counts        map[string]uint64
+	seen          map[string]string
+	ipToMachine   map[string]string
+	machineToIP   map[string]string
+	tapAttrURL    string
+	tapAdminToken string
+	hosted        hostedpb.HostedClient
+	cfgJSON       json.RawMessage // sanitized public config (never contains admin tokens)
+}
+
+func sanitizePublicConfig(raw []byte) json.RawMessage {
+	if len(raw) == 0 {
+		return json.RawMessage(`null`)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return json.RawMessage(`null`)
+	}
+	for _, secretKey := range []string{
+		"adminToken", "admin_token", "adminTokenFile", "admin_token_file",
+		"tapAdminToken", "tap_admin_token", "token", "secret",
+		"adminListen", "adminSocket",
+	} {
+		delete(obj, secretKey)
+	}
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return json.RawMessage(`null`)
+	}
+	return json.RawMessage(b)
 }
 
 func (s *hostState) recordWhoIsBinding(ip string, who placedIdentity, syncPush bool) {
@@ -71,6 +117,7 @@ func (s *hostState) recordWhoIsBinding(ip string, who placedIdentity, syncPush b
 	s.ipToMachine[ip] = who.ID
 	s.machineToIP[who.ID] = ip
 	attrURL := s.tapAttrURL
+	tapTok := s.tapAdminToken
 	s.mu.Unlock()
 
 	if attrURL == "" {
@@ -85,8 +132,16 @@ func (s *hostState) recordWhoIsBinding(ip string, who placedIdentity, syncPush b
 		if err != nil {
 			return
 		}
+		req, err := http.NewRequest(http.MethodPost, attrURL, strings.NewReader(string(payload)))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if tapTok != "" {
+			req.Header.Set("Authorization", "Bearer "+tapTok)
+		}
 		client := &http.Client{Timeout: 300 * time.Millisecond}
-		resp, err := client.Post(attrURL, "application/json", strings.NewReader(string(payload)))
+		resp, err := client.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
 		}
@@ -170,53 +225,44 @@ func callerIP(r *http.Request) string {
 	return strings.TrimPrefix(host, "::ffff:")
 }
 
+func isLoopbackOrUnixCaller(r *http.Request) bool {
+	if r.RemoteAddr == "" || r.RemoteAddr == "@" {
+		return true
+	}
+	ip := net.ParseIP(callerIP(r))
+	return ip != nil && ip.IsLoopback()
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func main() {
-	listenAddr := flag.String("listen", "169.254.169.254", "IPv4 address to bind port 80")
-	configPath := flag.String("config", "", "path to JSON config file")
-	workerSock := flag.String("worker", "", "path to virtax-worker Hosted gRPC Unix socket")
-	flag.Parse()
-
-	cfgRaw := json.RawMessage(`null`)
-	if *configPath != "" {
-		if b, err := os.ReadFile(*configPath); err == nil && len(b) > 0 {
-			cfgRaw = json.RawMessage(b)
-		}
+func (s *hostState) snapshotSeen() (map[string]string, map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := make(map[string]string, len(s.seen))
+	for k, v := range s.seen {
+		cp[k] = v
 	}
-
-	conn, err := grpc.NewClient(
-		"unix://"+*workerSock,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-	if err != nil {
-		log.Fatalf("dial worker socket %s: %v", *workerSock, err)
+	ipCp := make(map[string]string, len(s.ipToMachine))
+	for k, v := range s.ipToMachine {
+		ipCp[k] = v
 	}
-	defer conn.Close()
+	return cp, ipCp
+}
 
-	tapAttrURL := os.Getenv("VXPG_TAP_ATTR_URL")
-	if tapAttrURL == "" {
-		tapAttrURL = "http://127.0.0.1:9464/attribute"
-	}
-
-	st := &hostState{
-		counts:      make(map[string]uint64),
-		seen:        make(map[string]string),
-		ipToMachine: make(map[string]string),
-		machineToIP: make(map[string]string),
-		tapAttrURL:  tapAttrURL,
-		hosted:      hostedpb.NewHostedClient(conn),
-		cfgJSON:     cfgRaw,
-	}
-
+// buildGuestMux serves ONLY the guest-scoped VirtaX metadata surface on 169.254.169.254:80:
+// GET /health, GET /identity (caller's own WhoIs), and POST /event (stamped with caller's
+// WhoIs identity). All control/admin endpoints (/tap-policy, /probe, /events, /cow-telemetry,
+// /metrics, /attribute) are strictly rejected with 403 Forbidden so no compromised guest VM or
+// SQL superuser can disable eBPF TCX_DROP or inspect sibling branches.
+func buildGuestMux(st *hostState) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "service": "vxpg-host"})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "service": "vxpg-host", "surface": "guest-scoped"})
 	})
 
 	mux.HandleFunc("GET /identity", func(w http.ResponseWriter, r *http.Request) {
@@ -294,7 +340,60 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "seq": ev.Seq, "verifiedMachineId": who.ID})
 	})
 
-	mux.HandleFunc("GET /events", func(w http.ResponseWriter, _ *http.Request) {
+	denyGuestAdmin := func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("endpoint %s %s is disabled on guest metadata listener 169.254.169.254:80; use the authenticated host-only admin listener", r.Method, r.URL.Path),
+		})
+	}
+	for _, p := range []string{"/tap-policy", "/probe", "/events", "/cow-telemetry", "/metrics", "/attribute"} {
+		mux.HandleFunc(p, denyGuestAdmin)
+	}
+
+	return mux
+}
+
+func requireAdminAuth(token string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if token != "" {
+			hdr := r.Header.Get("Authorization")
+			if !strings.HasPrefix(hdr, "Bearer ") {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "missing Bearer admin token"})
+				return
+			}
+			got := strings.TrimPrefix(hdr, "Bearer ")
+			if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "invalid Bearer admin token"})
+				return
+			}
+		} else if !isLoopbackOrUnixCaller(r) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "host admin listener without VXPG_HOST_ADMIN_TOKEN accepts loopback/unix callers only"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+// buildAdminMux serves the privileged worker-host admin surface (events, guest probe,
+// kernel CoW/eBPF telemetry, active eBPF tap-policy enforcement, and Prometheus metrics)
+// strictly on the host-only admin listener / Unix socket with constant-time Bearer auth.
+func buildAdminMux(st *hostState, ep adminEndpoints) *http.ServeMux {
+	mux := http.NewServeMux()
+	procRoot := ep.ProcRoot
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          true,
+			"service":     "vxpg-host",
+			"surface":     "host-admin",
+			"authEnabled": ep.AdminToken != "",
+		})
+	})
+
+	mux.HandleFunc("GET /events", requireAdminAuth(ep.AdminToken, func(w http.ResponseWriter, _ *http.Request) {
 		st.mu.Lock()
 		events := make([]verifiedEvent, len(st.events))
 		copy(events, st.events)
@@ -308,9 +407,9 @@ func main() {
 			"machines": machines,
 			"events":   events,
 		})
-	})
+	}))
 
-	mux.HandleFunc("GET /probe", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /probe", requireAdminAuth(ep.AdminToken, func(w http.ResponseWriter, r *http.Request) {
 		machineID := r.URL.Query().Get("machine")
 		if machineID == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing ?machine=<id>"})
@@ -331,70 +430,32 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(payload))
-	})
+	}))
 
-	tapProbeURL := os.Getenv("VXPG_TAP_PROBE_URL")
-	if tapProbeURL == "" {
-		tapProbeURL = "http://127.0.0.1:9464/tap-stats"
-	}
-	tapPolicyURL := os.Getenv("VXPG_TAP_POLICY_URL")
-	if tapPolicyURL == "" {
-		tapPolicyURL = "http://127.0.0.1:9464/policy"
-	}
-	tapStatsFile := os.Getenv("VXPG_TAP_STATS_FILE")
-	if tapStatsFile == "" {
-		tapStatsFile = "/run/vxpg-tap-stats.json"
-	}
-	virtaxCtrlURL := os.Getenv("VXPG_VIRTAX_CONTROL_URL")
-	if virtaxCtrlURL == "" {
-		virtaxCtrlURL = "http://127.0.0.1:9464/virtax-control"
-	}
-	virtaxCtrlFile := os.Getenv("VXPG_VIRTAX_CONTROL_FILE")
-	if virtaxCtrlFile == "" {
-		virtaxCtrlFile = "/run/vxpg-virtax-control.json"
-	}
-
-	snapshotSeen := func() (map[string]string, map[string]string) {
-		st.mu.Lock()
-		defer st.mu.Unlock()
-		cp := make(map[string]string, len(st.seen))
-		for k, v := range st.seen {
-			cp[k] = v
+	mux.HandleFunc("POST /attribute", requireAdminAuth(ep.AdminToken, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			IP          string `json:"ip"`
+			MachineID   string `json:"machineId"`
+			MachineName string `json:"machineName"`
 		}
-		ipCp := make(map[string]string, len(st.ipToMachine))
-		for k, v := range st.ipToMachine {
-			ipCp[k] = v
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
 		}
-		return cp, ipCp
-	}
+		st.recordWhoIsBinding(req.IP, placedIdentity{ID: req.MachineID, Name: req.MachineName}, true)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip": req.IP, "machineId": req.MachineID})
+	}))
 
-	mux.HandleFunc("GET /cow-telemetry", func(w http.ResponseWriter, r *http.Request) {
-		ip := callerIP(r)
-		if ip != "" {
-			ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
-			if who, err := st.whoIs(ctx, ip); err == nil {
-				st.recordWhoIsBinding(ip, who, true)
-			}
-			cancel()
-		}
-		seen, ipMap := snapshotSeen()
-		writeJSON(w, http.StatusOK, collectFullCowTelemetry("/proc", tapProbeURL, tapStatsFile, virtaxCtrlURL, virtaxCtrlFile, seen, ipMap))
-	})
+	mux.HandleFunc("GET /cow-telemetry", requireAdminAuth(ep.AdminToken, func(w http.ResponseWriter, _ *http.Request) {
+		seen, ipMap := st.snapshotSeen()
+		writeJSON(w, http.StatusOK, collectFullCowTelemetry(procRoot, ep.TapProbeURL, ep.TapStatsFile, ep.VirtaxCtrlURL, ep.VirtaxCtrlFile, seen, ipMap))
+	}))
 
-	mux.HandleFunc("POST /tap-policy", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /tap-policy", requireAdminAuth(ep.AdminToken, func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
-		}
-		// Refresh caller WhoIs binding synchronously and enrich payload with known guestIp if targeting machineId.
-		ip := callerIP(r)
-		if ip != "" {
-			ctx, cancel := context.WithTimeout(r.Context(), 800*time.Millisecond)
-			if who, err := st.whoIs(ctx, ip); err == nil {
-				st.recordWhoIsBinding(ip, who, true)
-			}
-			cancel()
 		}
 		var payloadMap map[string]any
 		if json.Unmarshal(body, &payloadMap) == nil {
@@ -412,8 +473,17 @@ func main() {
 				}
 			}
 		}
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, ep.TapPolicyURL, strings.NewReader(string(body)))
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if ep.TapAdminToken != "" {
+			req.Header.Set("Authorization", "Bearer "+ep.TapAdminToken)
+		}
 		client := &http.Client{Timeout: 2 * time.Second}
-		resp, err := client.Post(tapPolicyURL, "application/json", strings.NewReader(string(body)))
+		resp, err := client.Do(req)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -423,9 +493,9 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(respBytes)
-	})
+	}))
 
-	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /metrics", requireAdminAuth(ep.AdminToken, func(w http.ResponseWriter, _ *http.Request) {
 		st.mu.Lock()
 		keys := make([]string, 0, len(st.counts))
 		for k := range st.counts {
@@ -445,8 +515,8 @@ func main() {
 		fmt.Fprintf(&b, "vxpg_machines_seen %d\n", len(st.seen))
 		st.mu.Unlock()
 
-		seen, ipMap := snapshotSeen()
-		cow := collectFullCowTelemetry("/proc", tapProbeURL, tapStatsFile, virtaxCtrlURL, virtaxCtrlFile, seen, ipMap)
+		seen, ipMap := st.snapshotSeen()
+		cow := collectFullCowTelemetry(procRoot, ep.TapProbeURL, ep.TapStatsFile, ep.VirtaxCtrlURL, ep.VirtaxCtrlFile, seen, ipMap)
 		b.WriteString("# HELP vxpg_worker_mem_used_bytes Worker host memory currently in use (MemTotal - MemAvailable).\n")
 		b.WriteString("# TYPE vxpg_worker_mem_used_bytes gauge\n")
 		fmt.Fprintf(&b, "vxpg_worker_mem_used_bytes %d\n", cow.MemUsedKB*1024)
@@ -486,9 +556,21 @@ func main() {
 			b.WriteString("# HELP vxpg_tap_ipv6_tcp_packets_total IPv6 TCP packets counted by eBPF TCX.\n")
 			b.WriteString("# TYPE vxpg_tap_ipv6_tcp_packets_total counter\n")
 			fmt.Fprintf(&b, "vxpg_tap_ipv6_tcp_packets_total %d\n", cow.EbpfTap.TotalIpv6TcpPackets)
-			b.WriteString("# HELP vxpg_tap_policy_dropped_packets_total Outbound TCP packets dropped in-kernel by active TCX_DROP policy.\n")
+			b.WriteString("# HELP vxpg_tap_policy_dropped_packets_total Outbound packets dropped in-kernel by active stateful TCX_DROP firewall.\n")
 			b.WriteString("# TYPE vxpg_tap_policy_dropped_packets_total counter\n")
 			fmt.Fprintf(&b, "vxpg_tap_policy_dropped_packets_total %d\n", cow.EbpfTap.TotalPolicyDroppedPackets)
+			b.WriteString("# HELP vxpg_tap_policy_dropped_non_tcp_total Non-TCP/L2 packets dropped by default-deny TCX firewall.\n")
+			b.WriteString("# TYPE vxpg_tap_policy_dropped_non_tcp_total counter\n")
+			fmt.Fprintf(&b, "vxpg_tap_policy_dropped_non_tcp_total %d\n", cow.EbpfTap.TotalPolicyDroppedNonTcp)
+			b.WriteString("# HELP vxpg_tap_policy_dropped_frag_total IPv4 fragments / IPv6 extension-header packets dropped by TCX firewall.\n")
+			b.WriteString("# TYPE vxpg_tap_policy_dropped_frag_total counter\n")
+			fmt.Fprintf(&b, "vxpg_tap_policy_dropped_frag_total %d\n", cow.EbpfTap.TotalPolicyDroppedFrag)
+			b.WriteString("# HELP vxpg_tap_policy_dropped_spoof_total Source-IP spoofed packets dropped by WhoIs anti-spoof TCX check.\n")
+			b.WriteString("# TYPE vxpg_tap_policy_dropped_spoof_total counter\n")
+			fmt.Fprintf(&b, "vxpg_tap_policy_dropped_spoof_total %d\n", cow.EbpfTap.TotalPolicyDroppedSpoof)
+			b.WriteString("# HELP vxpg_tap_policy_dropped_conntrack_total Unsolicited outbound port-5432 packets dropped by stateful pg_conntrack.\n")
+			b.WriteString("# TYPE vxpg_tap_policy_dropped_conntrack_total counter\n")
+			fmt.Fprintf(&b, "vxpg_tap_policy_dropped_conntrack_total %d\n", cow.EbpfTap.TotalPolicyDroppedConntrack)
 			for _, ifc := range cow.EbpfTap.Interfaces {
 				if ifc.IdleSeconds != nil {
 					fmt.Fprintf(&b, "vxpg_tap_idle_seconds{iface=%q,machine=%q,branch=%q} %.3f\n", ifc.IfName, ifc.MachineID, ifc.BranchName, *ifc.IdleSeconds)
@@ -515,11 +597,164 @@ func main() {
 
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		_, _ = w.Write([]byte(b.String()))
+	}))
+
+	return mux
+}
+
+func loadTokenFromFile(path string) string {
+	if path == "" {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func main() {
+	listenAddr := flag.String("listen", "169.254.169.254", "Guest-scoped IPv4 metadata address to bind port 80 (/health, /identity, /event ONLY)")
+	adminListen := flag.String("admin-listen", os.Getenv("VXPG_HOST_ADMIN_LISTEN"), "Host-only authenticated admin TCP listen address (default 127.0.0.1:9465)")
+	adminSocket := flag.String("admin-socket", os.Getenv("VXPG_HOST_ADMIN_SOCKET"), "Optional host-only admin Unix domain socket path")
+	adminTokenFlag := flag.String("admin-token", os.Getenv("VXPG_HOST_ADMIN_TOKEN"), "Bearer token required on host-only admin endpoints")
+	adminTokenFile := flag.String("admin-token-file", os.Getenv("VXPG_HOST_ADMIN_TOKEN_FILE"), "Path to file containing host-only admin Bearer token")
+	configPath := flag.String("config", "", "path to JSON config file")
+	workerSock := flag.String("worker", "", "path to virtax-worker Hosted gRPC Unix socket")
+	flag.Parse()
+
+	var parsedCfg hostConfigFile
+	var publicCfg json.RawMessage = json.RawMessage(`null`)
+	if *configPath != "" {
+		if b, err := os.ReadFile(*configPath); err == nil && len(b) > 0 {
+			_ = json.Unmarshal(b, &parsedCfg)
+			publicCfg = sanitizePublicConfig(b)
+		}
+	}
+
+	resolvedAdminListen := strings.TrimSpace(*adminListen)
+	if resolvedAdminListen == "" {
+		resolvedAdminListen = strings.TrimSpace(parsedCfg.AdminListen)
+	}
+	if resolvedAdminListen == "" {
+		resolvedAdminListen = "127.0.0.1:9465"
+	}
+
+	resolvedAdminSocket := strings.TrimSpace(*adminSocket)
+	if resolvedAdminSocket == "" {
+		resolvedAdminSocket = strings.TrimSpace(parsedCfg.AdminSocket)
+	}
+
+	resolvedAdminToken := strings.TrimSpace(*adminTokenFlag)
+	if resolvedAdminToken == "" {
+		resolvedAdminToken = loadTokenFromFile(strings.TrimSpace(*adminTokenFile))
+	}
+	if resolvedAdminToken == "" {
+		resolvedAdminToken = loadTokenFromFile(strings.TrimSpace(parsedCfg.AdminTokenFile))
+	}
+	if resolvedAdminToken == "" {
+		resolvedAdminToken = strings.TrimSpace(parsedCfg.AdminToken)
+	}
+	if resolvedAdminToken == "" {
+		// Check conventional host-only token file placed by vxpg bootstrap / ./try
+		resolvedAdminToken = loadTokenFromFile("/run/vxpg-host-admin.token")
+	}
+
+	resolvedTapToken := strings.TrimSpace(os.Getenv("VXPG_TAP_ADMIN_TOKEN"))
+	if resolvedTapToken == "" {
+		resolvedTapToken = strings.TrimSpace(parsedCfg.TapAdminToken)
+	}
+	if resolvedTapToken == "" {
+		resolvedTapToken = resolvedAdminToken
+	}
+
+	conn, err := grpc.NewClient(
+		"unix://"+*workerSock,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		log.Fatalf("dial worker socket %s: %v", *workerSock, err)
+	}
+	defer conn.Close()
+
+	tapAttrURL := os.Getenv("VXPG_TAP_ATTR_URL")
+	if tapAttrURL == "" {
+		tapAttrURL = "http://127.0.0.1:9464/attribute"
+	}
+
+	st := &hostState{
+		counts:        make(map[string]uint64),
+		seen:          make(map[string]string),
+		ipToMachine:   make(map[string]string),
+		machineToIP:   make(map[string]string),
+		tapAttrURL:    tapAttrURL,
+		tapAdminToken: resolvedTapToken,
+		hosted:        hostedpb.NewHostedClient(conn),
+		cfgJSON:       publicCfg,
+	}
+
+	tapProbeURL := os.Getenv("VXPG_TAP_PROBE_URL")
+	if tapProbeURL == "" {
+		tapProbeURL = "http://127.0.0.1:9464/tap-stats"
+	}
+	tapPolicyURL := os.Getenv("VXPG_TAP_POLICY_URL")
+	if tapPolicyURL == "" {
+		tapPolicyURL = "http://127.0.0.1:9464/policy"
+	}
+	tapStatsFile := os.Getenv("VXPG_TAP_STATS_FILE")
+	if tapStatsFile == "" {
+		tapStatsFile = "/run/vxpg-tap-stats.json"
+	}
+	virtaxCtrlURL := os.Getenv("VXPG_VIRTAX_CONTROL_URL")
+	if virtaxCtrlURL == "" {
+		virtaxCtrlURL = "http://127.0.0.1:9464/virtax-control"
+	}
+	virtaxCtrlFile := os.Getenv("VXPG_VIRTAX_CONTROL_FILE")
+	if virtaxCtrlFile == "" {
+		virtaxCtrlFile = "/run/vxpg-virtax-control.json"
+	}
+
+	guestMux := buildGuestMux(st)
+	adminMux := buildAdminMux(st, adminEndpoints{
+		ProcRoot:       "/proc",
+		TapProbeURL:    tapProbeURL,
+		TapPolicyURL:   tapPolicyURL,
+		TapStatsFile:   tapStatsFile,
+		TapAdminToken:  resolvedTapToken,
+		VirtaxCtrlURL:  virtaxCtrlURL,
+		VirtaxCtrlFile: virtaxCtrlFile,
+		AdminToken:     resolvedAdminToken,
 	})
 
+	if resolvedAdminSocket != "" {
+		_ = os.Remove(resolvedAdminSocket)
+		if err := os.MkdirAll(filepath.Dir(resolvedAdminSocket), 0o755); err == nil {
+			if ulis, err := net.Listen("unix", resolvedAdminSocket); err == nil {
+				_ = os.Chmod(resolvedAdminSocket, 0o660)
+				go func() {
+					log.Printf("vxpg-host admin unix socket listening on %s (auth=%v)", resolvedAdminSocket, resolvedAdminToken != "")
+					if sErr := http.Serve(ulis, adminMux); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
+						log.Printf("vxpg-host admin unix socket error: %v", sErr)
+					}
+				}()
+			} else {
+				log.Printf("vxpg-host: warning: admin unix socket %s failed: %v", resolvedAdminSocket, err)
+			}
+		}
+	}
+
+	if resolvedAdminListen != "" && !strings.EqualFold(resolvedAdminListen, "none") {
+		go func() {
+			log.Printf("vxpg-host admin TCP listening on %s (auth=%v)", resolvedAdminListen, resolvedAdminToken != "")
+			if sErr := http.ListenAndServe(resolvedAdminListen, adminMux); sErr != nil && !errors.Is(sErr, http.ErrServerClosed) {
+				log.Printf("vxpg-host admin TCP error on %s: %v", resolvedAdminListen, sErr)
+			}
+		}()
+	}
+
 	addr := net.JoinHostPort(*listenAddr, "80")
-	log.Printf("vxpg-host listening on %s (worker=%s, protoc gRPC stubs)", addr, *workerSock)
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	log.Printf("vxpg-host guest-scoped metadata listening on %s (worker=%s, admin=%s, protoc gRPC stubs)", addr, *workerSock, resolvedAdminListen)
+	if err := http.ListenAndServe(addr, guestMux); err != nil {
 		log.Fatalf("listen: %v", err)
 	}
 }

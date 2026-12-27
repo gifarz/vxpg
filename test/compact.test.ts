@@ -21,6 +21,9 @@ function makeDepthEnforcingClient() {
   const points = new Map<string, { id: string; name: string; phase: string; bootDiskId: string; disks: { boot: string } }>();
   const disks = new Map<string, { id: string; name: string; frozen: boolean }>();
   const networks = new Map<string, { id: string; name: string }>();
+  const basebackupCommandsSeen: string[] = [];
+  const addedNets: Array<{ machineId: string; network: string }> = [];
+  const removedDevices: Array<{ machineId: string; name: string }> = [];
   let maxObservedKernelDepth = 0;
 
   // Seed clean base disk & initial template depth=1
@@ -62,7 +65,14 @@ function makeDepthEnforcingClient() {
         points.set(pid, pt);
         return { arrived: pt, ...pt };
       },
-      async create(opts: { name: string; from: { kind?: string; pointId?: string; disk?: string }; labels?: Record<string, string>; tags?: string[] }) {
+      async create(opts: {
+        name: string;
+        from: { kind?: string; pointId?: string; disk?: string };
+        command?: string[];
+        devices?: Array<Record<string, unknown>>;
+        labels?: Record<string, string>;
+        tags?: string[];
+      }) {
         const depth = opts.from?.kind === "oci" ? 1 : (diskDepth.get(opts.from?.disk ?? "") ?? 1);
         if (depth > VIRTAX_MOST_COW_LAYERS) {
           throw new Error(`virtax_host.ko Unencodable::Deep: depth ${depth} > ${VIRTAX_MOST_COW_LAYERS}`);
@@ -70,9 +80,23 @@ function makeDepthEnforcingClient() {
         if (depth > maxObservedKernelDepth) maxObservedKernelDepth = depth;
         const id = `mch_${seq++}`;
         machineDepth.set(id, depth);
-        const m = { id, name: opts.name, phase: "running", labels: opts.labels, tags: opts.tags };
+        if (opts.command?.join(" ").includes("pg_basebackup")) {
+          basebackupCommandsSeen.push(opts.command.join(" "));
+        }
+        const m = { id, name: opts.name, phase: "running", devices: opts.devices ?? [], labels: opts.labels, tags: opts.tags };
         machines.set(id, m);
         return { arrived: m, ...m };
+      },
+      async addNet(id: string, opts: { network: string; egress?: boolean }) {
+        const m = machines.get(id);
+        if (!m) throw new Error(`missing machine ${id}`);
+        const dev = { kind: "net", name: "net1", network: opts.network, ip: "10.77.0.5", egress: opts.egress ?? false };
+        addedNets.push({ machineId: id, network: opts.network });
+        return { ...m, devices: [dev] };
+      },
+      async removeDevice(id: string, name: string) {
+        removedDevices.push({ machineId: id, name });
+        return machines.get(id);
       },
       async stop(id: string) {
         const m = machines.get(id);
@@ -140,6 +164,9 @@ function makeDepthEnforcingClient() {
       async list() {
         return Array.from(networks.values());
       },
+      async members(id: string) {
+        return addedNets.filter((a) => a.network === id).map((a) => ({ machine: a.machineId, net: "net1", ip: "10.77.0.5", mac: "52:54:00:00:00:05" }));
+      },
       async remove(id: string) {
         networks.delete(id);
       },
@@ -150,6 +177,9 @@ function makeDepthEnforcingClient() {
     client,
     machines,
     machineDepth,
+    basebackupCommandsSeen,
+    addedNets,
+    removedDevices,
     getMaxObservedKernelDepth: () => maxObservedKernelDepth,
   };
 }
@@ -158,6 +188,7 @@ describe("64-Layer Virtax CoW Ceiling Guard & Lineage Compaction (vxpg compact)"
   const dirs: string[] = [];
 
   afterEach(() => {
+    StateStore.closeAll();
     while (dirs.length > 0) {
       rmSync(dirs.pop()!, { recursive: true, force: true });
     }
@@ -240,9 +271,14 @@ describe("64-Layer Virtax CoW Ceiling Guard & Lineage Compaction (vxpg compact)"
     const gen65 = store.requireBranch("gen-65");
     expect(gen65.cowDepth).toBeLessThan(15); // Reset cleanly after compaction at generation 59/60!
 
-    // Explicit manual compaction on gen-65 resets it back to cowDepth=1 and copies both postgres + appdb.
+    // Explicit manual compaction on gen-65 resets it back to cowDepth=1 via VM-to-VM binary pg_basebackup
+    // (over an ephemeral isolated VirtaX network, zero bytes through Node.js, detaching cmp0 cleanly).
     const cmp = await compactBranch(mock.client, store, "gen-65", { captureSafetyPoint: true });
     expect(cmp.newCowDepth).toBe(1);
+    expect(cmp.compactionMethod).toBe("pg_basebackup-vm2vm");
+    expect(mock.basebackupCommandsSeen.length).toBeGreaterThanOrEqual(2);
+    expect(mock.basebackupCommandsSeen[0]).toContain("pg_basebackup -h \"$VXPG_SRC_IP\"");
+    expect(mock.removedDevices.some((d) => d.name === "cmp0")).toBe(true);
     expect(cmp.databasesCopied).toEqual(["postgres", "appdb"]);
     expect(store.requireBranch("gen-65").cowDepth).toBe(1);
     expect(store.requireBranch("gen-65").lastCompactedAt).toBeTruthy();

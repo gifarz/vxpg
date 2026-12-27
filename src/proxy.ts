@@ -46,7 +46,7 @@ import {
   hibernateBranch as virtaxHibernateBranch,
   moveBranch as virtaxMoveBranch,
   promoteBranch as virtaxPromoteBranch,
-  queryHostCowTelemetryFromBranch,
+  queryHostCowTelemetry,
   queryHostEventsFromBranch,
   rollbackBranch,
   runBranchSQL,
@@ -91,15 +91,15 @@ export interface RunningProxy {
   uiPort: number;
   tlsEnabled: boolean;
   mode: "multiplex" | "passthrough";
-  hibernateBranch(branchName: string): Promise<{ durationMs: number }>;
+  hibernateBranch(branchName: string, options?: { force?: boolean; drainTimeoutMs?: number }): Promise<{ durationMs: number }>;
   promoteBranch(
     source: string,
     target?: string,
-    options?: { shadowGate?: ShadowGatePolicy; captureSafetyPoint?: boolean; destroyOld?: boolean },
+    options?: { shadowGate?: ShadowGatePolicy; captureSafetyPoint?: boolean; destroyOld?: boolean; force?: boolean; drainTimeoutMs?: number },
   ): Promise<Awaited<ReturnType<typeof virtaxPromoteBranch>>>;
   moveBranch(
     branchName: string,
-    options?: { to?: NodeName; heldStillAtMostMs?: number },
+    options?: { to?: NodeName; heldStillAtMostMs?: number; force?: boolean; drainTimeoutMs?: number },
   ): Promise<Awaited<ReturnType<typeof virtaxMoveBranch>>>;
   failoverBranch(
     branchName: string,
@@ -107,7 +107,7 @@ export interface RunningProxy {
   ): Promise<Awaited<ReturnType<typeof virtaxFailoverBranch>>>;
   compactBranch(
     branchName: string,
-    options?: { captureSafetyPoint?: boolean; scrubMode?: "auto" | "extension" | "vacuum" | "none"; on?: NodeName },
+    options?: { captureSafetyPoint?: boolean; scrubMode?: "auto" | "extension" | "vacuum" | "none"; on?: NodeName; force?: boolean; drainTimeoutMs?: number },
   ): Promise<Awaited<ReturnType<typeof virtaxCompactBranch>>>;
   startShadow(
     sourceBranch: string,
@@ -377,7 +377,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     }
   };
 
-  const acquireDrain = async (branchName: string, timeoutMs = 15_000): Promise<() => void> => {
+  const acquireDrain = async (
+    branchName: string,
+    options: { timeoutMs?: number; force?: boolean } = {},
+  ): Promise<() => void> => {
+    const timeoutMs = options.timeoutMs ?? 15_000;
+    const force = options.force === true;
     await waitDrainClear(branchName);
     let releaseFn!: () => void;
     const promise = new Promise<void>((resolve) => {
@@ -385,7 +390,17 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     });
     drainGates.set(branchName, { promise, release: releaseFn });
 
+    const releaseGate = () => {
+      const gate = drainGates.get(branchName);
+      if (gate) {
+        drainGates.delete(branchName);
+        gate.release();
+      }
+    };
+
     // Wait for any in-flight SQL transactions on this branch to reach ReadyForQuery('I').
+    // Fail closed when activeTxns > 0 after timeout unless `force: true` is explicitly passed
+    // so planned hibernate/move/promote/compact never sever an active SQL transaction.
     if ((activeTxns.get(branchName) ?? 0) > 0) {
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, timeoutMs);
@@ -397,15 +412,16 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         });
         txnZeroWaiters.set(branchName, list);
       });
+      const remaining = activeTxns.get(branchName) ?? 0;
+      if (remaining > 0 && !force) {
+        releaseGate();
+        throw new Error(
+          `Drain timed out after ${timeoutMs} ms on branch "${branchName}" with ${remaining} active transaction(s) still open; pass force=true (--force) to override`,
+        );
+      }
     }
 
-    return () => {
-      const gate = drainGates.get(branchName);
-      if (gate) {
-        drainGates.delete(branchName);
-        gate.release();
-      }
-    };
+    return releaseGate;
   };
 
   const closeIdleBackendsForMachine = async (machineId: string): Promise<void> => {
@@ -509,13 +525,21 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     return task;
   };
 
-  const drainAndHibernate = async (branchName: string, auto = false): Promise<{ branch: ReturnType<StateStore["requireBranch"]>; durationMs: number }> => {
+  const drainAndHibernate = async (
+    branchName: string,
+    auto = false,
+    hibOpts?: { force?: boolean; drainTimeoutMs?: number },
+  ): Promise<{ branch: ReturnType<StateStore["requireBranch"]>; durationMs: number }> => {
     if (inflightHibernates.has(branchName)) {
       throw new Error(`Branch "${branchName}" is already hibernating`);
     }
     inflightHibernates.add(branchName);
-    const release = await acquireDrain(branchName);
+    let release: (() => void) | undefined;
     try {
+      release = await acquireDrain(branchName, {
+        force: hibOpts?.force,
+        timeoutMs: hibOpts?.drainTimeoutMs,
+      });
       store.reload();
       const b = store.requireBranch(branchName);
       await closeIdleBackendsForMachine(b.machineId);
@@ -530,7 +554,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       });
       return result;
     } finally {
-      release();
+      release?.();
       inflightHibernates.delete(branchName);
     }
   };
@@ -624,7 +648,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   const drainAndPromote = async (
     source: string,
     target = "main",
-    promoteOpts?: { shadowGate?: ShadowGatePolicy; captureSafetyPoint?: boolean; destroyOld?: boolean },
+    promoteOpts?: { shadowGate?: ShadowGatePolicy; captureSafetyPoint?: boolean; destroyOld?: boolean; force?: boolean; drainTimeoutMs?: number },
   ) => {
     if (promoteOpts?.shadowGate) {
       const activeSess = shadowSessions.get(target);
@@ -658,7 +682,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       }
     }
 
-    const release = await acquireDrain(target);
+    const release = await acquireDrain(target, {
+      force: promoteOpts?.force,
+      timeoutMs: promoteOpts?.drainTimeoutMs,
+    });
     try {
       store.reload();
       const oldTarget = store.getBranch(target);
@@ -685,9 +712,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
   const drainAndMove = async (
     branchName: string,
-    moveOpts?: { to?: NodeName; heldStillAtMostMs?: number },
+    moveOpts?: { to?: NodeName; heldStillAtMostMs?: number; force?: boolean; drainTimeoutMs?: number },
   ) => {
-    const release = await acquireDrain(branchName);
+    const release = await acquireDrain(branchName, {
+      force: moveOpts?.force,
+      timeoutMs: moveOpts?.drainTimeoutMs,
+    });
     try {
       store.reload();
       const existing = store.requireBranch(branchName);
@@ -711,7 +741,8 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     branchName: string,
     foOpts?: { to?: NodeName; fromPointId?: string },
   ) => {
-    const release = await acquireDrain(branchName);
+    // Emergency worker-loss failover forces drain clear after brief grace since dead worker backends cannot respond.
+    const release = await acquireDrain(branchName, { force: true, timeoutMs: 250 });
     try {
       store.reload();
       const existing = store.requireBranch(branchName);
@@ -733,9 +764,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
   const drainAndCompact = async (
     branchName: string,
-    compactOpts?: { captureSafetyPoint?: boolean; scrubMode?: "auto" | "extension" | "vacuum" | "none"; on?: NodeName },
+    compactOpts?: { captureSafetyPoint?: boolean; scrubMode?: "auto" | "extension" | "vacuum" | "none"; on?: NodeName; force?: boolean; drainTimeoutMs?: number },
   ) => {
-    const release = await acquireDrain(branchName);
+    const release = await acquireDrain(branchName, {
+      force: compactOpts?.force,
+      timeoutMs: compactOpts?.drainTimeoutMs,
+    });
     try {
       store.reload();
       const existing = store.requireBranch(branchName);
@@ -1634,7 +1668,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     try {
       const nowMs = Date.now();
       if (nowMs - cachedEbpfTapAt > 2000) {
-        const tel = (await queryHostCowTelemetryFromBranch(client, store, b.name)) as {
+        const tel = (await queryHostCowTelemetry(b.workerNode)) as {
           ebpfTap?: {
             attached?: boolean;
             interfaces?: Array<{ machineId?: string; branchName?: string; idleSeconds?: number }>;
@@ -1791,12 +1825,8 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       }
 
       if (req.method === "GET" && url.pathname === "/api/cow-telemetry") {
-        const running = store.listBranches().find((b) => b.lastPhase === "running");
-        if (!running) {
-          json(res, 200, { vmms: [], note: "No running branch to query vxpg-host /cow-telemetry" });
-          return;
-        }
-        const cowData = await queryHostCowTelemetryFromBranch(client, store, running.name);
+        const workerNode = url.searchParams.get("worker") ?? store.listBranches().find((b) => b.lastPhase === "running")?.workerNode;
+        const cowData = await queryHostCowTelemetry(workerNode);
         json(res, 200, cowData);
         return;
       }
@@ -2001,18 +2031,18 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     uiPort: typeof uiAddr === "object" && uiAddr ? uiAddr.port : uiPort,
     tlsEnabled,
     mode,
-    async hibernateBranch(branchName: string) {
-      const r = await drainAndHibernate(branchName, false);
+    async hibernateBranch(branchName: string, hibOpts?: { force?: boolean; drainTimeoutMs?: number }) {
+      const r = await drainAndHibernate(branchName, false, hibOpts);
       return { durationMs: r.durationMs };
     },
     async promoteBranch(
       source: string,
       target = "main",
-      promoteOpts?: { shadowGate?: ShadowGatePolicy; captureSafetyPoint?: boolean; destroyOld?: boolean },
+      promoteOpts?: { shadowGate?: ShadowGatePolicy; captureSafetyPoint?: boolean; destroyOld?: boolean; force?: boolean; drainTimeoutMs?: number },
     ) {
       return drainAndPromote(source, target, promoteOpts);
     },
-    async moveBranch(branchName: string, moveOpts?: { to?: NodeName; heldStillAtMostMs?: number }) {
+    async moveBranch(branchName: string, moveOpts?: { to?: NodeName; heldStillAtMostMs?: number; force?: boolean; drainTimeoutMs?: number }) {
       return drainAndMove(branchName, moveOpts);
     },
     async failoverBranch(branchName: string, foOpts?: { to?: NodeName; fromPointId?: string }) {
@@ -2020,7 +2050,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     },
     async compactBranch(
       branchName: string,
-      compactOpts?: { captureSafetyPoint?: boolean; scrubMode?: "auto" | "extension" | "vacuum" | "none"; on?: NodeName },
+      compactOpts?: { captureSafetyPoint?: boolean; scrubMode?: "auto" | "extension" | "vacuum" | "none"; on?: NodeName; force?: boolean; drainTimeoutMs?: number },
     ) {
       return drainAndCompact(branchName, compactOpts);
     },

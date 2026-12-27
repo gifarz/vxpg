@@ -72,6 +72,8 @@ OUTSIDE_IFACE="$(ip route show default | awk '{print $5; exit}')"
 HOST_IP="$(ip -4 addr show dev "$OUTSIDE_IFACE" | awk '/inet /{sub(/\/.*/,"",$2); print $2; exit}')"
 echo "Detected OUTSIDE_IFACE=${OUTSIDE_IFACE} HOST_IP=${HOST_IP}"
 
+ADMIN_TOKEN="${VXPG_HOST_ADMIN_TOKEN:-$(openssl rand -hex 32)}"
+
 cat > "$CLUSTER_DIR/cluster.toml" <<EOF
 [release]
 url = "https://storage.googleapis.com/virtax-releases"
@@ -114,7 +116,7 @@ addresses = ["${HOST_IP}"]
 name = "vxpg-host"
 at = "169.254.169.254"
 image = "ghcr.io/${REPO_LC}/host:${IMAGE_TAG}"
-config = { service = "vxpg-host", version = "0.6.0" }
+config = { service = "vxpg-host", version = "0.8.0", adminListen = "127.0.0.1:9465", adminToken = "${ADMIN_TOKEN}" }
 
 [[cluster.guest_services]]
 name = "vxpg-guest"
@@ -129,6 +131,10 @@ echo "=== Running virtax-install up cluster.toml ==="
 API_KEY="$(cat "$CLUSTER_DIR/.virtax-state/api-key")"
 echo "VIRTAX_API=${HOST_IP}" > "$CLUSTER_DIR/env.sh"
 echo "VIRTAX_API_KEY=${API_KEY}" >> "$CLUSTER_DIR/env.sh"
+echo "VXPG_HOST_ADMIN_URL=http://127.0.0.1:9465" >> "$CLUSTER_DIR/env.sh"
+echo "VXPG_HOST_ADMIN_TOKEN=${ADMIN_TOKEN}" >> "$CLUSTER_DIR/env.sh"
+echo "VXPG_TAP_ADMIN_TOKEN=${ADMIN_TOKEN}" >> "$CLUSTER_DIR/env.sh"
+chmod 600 "$CLUSTER_DIR/env.sh"
 
 export VIRTAX_API="${HOST_IP}"
 export VIRTAX_API_KEY="${API_KEY}"

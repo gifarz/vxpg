@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -43,10 +44,12 @@ type probeDaemon struct {
 	coll            *ebpf.Collection
 	tapMap          *ebpf.Map
 	policyMap       *ebpf.Map
+	conntrackMap    *ebpf.Map
 	ingressProg     *ebpf.Program
 	egressProg      *ebpf.Program
 	attached        map[uint32]*attachedIface
 	policies        map[uint32]TapPolicy
+	pendingPolicies map[string]TapPolicy // machineId -> desired policy (persists across live move / arrival!)
 	ipBindings      map[string]whoIsBinding
 	machineToIP     map[string]string
 	defaultPolicy   uint32
@@ -121,6 +124,10 @@ func (d *probeDaemon) syncAttachments() {
 				d.retired.Ipv6TcpPackets += agg.Ipv6TcpPackets
 				d.retired.PolicyDroppedPackets += agg.PolicyDroppedPackets
 				d.retired.PolicyDroppedBytes += agg.PolicyDroppedBytes
+				d.retired.PolicyDroppedNonTcp += agg.PolicyDroppedNonTcp
+				d.retired.PolicyDroppedFrag += agg.PolicyDroppedFrag
+				d.retired.PolicyDroppedSpoof += agg.PolicyDroppedSpoof
+				d.retired.PolicyDroppedConntrack += agg.PolicyDroppedConntrack
 				if agg.LastPgNs > d.retired.LastPgNs {
 					d.retired.LastPgNs = agg.LastPgNs
 				}
@@ -164,7 +171,7 @@ func (d *probeDaemon) syncAttachments() {
 		}
 		zeros := make([]TapStats, numCPU)
 		_ = d.tapMap.Update(idx, zeros, ebpf.UpdateNoExist)
-		if d.defaultPolicy == PolicyModePgOnlyEgress {
+		if d.defaultPolicy == PolicyModePgOnlyEgress && IsVmTapInterface(name) {
 			_ = d.applyPolicyLocked(idx, TapPolicy{Mode: PolicyModePgOnlyEgress, AllowedPort: 5432})
 		}
 		d.attached[idx] = &attachedIface{
@@ -197,6 +204,12 @@ func (d *probeDaemon) registerIPBinding(ip, machineID, machineName string) {
 		UpdatedAt:   time.Now().UTC(),
 	}
 	d.machineToIP[machineID] = ip
+	if pend, ok := d.pendingPolicies[machineID]; ok {
+		if pend.ExpectedGuestIPv4 == 0 {
+			pend.ExpectedGuestIPv4 = ParseIPv4ToBPF(ip)
+			d.pendingPolicies[machineID] = pend
+		}
+	}
 	d.mu.Unlock()
 }
 
@@ -212,6 +225,10 @@ func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 	for k, v := range d.policies {
 		policiesCopy[k] = v
 	}
+	pendingCopy := make(map[string]TapPolicy, len(d.pendingPolicies))
+	for k, v := range d.pendingPolicies {
+		pendingCopy[k] = v
+	}
 	ipBindingsCopy := make(map[string]whoIsBinding, len(d.ipBindings))
 	for k, v := range d.ipBindings {
 		ipBindingsCopy[k] = v
@@ -224,6 +241,13 @@ func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 	if err != nil || numCPU <= 0 {
 		numCPU = 1
 	}
+
+	// Track any newly attributed VM TAPs that have pending policies (e.g., right after live move()).
+	type autoApply struct {
+		ifindex uint32
+		pol     TapPolicy
+	}
+	var toApply []autoApply
 
 	entries := make([]IfaceTapSnapshot, 0, len(ifaces))
 	for _, att := range ifaces {
@@ -251,27 +275,66 @@ func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 			}
 		}
 		pol := policiesCopy[att.ifindex]
+		// Auto-apply pending machine policy (e.g. pre-registered before machine.move() cutover)
+		// or upgrade ExpectedGuestIPv4 once WhoIs IP attribution arrives.
+		if machineID != "" && IsVmTapInterface(att.ifname) {
+			if pend, ok := pendingCopy[machineID]; ok {
+				wantPol := pend
+				if wantPol.ExpectedGuestIPv4 == 0 && guestIP != "" {
+					wantPol.ExpectedGuestIPv4 = ParseIPv4ToBPF(guestIP)
+				}
+				if pol != wantPol {
+					toApply = append(toApply, autoApply{ifindex: att.ifindex, pol: wantPol})
+					pol = wantPol
+				}
+			} else if pol.Mode == PolicyModePgOnlyEgress && pol.ExpectedGuestIPv4 == 0 && guestIP != "" {
+				wantPol := pol
+				wantPol.ExpectedGuestIPv4 = ParseIPv4ToBPF(guestIP)
+				toApply = append(toApply, autoApply{ifindex: att.ifindex, pol: wantPol})
+				pol = wantPol
+			}
+		}
+
 		entries = append(entries, IfaceTapSnapshot{
-			IfIndex:              att.ifindex,
-			IfName:               att.ifname,
-			VmmPID:               a.VmmPID,
-			GuestIP:              guestIP,
-			MachineID:            machineID,
-			BranchName:           branchName,
-			PolicyMode:           PolicyModeName(pol.Mode),
-			PgRxBytes:            agg.PgRxBytes,
-			PgTxBytes:            agg.PgTxBytes,
-			PgPackets:            agg.PgPackets,
-			PgTcpRstCount:        agg.PgTcpRstCount,
-			AllTcpRxBytes:        agg.AllTcpRxBytes,
-			AllTcpTxBytes:        agg.AllTcpTxBytes,
-			AllTcpPackets:        agg.AllTcpPackets,
-			AllTcpRstCount:       agg.AllTcpRstCount,
-			Ipv6TcpPackets:       agg.Ipv6TcpPackets,
-			PolicyDroppedPackets: agg.PolicyDroppedPackets,
-			PolicyDroppedBytes:   agg.PolicyDroppedBytes,
-			LastPgNs:             agg.LastPgNs,
+			IfIndex:                att.ifindex,
+			IfName:                 att.ifname,
+			VmmPID:                 a.VmmPID,
+			GuestIP:                guestIP,
+			ExpectedGuestIP:        FormatIPv4FromBPF(pol.ExpectedGuestIPv4),
+			MachineID:              machineID,
+			BranchName:             branchName,
+			PolicyMode:             PolicyModeName(pol.Mode),
+			AllowOutboundPg:        (pol.Flags & PolicyFlagAllowOutboundPg) != 0,
+			PgRxBytes:              agg.PgRxBytes,
+			PgTxBytes:              agg.PgTxBytes,
+			PgPackets:              agg.PgPackets,
+			PgTcpRstCount:          agg.PgTcpRstCount,
+			AllTcpRxBytes:          agg.AllTcpRxBytes,
+			AllTcpTxBytes:          agg.AllTcpTxBytes,
+			AllTcpPackets:          agg.AllTcpPackets,
+			AllTcpRstCount:         agg.AllTcpRstCount,
+			Ipv6TcpPackets:         agg.Ipv6TcpPackets,
+			PolicyDroppedPackets:   agg.PolicyDroppedPackets,
+			PolicyDroppedBytes:     agg.PolicyDroppedBytes,
+			PolicyDroppedNonTcp:    agg.PolicyDroppedNonTcp,
+			PolicyDroppedFrag:      agg.PolicyDroppedFrag,
+			PolicyDroppedSpoof:     agg.PolicyDroppedSpoof,
+			PolicyDroppedConntrack: agg.PolicyDroppedConntrack,
+			LastPgNs:               agg.LastPgNs,
 		})
+	}
+
+	if len(toApply) > 0 {
+		d.mu.Lock()
+		for _, item := range toApply {
+			if _, ok := d.attached[item.ifindex]; ok {
+				if err := d.applyPolicyLocked(item.ifindex, item.pol); err == nil {
+					log.Printf("vxpg-tap-probe: enforced persisted policy mode=%s expectedIp=%s on ifindex=%d",
+						PolicyModeName(item.pol.Mode), FormatIPv4FromBPF(item.pol.ExpectedGuestIPv4), item.ifindex)
+				}
+			}
+		}
+		d.mu.Unlock()
 	}
 
 	snap := BuildSnapshotWithRetired(d.pinnedPath, monotonicNowNs(), entries, retired, totalSeen)
@@ -308,6 +371,21 @@ func (d *probeDaemon) close() {
 	}
 }
 
+func requireProbeAuth(token string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if token != "" {
+			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"ok":false,"error":"unauthorized: missing or invalid bearer token"}`))
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
 func main() {
 	bpfObj := flag.String("bpf-obj", "vxpg_tap.bpf.o", "path to compiled vxpg_tap.bpf.o CO-RE eBPF object")
 	listen := flag.String("listen", "127.0.0.1:9464", "HTTP listen address for /tap-stats, /policy, and /virtax-control")
@@ -317,6 +395,7 @@ func main() {
 	prefixes := flag.String("iface-prefixes", "virtax,vx,tap,vmtap,vm", "comma-separated TAP interface prefixes")
 	explicit := flag.String("ifaces", "", "optional comma-separated explicit interfaces (e.g. lo for tests)")
 	defaultPol := flag.String("default-policy", "observe", "default TCX policy for newly attached TAPs: observe | pg-only")
+	adminToken := flag.String("admin-token", os.Getenv("VXPG_TAP_ADMIN_TOKEN"), "optional Bearer token required for mutating /policy and /attribute requests")
 	pollMs := flag.Int("poll-ms", 250, "interface discovery and stats refresh interval in ms")
 	flag.Parse()
 
@@ -341,9 +420,10 @@ func main() {
 	egProg := coll.Programs["vxpg_tcx_egress"]
 	tapMap := coll.Maps["tap_stats"]
 	policyMap := coll.Maps["tap_policy"]
-	if inProg == nil || egProg == nil || tapMap == nil || policyMap == nil {
+	conntrackMap := coll.Maps["pg_conntrack"]
+	if inProg == nil || egProg == nil || tapMap == nil || policyMap == nil || conntrackMap == nil {
 		coll.Close()
-		log.Fatalf("missing expected BPF symbols (vxpg_tcx_ingress, vxpg_tcx_egress, tap_stats, tap_policy) in %s", *bpfObj)
+		log.Fatalf("missing expected BPF symbols (vxpg_tcx_ingress, vxpg_tcx_egress, tap_stats, tap_policy, pg_conntrack) in %s", *bpfObj)
 	}
 
 	pinned := ""
@@ -372,21 +452,23 @@ func main() {
 	}
 
 	daemon := &probeDaemon{
-		coll:          coll,
-		tapMap:        tapMap,
-		policyMap:     policyMap,
-		ingressProg:   inProg,
-		egressProg:    egProg,
-		attached:      make(map[uint32]*attachedIface),
-		policies:      make(map[uint32]TapPolicy),
-		ipBindings:    make(map[string]whoIsBinding),
-		machineToIP:   make(map[string]string),
-		defaultPolicy: defMode,
-		pinnedPath:    pinned,
-		statsFile:     *statsFile,
-		ctrlFile:      *ctrlFile,
-		prefixes:      prefList,
-		explicitIfs:   expList,
+		coll:            coll,
+		tapMap:          tapMap,
+		policyMap:       policyMap,
+		conntrackMap:    conntrackMap,
+		ingressProg:     inProg,
+		egressProg:      egProg,
+		attached:        make(map[uint32]*attachedIface),
+		policies:        make(map[uint32]TapPolicy),
+		pendingPolicies: make(map[string]TapPolicy),
+		ipBindings:      make(map[string]whoIsBinding),
+		machineToIP:     make(map[string]string),
+		defaultPolicy:   defMode,
+		pinnedPath:      pinned,
+		statsFile:       *statsFile,
+		ctrlFile:        *ctrlFile,
+		prefixes:        prefList,
+		explicitIfs:     expList,
 	}
 	defer daemon.close()
 
@@ -394,10 +476,12 @@ func main() {
 	daemon.collectSnapshot()
 	daemon.collectVirtaxControl()
 
+	tok := strings.TrimSpace(*adminToken)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"service":"vxpg-tap-probe","probeKind":"tcx-ebpf","virtaxControl":true}`))
+		_, _ = w.Write([]byte(`{"ok":true,"service":"vxpg-tap-probe","probeKind":"tcx-ebpf","statefulFirewall":true,"virtaxControl":true}`))
 	})
 	mux.HandleFunc("GET /tap-stats", func(w http.ResponseWriter, _ *http.Request) {
 		daemon.syncAttachments()
@@ -410,7 +494,7 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(snap)
 	})
-	mux.HandleFunc("POST /attribute", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /attribute", requireProbeAuth(tok, func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			IP          string `json:"ip"`
 			MachineID   string `json:"machineId"`
@@ -422,18 +506,20 @@ func main() {
 			return
 		}
 		daemon.registerIPBinding(req.IP, req.MachineID, req.MachineName)
+		daemon.collectSnapshot()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "ip": req.IP, "machineId": req.MachineID})
-	})
-	mux.HandleFunc("POST /policy", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("POST /policy", requireProbeAuth(tok, func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			IfIndex     uint32 `json:"ifindex"`
-			IfName      string `json:"ifname"`
-			MachineID   string `json:"machineId"`
-			GuestIP     string `json:"guestIp"`
-			All         bool   `json:"all"`
-			Mode        string `json:"mode"` // "pg-only" | "observe"
-			AllowedPort uint32 `json:"allowedPort"`
+			IfIndex         uint32 `json:"ifindex"`
+			IfName          string `json:"ifname"`
+			MachineID       string `json:"machineId"`
+			GuestIP         string `json:"guestIp"`
+			All             bool   `json:"all"`
+			Mode            string `json:"mode"` // "pg-only" | "observe"
+			AllowedPort     uint32 `json:"allowedPort"`
+			AllowOutboundPg bool   `json:"allowOutboundPg"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -447,29 +533,62 @@ func main() {
 		if strings.EqualFold(strings.TrimSpace(req.Mode), "pg-only") {
 			mode = PolicyModePgOnlyEgress
 		}
-		pol := TapPolicy{Mode: mode, AllowedPort: req.AllowedPort}
+		var flags uint32
+		if req.AllowOutboundPg {
+			flags |= PolicyFlagAllowOutboundPg
+		}
+		pol := TapPolicy{
+			Mode:              mode,
+			AllowedPort:       req.AllowedPort,
+			ExpectedGuestIPv4: ParseIPv4ToBPF(req.GuestIP),
+			Flags:             flags,
+		}
 
 		daemon.syncAttachments()
 		snap := daemon.collectSnapshot()
 
 		daemon.mu.Lock()
-		var targets []uint32
-		var targetNames []string
+		if req.MachineID != "" {
+			if pol.ExpectedGuestIPv4 == 0 {
+				if knownIP := daemon.machineToIP[req.MachineID]; knownIP != "" {
+					pol.ExpectedGuestIPv4 = ParseIPv4ToBPF(knownIP)
+				}
+			}
+			if mode == PolicyModeObserve {
+				delete(daemon.pendingPolicies, req.MachineID)
+			} else {
+				daemon.pendingPolicies[req.MachineID] = pol
+			}
+		}
+
+		type applyTarget struct {
+			ifindex uint32
+			ifname  string
+			guestIP string
+		}
+		var targets []applyTarget
 		matchedBy := ""
 		if req.All {
 			matchedBy = "all"
-			for idx, att := range daemon.attached {
-				if mode == PolicyModeObserve || IsVmTapInterface(att.ifname) {
-					targets = append(targets, idx)
-					targetNames = append(targetNames, att.ifname)
+			for _, ifc := range snap.Interfaces {
+				if mode == PolicyModeObserve || IsVmTapInterface(ifc.IfName) {
+					targets = append(targets, applyTarget{ifindex: ifc.IfIndex, ifname: ifc.IfName, guestIP: ifc.GuestIP})
 				}
 			}
 		} else if req.IfIndex > 0 {
 			matchedBy = "ifindex"
-			targets = append(targets, req.IfIndex)
-			if att, ok := daemon.attached[req.IfIndex]; ok {
-				targetNames = append(targetNames, att.ifname)
+			name := ""
+			gip := req.GuestIP
+			for _, ifc := range snap.Interfaces {
+				if ifc.IfIndex == req.IfIndex {
+					name = ifc.IfName
+					if gip == "" {
+						gip = ifc.GuestIP
+					}
+					break
+				}
 			}
+			targets = append(targets, applyTarget{ifindex: req.IfIndex, ifname: name, guestIP: gip})
 		} else {
 			wantIP := strings.TrimSpace(req.GuestIP)
 			if wantIP == "" && req.MachineID != "" {
@@ -478,31 +597,34 @@ func main() {
 			for _, ifc := range snap.Interfaces {
 				if req.IfName != "" && ifc.IfName == req.IfName {
 					matchedBy = "ifname"
-					targets = append(targets, ifc.IfIndex)
-					targetNames = append(targetNames, ifc.IfName)
+					targets = append(targets, applyTarget{ifindex: ifc.IfIndex, ifname: ifc.IfName, guestIP: ifc.GuestIP})
 				} else if req.MachineID != "" && ifc.MachineID == req.MachineID && IsVmTapInterface(ifc.IfName) {
 					matchedBy = "machineId"
-					targets = append(targets, ifc.IfIndex)
-					targetNames = append(targetNames, ifc.IfName)
+					targets = append(targets, applyTarget{ifindex: ifc.IfIndex, ifname: ifc.IfName, guestIP: ifc.GuestIP})
 				} else if wantIP != "" && ifc.GuestIP == wantIP && IsVmTapInterface(ifc.IfName) {
 					matchedBy = "guestIp"
-					targets = append(targets, ifc.IfIndex)
-					targetNames = append(targetNames, ifc.IfName)
+					targets = append(targets, applyTarget{ifindex: ifc.IfIndex, ifname: ifc.IfName, guestIP: ifc.GuestIP})
 				}
 			}
 		}
 		applied := make([]uint32, 0, len(targets))
 		appliedNames := make([]string, 0, len(targets))
 		var lastErr error
-		for i, idx := range targets {
-			if err := daemon.applyPolicyLocked(idx, pol); err != nil {
+		for _, tgt := range targets {
+			perTapPol := pol
+			if perTapPol.ExpectedGuestIPv4 == 0 && tgt.guestIP != "" {
+				perTapPol.ExpectedGuestIPv4 = ParseIPv4ToBPF(tgt.guestIP)
+			}
+			if err := daemon.applyPolicyLocked(tgt.ifindex, perTapPol); err != nil {
 				lastErr = err
 			} else {
-				applied = append(applied, idx)
-				if i < len(targetNames) {
-					appliedNames = append(appliedNames, targetNames[i])
-				}
+				applied = append(applied, tgt.ifindex)
+				appliedNames = append(appliedNames, tgt.ifname)
 			}
+		}
+		pending := req.MachineID != "" && len(applied) == 0 && mode == PolicyModePgOnlyEgress
+		if pending && matchedBy == "" {
+			matchedBy = "pending-machineId"
 		}
 		daemon.mu.Unlock()
 
@@ -516,14 +638,17 @@ func main() {
 			"ok":               true,
 			"mode":             PolicyModeName(mode),
 			"matchedBy":        matchedBy,
+			"pending":          pending,
+			"expectedGuestIp":  FormatIPv4FromBPF(pol.ExpectedGuestIPv4),
 			"appliedIfindexes": applied,
 			"appliedIfnames":   appliedNames,
 		})
-	})
+	}))
 
 	srv := &http.Server{Addr: *listen, Handler: mux}
 	go func() {
-		log.Printf("vxpg-tap-probe serving TCX eBPF + /dev/virtax-control on http://%s (bpf=%s, pin=%s)", *listen, *bpfObj, pinned)
+		log.Printf("vxpg-tap-probe serving stateful TCX eBPF firewall + /dev/virtax-control on http://%s (bpf=%s, pin=%s, auth=%v)",
+			*listen, *bpfObj, pinned, tok != "")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http listen %s: %v", *listen, err)
 		}

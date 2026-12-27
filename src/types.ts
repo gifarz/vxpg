@@ -14,6 +14,22 @@ export interface PointRecord {
   note?: string;
 }
 
+export interface BranchTapPolicy {
+  mode: "pg-only" | "observe";
+  allowedPort?: number;
+  allowOutboundPg?: boolean;
+}
+
+export interface BranchSyncWal {
+  walDiskId: string;
+  walMachineId: string;
+  walWorkerNode: string;
+  replNetworkId: string;
+  slotName: string;
+  primaryReplNetName?: string;
+  enabledAt: string;
+}
+
 export interface BranchRecord {
   name: string;
   machineId: string;
@@ -43,6 +59,8 @@ export interface BranchRecord {
   guestServiceEnabled: boolean;
   promotedFrom?: string;
   previousMachineId?: string;
+  tapPolicy?: BranchTapPolicy;
+  syncWal?: BranchSyncWal;
 }
 
 export interface TemplateRecord {
@@ -88,6 +106,7 @@ export interface ForkAudit {
   machineId: string;
   whoIsVerified: boolean;
   terminatedBackends: number;
+  terminatedWalsenders?: number;
   droppedReplicationSlots: number;
   disabledSubscriptions: number;
   inRecovery: boolean;
@@ -95,6 +114,7 @@ export interface ForkAudit {
   writeProbeOk: boolean;
   prngEpochBumped?: boolean;
   forkEpoch?: number;
+  lineageDatabases?: string[];
   lsn: string;
   auditErrors?: string[];
 }

@@ -73,19 +73,23 @@ jobs:
 
       - name: Start CO-RE eBPF TCX + /dev/virtax-control probe on live VirtaX worker
         run: |
+          set -a
+          source "$HOME/virtax-ci/env.sh"
+          set +a
           sudo ./services/ebpf/vxpg-tap-probe \
             --bpf-obj "$PWD/services/ebpf/vxpg_tap.bpf.o" \
             --listen 127.0.0.1:9464 \
             --pin /sys/fs/bpf/vxpg_tap_stats \
             --stats-file /run/vxpg-tap-stats.json \
             --virtax-control-file /run/vxpg-virtax-control.json \
+            --admin-token "$VXPG_TAP_ADMIN_TOKEN" \
             >/tmp/vxpg-tap-probe.log 2>&1 &
           sleep 1
           curl -fsS http://127.0.0.1:9464/health
           echo ""
           curl -fsS http://127.0.0.1:9464/virtax-control
           echo ""
-          curl -fsS http://127.0.0.1:9464/tap-stats
+          curl -fsS -H "Authorization: Bearer ${VXPG_HOST_ADMIN_TOKEN}" http://127.0.0.1:9465/health
           echo ""
 
       - name: Run live vxpg doctor, L1 bench, and full KVM proof suite (Exp A-K + Exp M v2 n=5)
@@ -137,12 +141,27 @@ jobs:
             .cowExtensionAndPrng.pressureAndMultiDb.allPassed == true and
             .cowExtensionAndPrng.pressureAndMultiDb.buffersSkippedEvicted > 0 and
             .cowExtensionAndPrng.pressureAndMultiDb.sharedBlksRead == 0 and
+            .cowExtensionAndPrng.pressureAndMultiDb.visibilityMapPagesSet > 0 and
+            .cowExtensionAndPrng.pressureAndMultiDb.sharedCatalogBuffersScanned > 0 and
             .cowExtensionAndPrng.virtaxControl.available == true and
             .cowExtensionAndPrng.ebpfActivePolicy.allPassed == true and
             .cowExtensionAndPrng.ebpfActivePolicy.targetedByMachineId == true and
             .cowExtensionAndPrng.ebpfActivePolicy.siblingUnrestrictedObserved == true and
+            .cowExtensionAndPrng.ebpfActivePolicy.policyDroppedNonTcpDelta >= 1 and
+            .cowExtensionAndPrng.ebpfActivePolicy.policyDroppedFragDelta >= 1 and
+            .cowExtensionAndPrng.ebpfActivePolicy.policyDroppedSpoofDelta >= 1 and
+            .cowExtensionAndPrng.ebpfActivePolicy.policyDroppedConntrackDelta >= 1 and
+            .cowExtensionAndPrng.ebpfActivePolicy.inboundPgConntrackPassed == true and
+            .cowExtensionAndPrng.ebpfActivePolicy.guestMetadataAdminBlocked.tapPolicyStatus403 == true and
+            .cowExtensionAndPrng.ebpfActivePolicy.guestMetadataAdminBlocked.probeStatus403 == true and
+            .cowExtensionAndPrng.ebpfActivePolicy.guestMetadataAdminBlocked.eventsStatus403 == true and
+            .cowExtensionAndPrng.ebpfActivePolicy.guestMetadataAdminBlocked.cowTelemetryStatus403 == true and
+            .cowExtensionAndPrng.ebpfActivePolicy.guestMetadataAdminBlocked.identityStatus200NoSecretLeak == true and
             .cowExtensionAndPrng.ebpfTap.attributedIfaces >= 2 and
-            .cowExtensionAndPrng.liveCompaction.allPassed == true
+            .cowExtensionAndPrng.liveCompaction.allPassed == true and
+            .cowExtensionAndPrng.liveCompaction.compactionMethod == "pg_basebackup-vm2vm" and
+            .cowExtensionAndPrng.liveCompaction.customRoleAndGrantsPreserved == true and
+            .cowExtensionAndPrng.liveCompaction.postCompactGenerationsReached >= 65
           ' /tmp/ci-live-proof.json >/dev/null
 
           echo "## Live VirtaX L1 KVM Proof & Benchmark Summary" >> "$GITHUB_STEP_SUMMARY"
@@ -222,6 +241,8 @@ jobs:
           source "$HOME/virtax-2w-ci/env.sh"
           set +a
           export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
+          REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          export VXPG_PG_IMAGE="ghcr.io/${REPO_LC}/pg17:${IMAGE_TAG}"
           export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 2-Worker Nested KVM NVMe-oF TCP (2x 4vCPU/5GiB)"
 
           node dist/cli.js init --force --memory 512
@@ -233,7 +254,7 @@ jobs:
             --failovers "$EXP_L_FAILOVERS" \
             --out /tmp/ci-2worker-exp-l.json | tee /tmp/ci-2worker-exp-l.log
 
-          echo "=== Verifying 2-worker active-load Exp L assertions ==="
+          echo "=== Verifying 2-worker active-load Exp L (RPO=0) assertions ==="
           jq -e --argjson m "$EXP_L_MOVES" --argjson f "$EXP_L_FAILOVERS" --argjson c "$EXP_L_CLIENTS" '
             .multiWorkerMoveAndFailover |
             .allPassed == true and
@@ -247,6 +268,7 @@ jobs:
             .ledgerConserved == true and
             .amcheckHeapCorruptions == 0 and
             .amcheckIndexOk == true and
+            (.failoverRuns | all(.walReplayMode == "sync-wal-disk-rpo0" and .rpoSeconds == 0 and (.postPointLostCommits // 0) == 0)) and
             (.virtaxControlWorkers | length >= 2)
           ' /tmp/ci-2worker-exp-l.json >/dev/null
 

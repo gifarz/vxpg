@@ -26,24 +26,30 @@ type lineageRow struct {
 }
 
 type cowScrubResult struct {
-	Mode                  string   `json:"mode"`
-	DatabasesScrubbed     []string `json:"databasesScrubbed,omitempty"`
-	BuffersScanned        int64    `json:"buffersScanned,omitempty"`
-	HeapBuffersScanned    int64    `json:"heapBuffersScanned,omitempty"`
-	BuffersDirtied        int64    `json:"buffersDirtied,omitempty"`
-	BuffersSkippedEvicted int64    `json:"buffersSkippedEvicted,omitempty"`
-	BuffersSkippedRewrite int64    `json:"buffersSkippedRewrite,omitempty"`
-	SharedBlksRead        int64    `json:"sharedBlksRead"`
-	TuplesHinted          int64    `json:"tuplesHinted,omitempty"`
-	RelationsVisited      int64    `json:"relationsVisited,omitempty"`
-	ElapsedMs             float64  `json:"elapsedMs,omitempty"`
-	ShmemActive           bool     `json:"shmemActive,omitempty"`
+	Mode                        string   `json:"mode"`
+	DatabasesScrubbed           []string `json:"databasesScrubbed,omitempty"`
+	BuffersScanned              int64    `json:"buffersScanned,omitempty"`
+	HeapBuffersScanned          int64    `json:"heapBuffersScanned,omitempty"`
+	SharedCatalogBuffersScanned int64    `json:"sharedCatalogBuffersScanned,omitempty"`
+	SharedCatalogBuffersDirtied int64    `json:"sharedCatalogBuffersDirtied,omitempty"`
+	BuffersDirtied              int64    `json:"buffersDirtied,omitempty"`
+	BuffersSkippedEvicted       int64    `json:"buffersSkippedEvicted,omitempty"`
+	BuffersSkippedRewrite       int64    `json:"buffersSkippedRewrite,omitempty"`
+	SharedBlksRead              int64    `json:"sharedBlksRead"`
+	TuplesHinted                int64    `json:"tuplesHinted,omitempty"`
+	VisibilityMapPagesSet       int64    `json:"visibilityMapPagesSet,omitempty"`
+	IndexPagesScanned           int64    `json:"indexPagesScanned,omitempty"`
+	IndexTuplesHinted           int64    `json:"indexTuplesHinted,omitempty"`
+	RelationsVisited            int64    `json:"relationsVisited,omitempty"`
+	ElapsedMs                   float64  `json:"elapsedMs,omitempty"`
+	ShmemActive                 bool     `json:"shmemActive,omitempty"`
 }
 
 type forkAudit struct {
 	MachineID             string   `json:"machineId"`
 	WhoIsVerified         bool     `json:"whoIsVerified"`
 	TerminatedBackends    int64    `json:"terminatedBackends"`
+	TerminatedWalsenders  int64    `json:"terminatedWalsenders,omitempty"`
 	DroppedReplSlots      int64    `json:"droppedReplicationSlots"`
 	DisabledSubscriptions int64    `json:"disabledSubscriptions"`
 	InRecovery            bool     `json:"inRecovery"`
@@ -51,6 +57,7 @@ type forkAudit struct {
 	WriteProbeOK          bool     `json:"writeProbeOk"`
 	PrngEpochBumped       bool     `json:"prngEpochBumped,omitempty"`
 	ForkEpoch             int64    `json:"forkEpoch,omitempty"`
+	LineageDatabases      []string `json:"lineageDatabases,omitempty"`
 	LSN                   string   `json:"lsn"`
 	AuditErrors           []string `json:"auditErrors,omitempty"`
 }
@@ -236,11 +243,16 @@ func runCowExtensionScrub(ctx context.Context, password string) (*cowScrubResult
 			agg.BuffersScanned = one.BuffersScanned
 		}
 		agg.HeapBuffersScanned += one.HeapBuffersScanned
+		agg.SharedCatalogBuffersScanned += one.SharedCatalogBuffersScanned
+		agg.SharedCatalogBuffersDirtied += one.SharedCatalogBuffersDirtied
 		agg.BuffersDirtied += one.BuffersDirtied
 		agg.BuffersSkippedEvicted += one.BuffersSkippedEvicted
 		agg.BuffersSkippedRewrite += one.BuffersSkippedRewrite
 		agg.SharedBlksRead += one.SharedBlksRead
 		agg.TuplesHinted += one.TuplesHinted
+		agg.VisibilityMapPagesSet += one.VisibilityMapPagesSet
+		agg.IndexPagesScanned += one.IndexPagesScanned
+		agg.IndexTuplesHinted += one.IndexTuplesHinted
 		agg.RelationsVisited += one.RelationsVisited
 		agg.ElapsedMs += one.ElapsedMs
 		if one.ShmemActive {
@@ -410,7 +422,8 @@ func handleForkHookPG(ctx context.Context, password, machineID string, whoIsVeri
 	}
 	defer conn.Close(ctx)
 
-	// Terminate inherited client backends from parent point so stale sessions cannot linger.
+	// Terminate inherited client backends AND active walsenders from parent point so
+	// stale sessions cannot linger and forked VMs never stream WAL to parent standbys.
 	var termCount int64
 	if err := conn.QueryRow(ctx, `
 		SELECT count(*)::bigint FROM (
@@ -424,6 +437,21 @@ func handleForkHookPG(ctx context.Context, password, machineID string, whoIsVeri
 		audit.AuditErrors = append(audit.AuditErrors, "terminate_backends: "+err.Error())
 	} else {
 		audit.TerminatedBackends = termCount
+	}
+
+	var termWalsenders int64
+	if err := conn.QueryRow(ctx, `
+		SELECT count(*)::bigint FROM (
+			SELECT pg_terminate_backend(pid) AS ok
+			FROM pg_stat_activity
+			WHERE pid <> pg_backend_pid()
+			  AND backend_type = 'walsender'
+		) t
+		WHERE ok
+	`).Scan(&termWalsenders); err != nil {
+		audit.AuditErrors = append(audit.AuditErrors, "terminate_walsenders: "+err.Error())
+	} else {
+		audit.TerminatedWalsenders = termWalsenders
 	}
 
 	// Drop inherited inactive replication slots so forks cannot collide with parent slots.
@@ -525,6 +553,31 @@ func handleForkHookPG(ctx context.Context, password, machineID string, whoIsVeri
 			machineID, "forked-from-point", audit.LSN,
 		); err != nil {
 			audit.AuditErrors = append(audit.AuditErrors, "insert_lineage: "+err.Error())
+		} else {
+			audit.LineageDatabases = append(audit.LineageDatabases, "postgres")
+		}
+	}
+
+	// Also stamp _vxpg_lineage in every non-template user database (e.g. appdb) so lineage
+	// provenance is visible inside application databases without switching to "postgres".
+	if userDBs, dbErr := listUserDatabases(ctx, password); dbErr == nil {
+		for _, db := range userDBs {
+			if db == "postgres" {
+				continue
+			}
+			uconn, uErr := connectPG(ctx, password, db)
+			if uErr != nil {
+				continue
+			}
+			if ensureLineageTable(ctx, uconn) == nil {
+				if _, insErr := uconn.Exec(ctx,
+					"INSERT INTO _vxpg_lineage (machine_id, event, lsn) VALUES ($1, $2, $3)",
+					machineID, "forked-from-point", audit.LSN,
+				); insErr == nil {
+					audit.LineageDatabases = append(audit.LineageDatabases, db)
+				}
+			}
+			_ = uconn.Close(ctx)
 		}
 	}
 	return audit, nil

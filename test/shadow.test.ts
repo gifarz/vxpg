@@ -410,6 +410,7 @@ describe("TLS+SCRAM Wire-Level Traffic Shadowing & Promote Gate", () => {
 
   afterEach(async () => {
     while (proxies.length > 0) await proxies.pop()!.close();
+    StateStore.closeAll();
     while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
   });
 

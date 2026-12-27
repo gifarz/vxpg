@@ -28,6 +28,7 @@ describe("StateStore (SQLite WAL Ledger)", () => {
   const dirs: string[] = [];
 
   afterEach(() => {
+    StateStore.closeAll();
     for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
   });
 

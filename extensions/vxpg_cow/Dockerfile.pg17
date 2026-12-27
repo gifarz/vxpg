@@ -1,6 +1,6 @@
 FROM postgres:17-alpine AS build
 
-RUN apk add --no-cache build-base clang llvm make
+RUN apk add --no-cache build-base clang llvm make openssl-dev
 
 WORKDIR /src/vxpg_cow
 COPY Makefile vxpg_cow.control vxpg_cow--0.1.sql vxpg_cow.c ./
@@ -9,6 +9,10 @@ RUN make USE_PGXS=1 with_llvm=no && \
     make USE_PGXS=1 with_llvm=no install
 
 FROM postgres:17-alpine
+
+# Include e2fsprogs (mkfs.ext4/blkid) + util-linux (mount/umount) for standalone VirtaX
+# RPO=0 synchronous WAL Disks, plus iproute2/python3 for in-guest firewall verification.
+RUN apk add --no-cache e2fsprogs util-linux iproute2 python3
 
 COPY --from=build /usr/local/lib/postgresql/vxpg_cow.so /usr/local/lib/postgresql/vxpg_cow.so
 COPY --from=build /usr/local/share/postgresql/extension/vxpg_cow.control /usr/local/share/postgresql/extension/vxpg_cow.control

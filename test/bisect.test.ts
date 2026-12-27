@@ -91,6 +91,7 @@ describe("O(log N) VirtaX CoW Point Bisector (vxpg bisect)", () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
+    StateStore.closeAll();
     while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
   });
 

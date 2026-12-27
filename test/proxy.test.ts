@@ -501,6 +501,7 @@ describe("Multiplexed TLS PostgreSQL v3 Proxy", () => {
     while (proxies.length > 0) {
       await proxies.pop()!.close();
     }
+    StateStore.closeAll();
     while (tempDirs.length > 0) {
       rmSync(tempDirs.pop()!, { recursive: true, force: true });
     }
@@ -1301,5 +1302,60 @@ describe("Multiplexed TLS PostgreSQL v3 Proxy", () => {
     simulatedKernelIdleSec = 10.0;
     await new Promise((r) => setTimeout(r, 320));
     expect(mock.getHibernateCalls()).toBe(1);
+  });
+
+  it("fails closed on acquireDrain when an active SQL transaction is open unless force=true is passed", async () => {
+    const store = setupStore();
+    const now = new Date().toISOString();
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: "pnt_tpl",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+
+    const mock = makeMockClient({ mch_main: "running" });
+    const proxy = await startProxy({
+      client: mock.client,
+      store,
+      pgPort: 0,
+      uiPort: 0,
+      reaperIntervalMs: 60_000,
+    });
+    proxies.push(proxy);
+
+    const { client: pg } = await openTlsPgClient(proxy.pgPort);
+    try {
+      expect((await pg.startupAndAuth({ user: "postgres", database: "main" }, "vxpg")).ok).toBe(true);
+
+      // Open a multi-statement transaction -> activeTxns.main === 1
+      await pg.query("BEGIN");
+      expect(proxy.getMetrics().activeTransactions.main).toBe(1);
+
+      // Planned hibernate without force MUST fail closed rather than severing the open transaction!
+      await expect(proxy.hibernateBranch("main", { drainTimeoutMs: 120 })).rejects.toThrow(
+        /Drain timed out.*active transaction/i,
+      );
+      expect(mock.getHibernateCalls()).toBe(0);
+
+      // The open transaction must still be alive and committable after the rejected drain!
+      await pg.query("COMMIT");
+      expect(proxy.getMetrics().activeTransactions.main).toBeUndefined();
+
+      // Now planned hibernate succeeds cleanly with 0 active transactions!
+      await proxy.hibernateBranch("main", { drainTimeoutMs: 250 });
+      expect(mock.getHibernateCalls()).toBe(1);
+    } finally {
+      pg.close();
+    }
   });
 });

@@ -15,15 +15,19 @@ func TestAggregatePerCPUAndBuildSnapshot(t *testing.T) {
 	if got := FormatIPv4FromBPF(ipRaw); got != "10.64.0.17" {
 		t.Fatalf("FormatIPv4FromBPF = %q, want 10.64.0.17", got)
 	}
+	if parsed := ParseIPv4ToBPF("10.64.0.17"); parsed != ipRaw {
+		t.Fatalf("ParseIPv4ToBPF = %#x, want %#x", parsed, ipRaw)
+	}
 	perCPU := []TapStats{
 		{
 			PgRxBytes: 1200, PgTxBytes: 800, PgPackets: 10, PgTcpRstCount: 0,
 			AllTcpPackets: 14, Ipv6TcpPackets: 2, PolicyDroppedPackets: 1, PolicyDroppedBytes: 74,
-			LastPgNs: 5_000_000_000,
+			PolicyDroppedNonTcp: 1, LastPgNs: 5_000_000_000,
 		},
 		{
 			PgRxBytes: 3400, PgTxBytes: 2200, PgPackets: 25, PgTcpRstCount: 0,
-			AllTcpPackets: 30, Ipv6TcpPackets: 5, PolicyDroppedPackets: 2, PolicyDroppedBytes: 148,
+			AllTcpPackets: 30, Ipv6TcpPackets: 5, PolicyDroppedPackets: 4, PolicyDroppedBytes: 296,
+			PolicyDroppedFrag: 1, PolicyDroppedSpoof: 1, PolicyDroppedConntrack: 2,
 			LastPgNs: 9_500_000_000, LastGuestIPv4: ipRaw,
 		},
 	}
@@ -31,8 +35,11 @@ func TestAggregatePerCPUAndBuildSnapshot(t *testing.T) {
 	if agg.PgRxBytes != 4600 || agg.PgTxBytes != 3000 || agg.PgPackets != 35 || agg.PgTcpRstCount != 0 {
 		t.Fatalf("unexpected aggregate: %+v", agg)
 	}
-	if agg.Ipv6TcpPackets != 7 || agg.PolicyDroppedPackets != 3 || agg.PolicyDroppedBytes != 222 {
+	if agg.Ipv6TcpPackets != 7 || agg.PolicyDroppedPackets != 5 || agg.PolicyDroppedBytes != 370 {
 		t.Fatalf("unexpected ipv6/policy aggregate: %+v", agg)
+	}
+	if agg.PolicyDroppedNonTcp != 1 || agg.PolicyDroppedFrag != 1 || agg.PolicyDroppedSpoof != 1 || agg.PolicyDroppedConntrack != 2 {
+		t.Fatalf("unexpected granular firewall drop counters: %+v", agg)
 	}
 	if agg.LastPgNs != 9_500_000_000 || agg.LastGuestIPv4 != ipRaw {
 		t.Fatalf("expected max LastPgNs=9500000000 and LastGuestIPv4=%#x, got %d / %#x", ipRaw, agg.LastPgNs, agg.LastGuestIPv4)
@@ -40,35 +47,42 @@ func TestAggregatePerCPUAndBuildSnapshot(t *testing.T) {
 
 	snap := BuildSnapshot("/sys/fs/bpf/vxpg_tap_stats", 12_000_000_000, []IfaceTapSnapshot{
 		{
-			IfIndex:              7,
-			IfName:               "virtax-tap0",
-			VmmPID:               4123,
-			MachineID:            "mch_abc999",
-			PolicyMode:           "pg-only",
-			PgRxBytes:            agg.PgRxBytes,
-			PgTxBytes:            agg.PgTxBytes,
-			PgPackets:            agg.PgPackets,
-			PgTcpRstCount:        agg.PgTcpRstCount,
-			AllTcpPackets:        agg.AllTcpPackets,
-			Ipv6TcpPackets:       agg.Ipv6TcpPackets,
-			PolicyDroppedPackets: agg.PolicyDroppedPackets,
-			PolicyDroppedBytes:   agg.PolicyDroppedBytes,
-			LastPgNs:             agg.LastPgNs,
+			IfIndex:                7,
+			IfName:                 "virtax-tap0",
+			VmmPID:                 4123,
+			GuestIP:                "10.64.0.17",
+			ExpectedGuestIP:        "10.64.0.17",
+			MachineID:              "mch_abc999",
+			PolicyMode:             "pg-only",
+			PgRxBytes:              agg.PgRxBytes,
+			PgTxBytes:              agg.PgTxBytes,
+			PgPackets:              agg.PgPackets,
+			PgTcpRstCount:          agg.PgTcpRstCount,
+			AllTcpPackets:          agg.AllTcpPackets,
+			Ipv6TcpPackets:         agg.Ipv6TcpPackets,
+			PolicyDroppedPackets:   agg.PolicyDroppedPackets,
+			PolicyDroppedBytes:     agg.PolicyDroppedBytes,
+			PolicyDroppedNonTcp:    agg.PolicyDroppedNonTcp,
+			PolicyDroppedFrag:      agg.PolicyDroppedFrag,
+			PolicyDroppedSpoof:     agg.PolicyDroppedSpoof,
+			PolicyDroppedConntrack: agg.PolicyDroppedConntrack,
+			LastPgNs:               agg.LastPgNs,
 		},
 	})
-	if !snap.Attached || snap.ProbeKind != "tcx-ebpf" || snap.AttachedIfaces != 1 || snap.ActivePolicyIfaces != 1 || snap.TotalPgTcpRst != 0 {
+	if !snap.Attached || !snap.StatefulFirewall || snap.ProbeKind != "tcx-ebpf" || snap.AttachedIfaces != 1 || snap.ActivePolicyIfaces != 1 || snap.TotalPgTcpRst != 0 {
 		t.Fatalf("unexpected snapshot: %+v", snap)
 	}
-	if snap.TotalIpv6TcpPackets != 7 || snap.TotalPolicyDroppedPackets != 3 || snap.TotalPolicyDroppedBytes != 222 {
+	if snap.TotalIpv6TcpPackets != 7 || snap.TotalPolicyDroppedPackets != 5 || snap.TotalPolicyDroppedBytes != 370 ||
+		snap.TotalPolicyDroppedNonTcp != 1 || snap.TotalPolicyDroppedFrag != 1 || snap.TotalPolicyDroppedSpoof != 1 || snap.TotalPolicyDroppedConntrack != 2 {
 		t.Fatalf("unexpected policy/ipv6 snapshot totals: %+v", snap)
 	}
 	if snap.Interfaces[0].IdleSeconds == nil || *snap.Interfaces[0].IdleSeconds != 2.5 {
 		t.Fatalf("expected IdleSeconds=2.5, got %v", snap.Interfaces[0].IdleSeconds)
 	}
 
-	retired := TapStats{PgRxBytes: 1000, PgTxBytes: 500, PgPackets: 8, PgTcpRstCount: 0, AllTcpPackets: 20, PolicyDroppedPackets: 4}
+	retired := TapStats{PgRxBytes: 1000, PgTxBytes: 500, PgPackets: 8, PgTcpRstCount: 0, AllTcpPackets: 20, PolicyDroppedPackets: 4, PolicyDroppedConntrack: 1}
 	cum := BuildSnapshotWithRetired("/sys/fs/bpf/vxpg_tap_stats", 12_000_000_000, snap.Interfaces, retired, 12)
-	if cum.TotalIfacesSeen != 12 || cum.TotalPgPackets != 43 || cum.TotalPgRxBytes != 5600 || cum.TotalPolicyDroppedPackets != 7 {
+	if cum.TotalIfacesSeen != 12 || cum.TotalPgPackets != 43 || cum.TotalPgRxBytes != 5600 || cum.TotalPolicyDroppedPackets != 9 || cum.TotalPolicyDroppedConntrack != 3 {
 		t.Fatalf("unexpected retired-merged snapshot: %+v", cum)
 	}
 }
@@ -175,11 +189,15 @@ func TestCompiledBpfObjectSpecWhenPresent(t *testing.T) {
 		t.Fatalf("expected vxpg_tcx_ingress and vxpg_tcx_egress programs, got %v", spec.Programs)
 	}
 	m := spec.Maps["tap_stats"]
-	if m == nil || m.Type != ebpf.PerCPUHash || m.KeySize != 4 || m.ValueSize != 104 {
+	if m == nil || m.Type != ebpf.PerCPUHash || m.KeySize != 4 || m.ValueSize != 136 {
 		t.Fatalf("unexpected tap_stats map spec: %+v", m)
 	}
 	pm := spec.Maps["tap_policy"]
 	if pm == nil || pm.Type != ebpf.Hash || pm.KeySize != 4 || pm.ValueSize != 16 {
 		t.Fatalf("unexpected tap_policy map spec: %+v", pm)
+	}
+	cm := spec.Maps["pg_conntrack"]
+	if cm == nil || cm.Type != ebpf.LRUHash || cm.KeySize != 28 || cm.ValueSize != 16 {
+		t.Fatalf("unexpected pg_conntrack map spec: %+v", cm)
 	}
 }

@@ -21,16 +21,21 @@ import { startProxy, type RunningProxy } from "../src/proxy.js";
 import type { StateStore } from "../src/store.js";
 import type { BranchRecord } from "../src/types.js";
 import {
-  compactBranch,
+  applyBranchTapPolicy,
+  captureBranchPoint,
   createBranchFromTemplate,
   DEFAULT_PG_PASSWORD,
   destroyBranch,
+  disableSyncWal,
+  enableSyncWal,
   ensureBaseTemplate,
   extractArrived,
   forkBranch,
+  getMachinePrimaryIp,
   HOST_SERVICE_URL,
-  queryHostCowTelemetryFromBranch,
-  setHostTapPolicyFromBranch,
+  pushHostWhoIsAttribute,
+  queryHostCowTelemetry,
+  setHostTapPolicy,
   VXPG_PG17_COW_IMAGE,
   waitForPostgresReady,
   withTransientRetry,
@@ -133,6 +138,11 @@ export interface MultiWorkerFailoverRun {
   pointId: string;
   failoverMs: number;
   rpoSeconds: number;
+  walReplayMode?: "sync-wal-disk-rpo0" | "point-only";
+  walReplayMs?: number;
+  walSegmentsReplayed?: number;
+  postPointAckedCommits?: number;
+  postPointLostCommits?: number;
   openTlsClientsPreserved: number;
 }
 
@@ -203,6 +213,7 @@ export interface EbpfTapProofSummary {
   totalIfacesSeen?: number;
   attributedIfaces?: number;
   activePolicyIfaces?: number;
+  statefulFirewall?: boolean;
   totalPgPackets: number;
   totalPgRxBytes: number;
   totalPgTxBytes: number;
@@ -212,6 +223,10 @@ export interface EbpfTapProofSummary {
   totalIpv6TcpPackets?: number;
   totalPolicyDroppedPackets?: number;
   totalPolicyDroppedBytes?: number;
+  totalPolicyDroppedNonTcp?: number;
+  totalPolicyDroppedFrag?: number;
+  totalPolicyDroppedSpoof?: number;
+  totalPolicyDroppedConntrack?: number;
   deltaPgTcpRstDuringMoveOrWake?: number;
 }
 
@@ -235,6 +250,11 @@ export interface PressureAndMultiDbProof {
   dataChecksumsOn: boolean;
   totalTableBlocks: number;
   heapBuffersScanned: number;
+  sharedCatalogBuffersScanned?: number;
+  visibilityMapPagesSet?: number;
+  indexOnlyScanHeapFetches?: number;
+  indexPagesScanned?: number;
+  indexTuplesHinted?: number;
   partialResidencyVerified: boolean;
   sharedBlksRead: number;
   buffersSkippedEvicted: number;
@@ -246,6 +266,7 @@ export interface PressureAndMultiDbProof {
   amcheckHeapCorruptions: number;
   amcheckIndexOk: boolean;
   processUtilityPrngReseeded: boolean;
+  opensslReseeds?: number;
   allPassed: boolean;
 }
 
@@ -258,20 +279,43 @@ export interface EbpfActivePolicyProof {
   policyAppliedIfindexes: number[];
   policyAppliedIfnames?: string[];
   policyPort4444Dropped: boolean;
+  policyUdpDropped?: boolean;
+  policyIcmpDropped?: boolean;
+  policyIpv4FragDropped?: boolean;
+  policySpoofedSrcDropped?: boolean;
+  policyUnsolicitedPort5432Dropped?: boolean;
   policyDroppedPacketsDelta: number;
+  policyDroppedNonTcpDelta?: number;
+  policyDroppedFragDelta?: number;
+  policyDroppedSpoofDelta?: number;
+  policyDroppedConntrackDelta?: number;
+  inboundPgConntrackPassed?: boolean;
   pgPort5432StillReachable: boolean;
   hostService169StillReachable: boolean;
+  guestMetadataAdminBlocked?: {
+    tapPolicyStatus403: boolean;
+    probeStatus403: boolean;
+    eventsStatus403: boolean;
+    cowTelemetryStatus403: boolean;
+    identityStatus200NoSecretLeak: boolean;
+  };
   allPassed: boolean;
 }
 
 export interface LiveCompactionProof {
   branchName: string;
+  compactionMethod?: "pg_basebackup-vm2vm" | "mock";
+  transferredBytes?: number;
   previousCowDepth: number;
   newCowDepth: number;
+  postCompactGenerationsReached?: number;
+  kernelLayersBefore?: number;
+  kernelLayersAfter?: number;
   previousMachineId: string;
   newMachineId: string;
   compactedMs: number;
   databasesCopied: string[];
+  customRoleAndGrantsPreserved?: boolean;
   openTlsClientPreserved: boolean;
   postgresRowsVerified: boolean;
   appdbRowsVerified: boolean;
@@ -322,26 +366,33 @@ interface RawTapIface {
   ifname?: string;
   vmmPid?: number;
   guestIp?: string;
+  expectedGuestIp?: string;
   machineId?: string;
   branchName?: string;
   policyMode?: string;
   policyDroppedPackets?: number;
+  policyDroppedNonTcp?: number;
+  policyDroppedFrag?: number;
+  policyDroppedSpoof?: number;
+  policyDroppedConntrack?: number;
 }
 
 async function queryHostFullTelemetryFromVm(
   client: Client,
   machineId: string,
+  workerNodeOverride?: string,
 ): Promise<{
   ebpfTap: EbpfTapProofSummary | null;
   virtaxControl: VirtaxControlProofSummary | null;
   rawInterfaces: RawTapIface[];
 }> {
   try {
-    const telExec = await client.machine.exec(machineId as MachineId, ["wget", "-qO-", `${HOST_SERVICE_URL}/cow-telemetry`], {
-      timeout: 6,
-    });
-    if (telExec.code !== 0) return { ebpfTap: null, virtaxControl: null, rawInterfaces: [] };
-    const parsed = JSON.parse(new TextDecoder().decode(telExec.output)) as {
+    let workerNode = workerNodeOverride;
+    if (!workerNode && machineId) {
+      const m = await client.machine.get(machineId as MachineId).catch(() => null);
+      workerNode = m?.on;
+    }
+    const parsed = (await queryHostCowTelemetry(workerNode)) as {
       ebpfTap?: {
         attached?: boolean;
         probeKind?: string;
@@ -349,6 +400,7 @@ async function queryHostFullTelemetryFromVm(
         attachedIfaces?: number;
         totalIfacesSeen?: number;
         activePolicyIfaces?: number;
+        statefulFirewall?: boolean;
         totalPgPackets?: number;
         totalPgRxBytes?: number;
         totalPgTxBytes?: number;
@@ -358,6 +410,10 @@ async function queryHostFullTelemetryFromVm(
         totalIpv6TcpPackets?: number;
         totalPolicyDroppedPackets?: number;
         totalPolicyDroppedBytes?: number;
+        totalPolicyDroppedNonTcp?: number;
+        totalPolicyDroppedFrag?: number;
+        totalPolicyDroppedSpoof?: number;
+        totalPolicyDroppedConntrack?: number;
         interfaces?: RawTapIface[];
       };
       virtaxControl?: {
@@ -384,6 +440,7 @@ async function queryHostFullTelemetryFromVm(
           ...(parsed.ebpfTap.activePolicyIfaces !== undefined
             ? { activePolicyIfaces: Number(parsed.ebpfTap.activePolicyIfaces) }
             : {}),
+          ...(parsed.ebpfTap.statefulFirewall !== undefined ? { statefulFirewall: Boolean(parsed.ebpfTap.statefulFirewall) } : {}),
           totalPgPackets: Number(parsed.ebpfTap.totalPgPackets ?? 0),
           totalPgRxBytes: Number(parsed.ebpfTap.totalPgRxBytes ?? 0),
           totalPgTxBytes: Number(parsed.ebpfTap.totalPgTxBytes ?? 0),
@@ -395,6 +452,10 @@ async function queryHostFullTelemetryFromVm(
             : {}),
           totalPolicyDroppedPackets: Number(parsed.ebpfTap.totalPolicyDroppedPackets ?? 0),
           totalPolicyDroppedBytes: Number(parsed.ebpfTap.totalPolicyDroppedBytes ?? 0),
+          totalPolicyDroppedNonTcp: Number(parsed.ebpfTap.totalPolicyDroppedNonTcp ?? 0),
+          totalPolicyDroppedFrag: Number(parsed.ebpfTap.totalPolicyDroppedFrag ?? 0),
+          totalPolicyDroppedSpoof: Number(parsed.ebpfTap.totalPolicyDroppedSpoof ?? 0),
+          totalPolicyDroppedConntrack: Number(parsed.ebpfTap.totalPolicyDroppedConntrack ?? 0),
         }
       : null;
 
@@ -693,11 +754,13 @@ export async function runMultiWorkerStressExpL(params: {
   activeClients?: number;
   movesCount?: number;
   failoversCount?: number;
+  rpo0?: boolean;
 }): Promise<MultiWorkerMoveFailoverResult> {
   const { client, store, proxy, stamp } = params;
   const activeClientsCount = params.activeClients ?? 8;
   const movesCount = params.movesCount ?? 5;
   const failoversCount = params.failoversCount ?? 3;
+  const useRpo0 = params.rpo0 !== false;
 
   const aliveWorkers = (await client.node.list({ kind: "worker" }).catch(() => [])).filter(
     (n) => n.health !== "dead" && n.membership !== "draining" && n.membership !== "drained",
@@ -858,34 +921,82 @@ export async function runMultiWorkerStressExpL(params: {
       }
     }
 
-    // Execute n = 3 cross-worker hard failovers keeping all 8 TLS sessions & named statements alive!
+    // Execute n cross-worker hard failovers with RPO = 0 synchronous WAL-disk replay keeping
+    // all open TLS sessions & named statements alive with ZERO lost committed transactions!
     const failoverRuns: MultiWorkerFailoverRun[] = [];
+    let totalPostPointLostCommits = 0;
     for (let f = 1; f <= failoversCount; f++) {
       const curBr = store.requireBranch(mwName);
       const liveCur = await client.machine.get(curBr.machineId as MachineId);
       const curWorker = liveCur.on;
       const destWorker = aliveWorkers.find((w) => w.name !== curWorker)!.name;
 
-      const capPt = (await withTransientRetry(() =>
-        client.machine.capture(curBr.machineId as MachineId, { name: `vxpg-${mwName}-fo${f}-${stamp}` }, { wait: true }),
-      )) as OciPoint;
-      try {
-        await client.point.pin(capPt.id, { on: [destWorker] });
-      } catch {
-        // non-fatal if point is already available across workers
-      }
-      const capDisk = capPt.disks["boot"] ?? Object.values(capPt.disks)[0]!;
-      store.addPoint({
-        id: capPt.id,
-        name: `vxpg-${mwName}-fo${f}-${stamp}`,
-        branchName: mwName,
-        parentMachineId: curBr.machineId,
-        bootDiskId: capDisk,
-        createdAt: new Date().toISOString(),
-      });
+      let pointIdForFo: string;
+      let postPointAckedIds: number[] = [];
 
-      const fo = await proxy.failoverBranch(mwName, { to: destWorker, fromPointId: capPt.id });
+      if (useRpo0) {
+        // Arm synchronous WAL archiving onto a standalone VirtaX Disk on the SURVIVING worker,
+        // capturing a baseline Point before post-Point commits start flowing.
+        const armed = await enableSyncWal(client, store, mwName, { standbyWorker: destWorker });
+        pointIdForFo = armed.baselinePointId;
+        try {
+          await client.point.pin(pointIdForFo as any, { on: [destWorker] });
+        } catch {
+          // non-fatal
+        }
+
+        // Write live committed transactions AFTER the baseline Point (must ALL survive primary death!).
+        const postWrites = 12;
+        for (let w = 0; w < postWrites; w++) {
+          const cli = clients[w % clients.length]!;
+          const a = (w % activeClientsCount) * 10 + 1;
+          const b = (w % activeClientsCount) * 10 + 2;
+          const rows = await cli.simpleQuery(
+            `BEGIN; UPDATE mw_accounts SET balance = balance - 1 WHERE id = ${a}; UPDATE mw_accounts SET balance = balance + 1 WHERE id = ${b}; INSERT INTO mw_commits (worker_slot) VALUES (${1000 * f + w}) RETURNING id::text; COMMIT;`,
+          );
+          const idNum = Number(rows[0] ?? 0);
+          if (idNum > 0) postPointAckedIds.push(idNum);
+        }
+
+        // Hard-kill primary VM mid-operation (simulating sudden primary worker SIGKILL!).
+        await client.machine.stop(curBr.machineId as MachineId, { force: true, wait: true }).catch(() => undefined);
+      } else {
+        const capPt = (await withTransientRetry(() =>
+          client.machine.capture(curBr.machineId as MachineId, { name: `vxpg-${mwName}-fo${f}-${stamp}` }, { wait: true }),
+        )) as OciPoint;
+        try {
+          await client.point.pin(capPt.id, { on: [destWorker] });
+        } catch {
+          // non-fatal
+        }
+        const capDisk = capPt.disks["boot"] ?? Object.values(capPt.disks)[0]!;
+        store.addPoint({
+          id: capPt.id,
+          name: `vxpg-${mwName}-fo${f}-${stamp}`,
+          branchName: mwName,
+          parentMachineId: curBr.machineId,
+          bootDiskId: capDisk,
+          createdAt: new Date().toISOString(),
+        });
+        pointIdForFo = capPt.id;
+      }
+
+      const fo = await proxy.failoverBranch(mwName, { to: destWorker, fromPointId: pointIdForFo });
       const aliveCount = clients.filter((c) => !c.closed).length;
+
+      let postPointLostCommits = 0;
+      if (useRpo0 && postPointAckedIds.length > 0) {
+        const presentRaw = await execPsqlInVm(
+          client,
+          fo.newMachineId,
+          curBr.password,
+          `SELECT count(*)::text FROM mw_commits WHERE id IN (${postPointAckedIds.join(",")});`,
+        );
+        const presentCount = Number(presentRaw.trim() || 0);
+        postPointLostCommits = Math.max(0, postPointAckedIds.length - presentCount);
+        totalPostPointLostCommits += postPointLostCommits;
+      }
+
       failoverRuns.push({
         run: f,
         fromWorker: fo.fromWorker,
@@ -895,10 +1006,19 @@ export async function runMultiWorkerStressExpL(params: {
         pointId: fo.pointId,
         failoverMs: fo.failoverMs,
         rpoSeconds: fo.rpoSeconds,
+        walReplayMode: fo.walReplayMode,
+        ...(fo.walReplayMs !== undefined ? { walReplayMs: fo.walReplayMs } : {}),
+        ...(fo.walSegmentsReplayed !== undefined ? { walSegmentsReplayed: fo.walSegmentsReplayed } : {}),
+        ...(useRpo0
+          ? {
+              postPointAckedCommits: postPointAckedIds.length,
+              postPointLostCommits,
+            }
+          : {}),
         openTlsClientsPreserved: aliveCount,
       });
 
-      // Verify all 8 open TLS clients immediately run named statement + TimeZone on the new worker VM!
+      // Verify all open TLS clients immediately run named statement + TimeZone on the new worker VM!
       for (const cli of clients) {
         if (cli.closed) {
           allNamedStatementsSurvived = false;
@@ -910,6 +1030,8 @@ export async function runMultiWorkerStressExpL(params: {
         }
       }
     }
+
+    const totalLostAll = lostCommittedTxns + totalPostPointLostCommits;
 
     const finalBr = store.requireBranch(mwName);
     const actualLedgerSum = Number(
@@ -955,7 +1077,8 @@ export async function runMultiWorkerStressExpL(params: {
       failoverRuns.length === failoversCount &&
       totalCommittedTxns > 0 &&
       failedTxns === 0 &&
-      lostCommittedTxns === 0 &&
+      totalLostAll === 0 &&
+      (!useRpo0 || failoverRuns.every((r) => r.walReplayMode === "sync-wal-disk-rpo0" && r.rpoSeconds === 0 && (r.postPointLostCommits ?? 0) === 0)) &&
       droppedConnections === 0 &&
       ledgerConserved &&
       amcheckHeapCorruptions === 0 &&
@@ -1884,6 +2007,10 @@ export async function runProofV7Extensions(params: {
 
         const dbsScrubbed = pPrep.cowScrub?.databasesScrubbed ?? [];
         const pHeapScanned = Number(pPrep.cowScrub?.heapBuffersScanned ?? 0);
+        const pSharedCatalogScanned = Number(pPrep.cowScrub?.sharedCatalogBuffersScanned ?? 0);
+        const pVmPagesSet = Number(pPrep.cowScrub?.visibilityMapPagesSet ?? 0);
+        const pIndexPagesScanned = Number(pPrep.cowScrub?.indexPagesScanned ?? 0);
+        const pIndexTuplesHinted = Number(pPrep.cowScrub?.indexTuplesHinted ?? 0);
         let pSharedRead = Number(pPrep.cowScrub?.sharedBlksRead ?? -1);
         let pEvicted = Number(pPrep.cowScrub?.buffersSkippedEvicted ?? 0);
 
@@ -1897,6 +2024,34 @@ export async function runProofV7Extensions(params: {
         );
         const appPlan = (JSON.parse(appExpRaw) as Array<{ Plan?: Record<string, number> }>)[0]?.Plan ?? {};
         const appdbPostScrubDirtiedBlocks = Number(appPlan["Shared Dirtied Blocks"] ?? 0);
+
+        // Verify Visibility Map settling enables zero-Heap-Fetch Index-Only Scans WITHOUT running VACUUM!
+        let indexOnlyScanHeapFetches: number | undefined;
+        try {
+          const iosRaw = await execPsqlInVm(
+            client,
+            pressVm.id,
+            DEFAULT_PG_PASSWORD,
+            `SET enable_seqscan = off; EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(id) FROM app_orders;`,
+            "appdb",
+          );
+          const findHeapFetches = (node: Record<string, unknown> | undefined): number | undefined => {
+            if (!node) return undefined;
+            if (typeof node["Heap Fetches"] === "number") return node["Heap Fetches"] as number;
+            const plans = node["Plans"] as Array<Record<string, unknown>> | undefined;
+            if (Array.isArray(plans)) {
+              for (const p of plans) {
+                const f = findHeapFetches(p);
+                if (f !== undefined) return f;
+              }
+            }
+            return undefined;
+          };
+          const parsedIos = JSON.parse(iosRaw) as Array<{ Plan?: Record<string, unknown> }>;
+          indexOnlyScanHeapFetches = findHeapFetches(parsedIos[0]?.Plan);
+        } catch {
+          // optional
+        }
 
         // Now actively exercise the BufTableLookup eviction guard (buffersSkippedEvicted > 0 with sharedBlksRead === 0)
         // by sweeping m_evict via Index Scan (enable_seqscan=off bypasses PostgreSQL's 256 KiB BAS_BULKREAD ring buffer!)
@@ -1977,9 +2132,11 @@ export async function runProofV7Extensions(params: {
           await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `SELECT (vxpg_cow_stats()->>'backendsReseeded')::int;`),
         );
         await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `DO $$ BEGIN PERFORM random(); END $$;`, "appdb");
-        const afterUtilReseed = Number(
-          await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `SELECT (vxpg_cow_stats()->>'backendsReseeded')::int;`),
-        );
+        const afterUtilStats = JSON.parse(
+          await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_cow_stats()::text;`),
+        ) as { backendsReseeded?: number; opensslReseeds?: number };
+        const afterUtilReseed = Number(afterUtilStats.backendsReseeded ?? 0);
+        const opensslReseeds = Number(afterUtilStats.opensslReseeds ?? 0);
         const processUtilityPrngReseeded = afterUtilReseed > beforeUtilReseed;
 
         const partialResidencyVerified = pHeapScanned > 0 && pHeapScanned < totalTableBlocks + 2000;
@@ -1988,6 +2145,11 @@ export async function runProofV7Extensions(params: {
           dataChecksumsOn: pCsum,
           totalTableBlocks,
           heapBuffersScanned: pHeapScanned,
+          sharedCatalogBuffersScanned: pSharedCatalogScanned,
+          visibilityMapPagesSet: pVmPagesSet,
+          ...(indexOnlyScanHeapFetches !== undefined ? { indexOnlyScanHeapFetches } : {}),
+          indexPagesScanned: pIndexPagesScanned,
+          indexTuplesHinted: pIndexTuplesHinted,
           partialResidencyVerified,
           sharedBlksRead: pSharedRead,
           buffersSkippedEvicted: pEvicted,
@@ -1999,6 +2161,7 @@ export async function runProofV7Extensions(params: {
           amcheckHeapCorruptions: c1 + c2,
           amcheckIndexOk: pIdxOk,
           processUtilityPrngReseeded,
+          opensslReseeds,
           allPassed:
             pCsum &&
             Boolean(pPrep.ok) &&
@@ -2014,7 +2177,7 @@ export async function runProofV7Extensions(params: {
             processUtilityPrngReseeded,
         };
         console.log(
-          `  -> Exp M Pressure/Multi-DB (32MB SB, checksums=${pCsum}): dbs=[${dbsScrubbed.join(",")}] blks=${pHeapScanned}/${totalTableBlocks} sharedBlksRead=${pSharedRead} skippedEvicted=${pEvicted} writers=${concurrentTxnsCommitted} txns appdbDirtied=${appdbPostScrubDirtiedBlocks} amcheck=${c1 + c2} utilPRNG=${processUtilityPrngReseeded}`,
+          `  -> Exp M Pressure/Multi-DB (32MB SB, checksums=${pCsum}): dbs=[${dbsScrubbed.join(",")}] blks=${pHeapScanned}/${totalTableBlocks} vmSet=${pVmPagesSet} iosHeapFetches=${indexOnlyScanHeapFetches ?? "-"} sharedCat=${pSharedCatalogScanned} idxScan=${pIndexPagesScanned} sharedBlksRead=${pSharedRead} skippedEvicted=${pEvicted} opensslReseeds=${opensslReseeds} writers=${concurrentTxnsCommitted} txns appdbDirtied=${appdbPostScrubDirtiedBlocks} amcheck=${c1 + c2} utilPRNG=${processUtilityPrngReseeded}`,
         );
       } finally {
         await removeMachineQuiet(client, pressVm.id);
@@ -2072,28 +2235,60 @@ export async function runProofV7Extensions(params: {
           backendsReseeded?: number;
         };
 
-        // 5b) Active CO-RE eBPF TCX_DROP per-VM egress policy negative-control proof (forkA -> forkB:4444 vs :5432 & 169.254.169.254:80)
+        // 5b) Adversarial Guest-Metadata Isolation + Stateful Default-Deny eBPF TCX Firewall Proof!
         // First ensure BOTH forkA and forkB have hit vxpg-host /identity so Hosted/WhoIs registers both guest IPs
         // and vxpg_tap.bpf.c records last_guest_ipv4 on both TAPs for deterministic per-VM attribution.
-        await client.machine.exec(forkA.id, ["wget", "-qO-", `${HOST_SERVICE_URL}/identity`], { timeout: 5 }).catch(() => undefined);
+        const idCheckA = await client.machine.exec(forkA.id, ["wget", "-qO-", `${HOST_SERVICE_URL}/identity`], { timeout: 5 }).catch(() => null);
         await client.machine.exec(forkB.id, ["wget", "-qO-", `${HOST_SERVICE_URL}/identity`], { timeout: 5 }).catch(() => undefined);
         await new Promise((r) => setTimeout(r, 350));
+
+        // Prove that a compromised guest VM CANNOT reach admin endpoints on 169.254.169.254:80 (must return 403!)
+        const checkGuestHttp403 = async (args: string[]): Promise<boolean> => {
+          const r = await client.machine.exec(forkA.id, args, { timeout: 5 }).catch(() => null);
+          if (!r) return false;
+          const stderr = new TextDecoder().decode(r.errors);
+          return r.code !== 0 && (stderr.includes("403") || stderr.includes("Forbidden"));
+        };
+        const idBodyA = idCheckA && idCheckA.code === 0 ? new TextDecoder().decode(idCheckA.output) : "";
+        const guestMetadataAdminBlocked = {
+          tapPolicyStatus403: await checkGuestHttp403([
+            "wget", "-S", "-O-", "--header=Content-Type: application/json",
+            `--post-data={"all":true,"mode":"observe"}`, `${HOST_SERVICE_URL}/tap-policy`,
+          ]),
+          probeStatus403: await checkGuestHttp403(["wget", "-S", "-O-", `${HOST_SERVICE_URL}/probe?machine=${forkB.id}`]),
+          eventsStatus403: await checkGuestHttp403(["wget", "-S", "-O-", `${HOST_SERVICE_URL}/events`]),
+          cowTelemetryStatus403: await checkGuestHttp403(["wget", "-S", "-O-", `${HOST_SERVICE_URL}/cow-telemetry`]),
+          identityStatus200NoSecretLeak:
+            Boolean(idBodyA.includes(forkA.id)) && !idBodyA.includes("adminToken") && !idBodyA.includes("tapAdminToken"),
+        };
+        const guestMetadataLocked =
+          guestMetadataAdminBlocked.tapPolicyStatus403 &&
+          guestMetadataAdminBlocked.probeStatus403 &&
+          guestMetadataAdminBlocked.eventsStatus403 &&
+          guestMetadataAdminBlocked.cowTelemetryStatus403 &&
+          guestMetadataAdminBlocked.identityStatus200NoSecretLeak;
 
         const preTel = await queryHostFullTelemetryFromVm(client, forkA.id);
         if (preTel.virtaxControl?.available) virtaxControl = preTel.virtaxControl;
         if (preTel.ebpfTap?.attached) {
+          const ipARes = await client.machine.exec(
+            forkA.id,
+            ["sh", "-c", "ip -4 addr show dev eth0 | awk '/inet /{sub(/\\/.*/,\"\",$2); print $2; exit}'"],
+            { timeout: 8 },
+          );
+          const ipA = new TextDecoder().decode(ipARes.output).trim();
           const ipBRes = await client.machine.exec(
             forkB.id,
             ["sh", "-c", "ip -4 addr show dev eth0 | awk '/inet /{sub(/\\/.*/,\"\",$2); print $2; exit}'"],
             { timeout: 8 },
           );
           const ipB = new TextDecoder().decode(ipBRes.output).trim();
-          if (ipB) {
+          if (ipA && ipB) {
             const listenerPromise = client.machine
               .exec(
                 forkB.id,
-                ["sh", "-c", "timeout 20 sh -c 'for i in 1 2 3 4 5 6; do nc -l -p 4444 -w 2 </dev/null >/dev/null 2>&1 || true; done'"],
-                { timeout: 25 },
+                ["sh", "-c", "timeout 25 sh -c 'for i in 1 2 3 4 5 6; do nc -l -p 4444 -w 2 </dev/null >/dev/null 2>&1 || true; done'"],
+                { timeout: 30 },
               )
               .catch(() => undefined);
             await new Promise((r) => setTimeout(r, 350));
@@ -2102,49 +2297,109 @@ export async function runProofV7Extensions(params: {
               const baseProbe = await client.machine.exec(forkA.id, ["nc", "-z", "-w", "2", ipB, "4444"], { timeout: 6 });
               const baselinePort4444Reachable = baseProbe.code === 0;
               const droppedBefore = preTel.ebpfTap.totalPolicyDroppedPackets ?? 0;
+              const nonTcpBefore = preTel.ebpfTap.totalPolicyDroppedNonTcp ?? 0;
+              const fragBefore = preTel.ebpfTap.totalPolicyDroppedFrag ?? 0;
+              const spoofBefore = preTel.ebpfTap.totalPolicyDroppedSpoof ?? 0;
+              const conntrackBefore = preTel.ebpfTap.totalPolicyDroppedConntrack ?? 0;
 
-              // Activate pg-only TCX_DROP policy STRICTLY on forkA's single attributed TAP (no global fallback!)
-              const postPolicy = async (body: Record<string, unknown>) => {
-                const r = await client.machine.exec(
-                  forkA.id,
-                  [
-                    "wget",
-                    "-qO-",
-                    "--header=Content-Type: application/json",
-                    `--post-data=${JSON.stringify(body)}`,
-                    `${HOST_SERVICE_URL}/tap-policy`,
-                  ],
-                  { timeout: 6 },
-                );
-                return r.code === 0
-                  ? (JSON.parse(new TextDecoder().decode(r.output)) as {
-                      ok?: boolean;
-                      matchedBy?: string;
-                      appliedIfindexes?: number[];
-                      appliedIfnames?: string[];
-                    })
-                  : null;
+              // Activate strict stateful default-deny pg-only policy via AUTHENTICATED HOST-ONLY ADMIN LISTENER
+              // strictly on forkA's single attributed TAP (with WhoIs expectedGuestIp anti-spoofing!).
+              const polRes = (await setHostTapPolicy(
+                { machineId: forkA.id, guestIp: ipA, mode: "pg-only", allowedPort: 5432, allowOutboundPg: false },
+                forkA.on,
+              )) as {
+                ok?: boolean;
+                matchedBy?: string;
+                appliedIfindexes?: number[];
+                appliedIfnames?: string[];
               };
-
-              const polRes = await postPolicy({ machineId: forkA.id, mode: "pg-only", allowedPort: 5432 });
               const appliedIfindexes = polRes?.appliedIfindexes ?? [];
               const appliedIfnames = polRes?.appliedIfnames ?? [];
               const policyMatchedBy = polRes?.matchedBy ?? "";
               const targetedByMachineId =
                 appliedIfindexes.length === 1 && (policyMatchedBy === "machineId" || policyMatchedBy === "guestIp");
 
+              // Vector 1: Unauthorized outbound TCP :4444 -> DROPPED
               const blockedProbe = await client.machine.exec(forkA.id, ["nc", "-z", "-w", "2", ipB, "4444"], { timeout: 6 });
               const policyPort4444Dropped = blockedProbe.code !== 0;
 
-              const pgProbe = await client.machine.exec(forkA.id, ["nc", "-z", "-w", "2", ipB, "5432"], { timeout: 6 });
-              const pgPort5432StillReachable = pgProbe.code === 0;
+              // Vector 2 & 3: Unauthorized UDP + ICMP (default-deny non-TCP!) -> DROPPED
+              await client.machine
+                .exec(
+                  forkA.id,
+                  [
+                    "python3", "-c",
+                    `import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.sendto(b'exfil-udp', ('${ipB}', 4444)); s.close()`,
+                  ],
+                  { timeout: 6 },
+                )
+                .catch(() => undefined);
+              const icmpProbe = await client.machine.exec(forkA.id, ["ping", "-c", "1", "-W", "1", ipB], { timeout: 5 });
+              const policyIcmpDropped = icmpProbe.code !== 0;
 
-              const hostProbe = await client.machine.exec(forkA.id, ["wget", "-qO-", `${HOST_SERVICE_URL}/health`], { timeout: 6 });
+              // Vector 4, 5, 6: Crafted IPv4 non-first fragment, spoofed source IPv4, and unsolicited
+              // outbound sport=5432 TCP ACK/PSH (no inbound SYN in pg_conntrack!) -> ALL DROPPED in kernel!
+              const rawProbeScript = `
+import socket, struct
+
+def csum(data):
+    if len(data) % 2: data += b'\\x00'
+    s = sum(struct.unpack('!%dH' % (len(data)//2), data))
+    s = (s >> 16) + (s & 0xffff)
+    s += s >> 16
+    return (~s) & 0xffff
+
+def build_ip(src, dst, proto, payload, frag_off=0):
+    ihl_ver = (4 << 4) | 5
+    tot = 20 + len(payload)
+    hdr = struct.pack('!BBHHHBBH4s4s', ihl_ver, 0, tot, 0x1234, frag_off, 64, proto, 0, socket.inet_aton(src), socket.inet_aton(dst))
+    c = csum(hdr)
+    hdr = struct.pack('!BBHHHBBH4s4s', ihl_ver, 0, tot, 0x1234, frag_off, 64, proto, c, socket.inet_aton(src), socket.inet_aton(dst))
+    return hdr + payload
+
+def build_tcp(src, dst, sport, dport, flags):
+    tcp = struct.pack('!HHLLBBHHH', sport, dport, 100, 200, (5 << 4), flags, 8192, 0, 0)
+    psh = struct.pack('!4s4sBBH', socket.inet_aton(src), socket.inet_aton(dst), 0, socket.IPPROTO_TCP, len(tcp))
+    c = csum(psh + tcp)
+    return struct.pack('!HHLLBBHHH', sport, dport, 100, 200, (5 << 4), flags, 8192, c, 0)
+
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
+s.setsockopt(socket.IPPROTO_IP, socket.IP_HDRINCL, 1)
+# 4. IPv4 non-first fragment (frag offset = 1 -> 8 bytes, IP_MF=0)
+s.sendto(build_ip('${ipA}', '${ipB}', socket.IPPROTO_TCP, b'A'*20, frag_off=0x0001), ('${ipB}', 0))
+# 5. Spoofed source IPv4 (10.99.99.99 != expected ${ipA})
+s.sendto(build_ip('10.99.99.99', '${ipB}', socket.IPPROTO_TCP, build_tcp('10.99.99.99', '${ipB}', 5432, 4444, 0x18)), ('${ipB}', 0))
+# 6. Unsolicited outbound sport=5432 TCP ACK+PSH (no inbound SYN in pg_conntrack!)
+s.sendto(build_ip('${ipA}', '${ipB}', socket.IPPROTO_TCP, build_tcp('${ipA}', '${ipB}', 5432, 49152, 0x18)), ('${ipB}', 0))
+s.close()
+print("RAW_ADVERSARIAL_SENT")
+`;
+              await client.machine.exec(forkA.id, ["python3", "-c", rawProbeScript], { timeout: 8 }).catch(() => undefined);
+
+              // Vector 7 (Positive control): Legitimate INBOUND psql from forkB -> forkA:5432 (tracked in pg_conntrack!)
+              // AND guest-scoped GET 169.254.169.254/identity MUST SUCCEED with 0 RSTs!
+              const inboundPgProbe = await client.machine.exec(
+                forkB.id,
+                ["psql", "-U", "postgres", "-h", ipA, "-p", "5432", "-d", "postgres", "-tAc", "SELECT 1;"],
+                { env: { PGPASSWORD: DEFAULT_PG_PASSWORD }, timeout: 8 },
+              );
+              const inboundPgConntrackPassed =
+                inboundPgProbe.code === 0 && new TextDecoder().decode(inboundPgProbe.output).trim() === "1";
+
+              const hostProbe = await client.machine.exec(forkA.id, ["wget", "-qO-", `${HOST_SERVICE_URL}/identity`], { timeout: 6 });
               const hostService169StillReachable = hostProbe.code === 0;
 
+              await new Promise((r) => setTimeout(r, 300));
               const postTel = await queryHostFullTelemetryFromVm(client, forkA.id);
               const droppedAfter = postTel.ebpfTap?.totalPolicyDroppedPackets ?? droppedBefore;
               const policyDroppedPacketsDelta = Math.max(0, droppedAfter - droppedBefore);
+              const policyDroppedNonTcpDelta = Math.max(0, (postTel.ebpfTap?.totalPolicyDroppedNonTcp ?? nonTcpBefore) - nonTcpBefore);
+              const policyDroppedFragDelta = Math.max(0, (postTel.ebpfTap?.totalPolicyDroppedFrag ?? fragBefore) - fragBefore);
+              const policyDroppedSpoofDelta = Math.max(0, (postTel.ebpfTap?.totalPolicyDroppedSpoof ?? spoofBefore) - spoofBefore);
+              const policyDroppedConntrackDelta = Math.max(
+                0,
+                (postTel.ebpfTap?.totalPolicyDroppedConntrack ?? conntrackBefore) - conntrackBefore,
+              );
 
               const forkAIface = postTel.rawInterfaces.find(
                 (i) => i.ifindex === appliedIfindexes[0] && i.machineId === forkA.id,
@@ -2165,26 +2420,43 @@ export async function runProofV7Extensions(params: {
                 policyAppliedIfindexes: appliedIfindexes,
                 policyAppliedIfnames: appliedIfnames,
                 policyPort4444Dropped,
+                policyUdpDropped: policyDroppedNonTcpDelta >= 1,
+                policyIcmpDropped,
+                policyIpv4FragDropped: policyDroppedFragDelta >= 1,
+                policySpoofedSrcDropped: policyDroppedSpoofDelta >= 1,
+                policyUnsolicitedPort5432Dropped: policyDroppedConntrackDelta >= 1,
                 policyDroppedPacketsDelta,
-                pgPort5432StillReachable,
+                policyDroppedNonTcpDelta,
+                policyDroppedFragDelta,
+                policyDroppedSpoofDelta,
+                policyDroppedConntrackDelta,
+                inboundPgConntrackPassed,
+                pgPort5432StillReachable: inboundPgConntrackPassed,
                 hostService169StillReachable,
+                guestMetadataAdminBlocked,
                 allPassed:
+                  guestMetadataLocked &&
                   baselinePort4444Reachable &&
                   targetedByMachineId &&
                   siblingUnrestrictedObserved &&
                   appliedIfindexes.length === 1 &&
                   policyPort4444Dropped &&
-                  policyDroppedPacketsDelta >= 1 &&
-                  pgPort5432StillReachable &&
+                  policyIcmpDropped &&
+                  policyDroppedNonTcpDelta >= 1 &&
+                  policyDroppedFragDelta >= 1 &&
+                  policyDroppedSpoofDelta >= 1 &&
+                  policyDroppedConntrackDelta >= 1 &&
+                  policyDroppedPacketsDelta >= 5 &&
+                  inboundPgConntrackPassed &&
                   hostService169StillReachable,
               };
               console.log(
-                `  -> Exp M Active eBPF TCX_DROP (per-VM targeted=${targetedByMachineId} via ${policyMatchedBy}, iface=[${appliedIfnames.join(",")}], siblingObserve=${siblingUnrestrictedObserved}, attr=${postTel.ebpfTap?.attributedIfaces ?? 0}): baseline:4444=${baselinePort4444Reachable} -> policy:4444 dropped=${policyPort4444Dropped} (kernelDrops=+${policyDroppedPacketsDelta}) | PG:5432=${pgPort5432StillReachable} | hostSvc=${hostService169StillReachable}`,
+                `  -> Exp M Stateful eBPF Firewall + Host Isolation (guest403=${guestMetadataLocked}, target=${appliedIfnames.join(",")}, siblingObserve=${siblingUnrestrictedObserved}): drops=+${policyDroppedPacketsDelta} (nonTcp=+${policyDroppedNonTcpDelta}, frag=+${policyDroppedFragDelta}, spoof=+${policyDroppedSpoofDelta}, conntrack=+${policyDroppedConntrackDelta}) | inboundPG=${inboundPgConntrackPassed} | hostId=${hostService169StillReachable}`,
               );
 
               // Restore observe mode cleanly before continuing
-              await postPolicy({ machineId: forkA.id, mode: "observe" }).catch(() => undefined);
-              await postPolicy({ all: true, mode: "observe" }).catch(() => undefined);
+              await setHostTapPolicy({ machineId: forkA.id, mode: "observe" }, forkA.on).catch(() => undefined);
+              await setHostTapPolicy({ all: true, mode: "observe" }, forkA.on).catch(() => undefined);
             } finally {
               void listenerPromise;
             }
@@ -2223,9 +2495,12 @@ export async function runProofV7Extensions(params: {
         await removeMachineQuiet(client, forkB.id);
       }
 
-      // 6) Live Zero-Downtime Lineage Compaction Proof (cowDepth 4 -> 1, multi-DB postgres + appdb, 0 dropped TLS sessions)
+      // 6) Live Zero-Downtime Binary VM-to-VM pg_basebackup Compaction Proof (depth 58 -> 1 -> 65 total generations,
+      //    custom roles + GRANTs + multi-DB postgres + appdb preserved, 0 bytes through Node.js, 0 dropped TLS sessions)
       const cmpName = `prove-cmp-${stamp}`;
+      const targetCompactDepth = Math.max(4, Number(process.env.VXPG_LIVE_COMPACT_DEPTH || 58));
       let cmpCli: LiveTlsExtendedPgClient | undefined;
+      const cmpPointsToClean: string[] = [];
       try {
         const cmpBr = await createBranchFromTemplate(client, store, cmpName, {
           autoHibernateSec: 0,
@@ -2236,7 +2511,10 @@ export async function runProofV7Extensions(params: {
           client,
           cmpBr.machineId,
           cmpBr.password,
-          `CREATE TABLE cmp_ledger (id INT PRIMARY KEY); INSERT INTO cmp_ledger SELECT g FROM generate_series(1, 25) g;`,
+          `CREATE ROLE vxpg_app_ro LOGIN PASSWORD 'ro_secret_pw';
+           CREATE TABLE cmp_ledger (id INT PRIMARY KEY);
+           INSERT INTO cmp_ledger SELECT g FROM generate_series(1, 25) g;
+           GRANT SELECT ON cmp_ledger TO vxpg_app_ro;`,
         );
         await execPsqlInVm(client, cmpBr.machineId, cmpBr.password, `CREATE DATABASE appdb;`);
         await execPsqlInVm(
@@ -2247,13 +2525,15 @@ export async function runProofV7Extensions(params: {
           "appdb",
         );
 
-        // Advance CoW depth to 4 via 3 captures
-        for (let g = 1; g <= 3; g++) {
+        // Advance real VirtaX CoW layer chain up to targetCompactDepth right under MOST_LAYERS=64!
+        const startDepth = cmpBr.cowDepth ?? 1;
+        for (let g = startDepth + 1; g <= targetCompactDepth; g++) {
           const p = (await withTransientRetry(() =>
             client.machine.capture(cmpBr.machineId as MachineId, { name: `vxpg-${cmpName}-g${g}-${stamp}` }, { wait: true }),
           )) as OciPoint;
+          cmpPointsToClean.push(p.id);
           const bDisk = p.disks["boot"] ?? Object.values(p.disks)[0]!;
-          cmpBr.cowDepth = (cmpBr.cowDepth ?? 1) + 1;
+          cmpBr.cowDepth = g;
           store.addPoint({
             id: p.id,
             name: `vxpg-${cmpName}-g${g}-${stamp}`,
@@ -2261,10 +2541,13 @@ export async function runProofV7Extensions(params: {
             parentMachineId: cmpBr.machineId,
             bootDiskId: bDisk,
             createdAt: new Date().toISOString(),
-            cowDepth: cmpBr.cowDepth,
+            cowDepth: g,
           });
           store.upsertBranch(cmpBr);
         }
+
+        const preCmpTel = await queryHostFullTelemetryFromVm(client, cmpBr.machineId);
+        const kernelLayersBefore = preCmpTel.virtaxControl?.heldLayers;
 
         cmpCli = await LiveTlsExtendedPgClient.connect(proxy.pgPort, "postgres", cmpName, cmpBr.password);
         const beforeCmp = await cmpCli.runExtended([
@@ -2274,7 +2557,7 @@ export async function runProofV7Extensions(params: {
           encodeSync(),
         ]);
 
-        const cmpRes = await proxy.compactBranch(cmpName, { captureSafetyPoint: true });
+        const cmpRes = await proxy.compactBranch(cmpName, { captureSafetyPoint: false });
         const afterCmp = await cmpCli.runExtended([encodeBind("cmp_stmt"), encodeExecute(), encodeSync()]);
         const appCnt = await execPsqlInVm(
           client,
@@ -2283,34 +2566,68 @@ export async function runProofV7Extensions(params: {
           `SELECT count(*)::text FROM app_ledger;`,
           "appdb",
         );
+        // Verify custom role & GRANT survived binary pg_basebackup (would be lost by pg_dump --no-owner --no-privileges!).
+        const roleCheckRes = await client.machine.exec(
+          cmpRes.branch.machineId as MachineId,
+          ["psql", "-U", "vxpg_app_ro", "-h", "127.0.0.1", "-d", "postgres", "-tAc", "SELECT count(*)::text FROM cmp_ledger;"],
+          { env: { PGPASSWORD: "ro_secret_pw" }, timeout: 10 },
+        );
+        const customRoleAndGrantsPreserved =
+          roleCheckRes.code === 0 && new TextDecoder().decode(roleCheckRes.output).trim() === "25";
+
+        const postCmpTel = await queryHostFullTelemetryFromVm(client, cmpRes.branch.machineId);
+        const kernelLayersAfter = postCmpTel.virtaxControl?.heldLayers;
+
+        // Continue 7 MORE live generations post-compaction (reaching 65 total generations without hitting MOST_LAYERS=64!).
+        let postCompactGenerationsReached = cmpRes.previousCowDepth;
+        const postExtra = Math.max(5, 65 - cmpRes.previousCowDepth);
+        for (let extra = 1; extra <= postExtra; extra++) {
+          const p = (await withTransientRetry(() =>
+            client.machine.capture(cmpRes.branch.machineId as MachineId, { name: `vxpg-${cmpName}-post${extra}-${stamp}` }, { wait: true }),
+          )) as OciPoint;
+          cmpPointsToClean.push(p.id);
+          postCompactGenerationsReached++;
+        }
 
         liveCompaction = {
           branchName: cmpName,
+          compactionMethod: cmpRes.compactionMethod,
+          ...(cmpRes.transferredBytes !== undefined ? { transferredBytes: cmpRes.transferredBytes } : {}),
           previousCowDepth: cmpRes.previousCowDepth,
           newCowDepth: cmpRes.newCowDepth,
+          postCompactGenerationsReached,
+          ...(kernelLayersBefore !== undefined ? { kernelLayersBefore } : {}),
+          ...(kernelLayersAfter !== undefined ? { kernelLayersAfter } : {}),
           previousMachineId: cmpRes.previousMachineId,
           newMachineId: cmpRes.branch.machineId,
           compactedMs: cmpRes.compactedMs,
           databasesCopied: cmpRes.databasesCopied,
+          customRoleAndGrantsPreserved,
           openTlsClientPreserved: !cmpCli.closed && beforeCmp[0] === "25" && afterCmp[0] === "25",
           postgresRowsVerified: afterCmp[0] === "25",
           appdbRowsVerified: appCnt === "15",
           allPassed:
-            cmpRes.previousCowDepth >= 4 &&
+            cmpRes.compactionMethod === "pg_basebackup-vm2vm" &&
+            cmpRes.previousCowDepth >= targetCompactDepth &&
             cmpRes.newCowDepth === 1 &&
+            postCompactGenerationsReached >= targetCompactDepth + 5 &&
             cmpRes.previousMachineId !== cmpRes.branch.machineId &&
             cmpRes.databasesCopied.includes("postgres") &&
             cmpRes.databasesCopied.includes("appdb") &&
+            customRoleAndGrantsPreserved &&
             !cmpCli.closed &&
             afterCmp[0] === "25" &&
             appCnt === "15",
         };
         console.log(
-          `  -> Exp M Live Compaction: depth ${cmpRes.previousCowDepth}->${cmpRes.newCowDepth} in ${cmpRes.compactedMs}ms | dbs=[${cmpRes.databasesCopied.join(",")}] | TLS 0-drop=${liveCompaction.openTlsClientPreserved} | appdb=15/15`,
+          `  -> Exp M Live Binary Compaction (${cmpRes.compactionMethod}): depth ${cmpRes.previousCowDepth}->${cmpRes.newCowDepth} (reached gen ${postCompactGenerationsReached}) in ${cmpRes.compactedMs}ms | layers=${kernelLayersBefore ?? "?"}->${kernelLayersAfter ?? "?"} | roles+grants=${customRoleAndGrantsPreserved} | dbs=[${cmpRes.databasesCopied.join(",")}] | TLS 0-drop=${liveCompaction.openTlsClientPreserved}`,
         );
       } finally {
         cmpCli?.close();
         await destroyBranch(client, store, cmpName).catch(() => undefined);
+        for (const pid of cmpPointsToClean) {
+          await client.point.remove(pid as any).catch(() => undefined);
+        }
       }
 
       const prepareSpeedupVsVacuum = round(Math.max(1, medVacMs) / Math.max(0.1, medScrubMs), 2);
@@ -2389,4 +2706,215 @@ export async function runProofV7Extensions(params: {
     multiWorkerMoveAndFailover,
     ...(cowExtensionAndPrng ? { cowExtensionAndPrng } : {}),
   };
+}
+
+export interface HighDensityBranchesResult {
+  branchCount: number;
+  guestMemoryMiB: number;
+  totalVirtualMemoryMiB: number;
+  rows: number;
+  tableSizeMiB: number;
+  sharedBuffers: string;
+  bootAllMs: number;
+  scanAllMs: number;
+  verifiedBranches: number;
+  hostMemBeforeMiB: number;
+  hostMemAfterBootMiB: number;
+  hostMemAfterScanMiB: number;
+  hostDeltaBootMiB: number;
+  hostDeltaScanMiB: number;
+  perBranchPhysicalMiB: number;
+  ramSavingsPctVsVirtual: number;
+  virtaxControlAfterScan?: VirtaxControlProofSummary;
+  allPassed: boolean;
+}
+
+/**
+ * High-density warm CoW scale proof: boots N live CoW branches (e.g. 50) from a warm
+ * vxpg_cow-scrubbed PostgreSQL 17 Point on one worker, runs identical read-only table
+ * scans across all N/N branches, and reports exact host MemUsed delta + /dev/virtax-control
+ * ABI v2 physical HELD RAM & dedup ratio.
+ */
+export async function runHighDensityBranchesProof(params: {
+  client: Client;
+  count?: number;
+  rows?: number;
+  memoryMiB?: number;
+  sharedBuffers?: string;
+  pgCowImage?: string;
+}): Promise<HighDensityBranchesResult> {
+  const { client } = params;
+  const count = params.count ?? 50;
+  const rows = params.rows ?? 200_000;
+  const memoryMiB = params.memoryMiB ?? 512;
+  const sharedBuffers = params.sharedBuffers ?? "128MB";
+  const imageRef = params.pgCowImage ?? VXPG_PG17_COW_IMAGE;
+  const stamp = Date.now().toString(36).slice(-4);
+
+  const readMemUsedMiB = async (): Promise<number> => {
+    const out = await runHostCmd("cat /proc/meminfo", "cat /proc/meminfo");
+    if (!out) return 0;
+    const total = Number(out.match(/^MemTotal:\s+(\d+)/m)?.[1] ?? 0);
+    const avail = Number(out.match(/^MemAvailable:\s+(\d+)/m)?.[1] ?? 0);
+    return round((total - avail) / 1024, 2);
+  };
+
+  console.log(
+    `[prove-density50] Booting ${count} live CoW branches (${memoryMiB} MiB each = ${count * memoryMiB} MiB virtual) from vxpg_cow-scrubbed PG17 (${rows.toLocaleString()} rows)...`,
+  );
+
+  const net = await client.network.create({ name: `vxpg-d50-${stamp}`, tags: ["vxpg", "density50"] });
+  const baseImg = await withTransientRetry(() => client.image.oci(imageRef, { name: `vxpg-d50-img-${stamp}` }));
+  const parentDisk = await withTransientRetry(() =>
+    client.disk.copy(baseImg.disk, { name: `vxpg-d50-parent-${stamp}` }, { wait: true }),
+  );
+  const parentArr = await client.machine.create(
+    {
+      name: `vxpg-d50-parent-${stamp}`,
+      from: await withTransientRetry(() => client.image.oci(parentDisk.id)),
+      cpus: 2,
+      memory: MiB(memoryMiB),
+      devices: [client.machine.device.net({ name: "eth0", network: net.id, egress: false })],
+      env: {
+        POSTGRES_PASSWORD: DEFAULT_PG_PASSWORD,
+        POSTGRES_USER: "postgres",
+        POSTGRES_DB: "postgres",
+        PGDATA: "/var/lib/postgresql/data/pgdata",
+      },
+      args: [
+        "-c", "listen_addresses=*",
+        "-c", `shared_buffers=${sharedBuffers}`,
+        "-c", "max_connections=64",
+        "-c", "shared_preload_libraries=vxpg_cow",
+      ],
+      services: [
+        {
+          service: GUEST_SERVICE_NAME,
+          config: { password: DEFAULT_PG_PASSWORD, hostServiceUrl: HOST_SERVICE_URL, branchName: "d50-parent" },
+        },
+      ],
+    },
+    { wait: true },
+  );
+  const parentVm = extractArrived(parentArr) as OciMachine;
+  const createdMachines: string[] = [];
+  let warmPt: OciPoint | undefined;
+
+  try {
+    await waitForPostgresReady(client, parentVm.id, DEFAULT_PG_PASSWORD, true, 120_000);
+    await execPsqlInVm(
+      client,
+      parentVm.id,
+      DEFAULT_PG_PASSWORD,
+      `CREATE TABLE d50_rows (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+       INSERT INTO d50_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, ${rows}) g;`,
+    );
+    const tableSizeBytes = Number(
+      await execPsqlInVm(client, parentVm.id, DEFAULT_PG_PASSWORD, `SELECT pg_total_relation_size('d50_rows')::text;`),
+    );
+    const tableSizeMiB = round(tableSizeBytes / (1024 * 1024), 2);
+    // Warm shared_buffers + run vxpg_cow.so in-memory scrub + CHECKPOINT before capturing warm Point!
+    await execPsqlInVm(client, parentVm.id, DEFAULT_PG_PASSWORD, `SELECT count(*), sum(length(payload)) FROM d50_rows;`);
+    await guestPrepareCapture(client, parentVm.id, { freeze: true, scrubMode: "extension", timeoutSec: 90 });
+
+    warmPt = (await withTransientRetry(() =>
+      client.machine.capture(parentVm.id as MachineId, { name: `vxpg-d50-pt-${stamp}` }, { wait: true }),
+    )) as OciPoint;
+    await removeMachineQuiet(client, parentVm.id);
+
+    const ptDisk = warmPt.disks["boot"] ?? Object.values(warmPt.disks)[0]!;
+    const hostMemBeforeMiB = await readMemUsedMiB();
+
+    const tBoot0 = Date.now();
+    // Fork in bounded waves of 5 so the cluster stays smooth and deterministic.
+    const batchSize = 5;
+    for (let i = 0; i < count; i += batchSize) {
+      const wave = Array.from({ length: Math.min(batchSize, count - i) }, (_, k) => i + k + 1);
+      await Promise.all(
+        wave.map(async (idx) => {
+          const d = await withTransientRetry(() =>
+            client.disk.copy(ptDisk, { name: `vxpg-d50-b${idx}-${stamp}` }, { wait: true }),
+          );
+          const arr = await client.machine.create(
+            {
+              name: `vxpg-d50-b${idx}-${stamp}`,
+              from: await withTransientRetry(() => client.image.point(warmPt!, { disk: d.id })),
+              devices: [client.machine.device.net({ name: "eth0", network: net.id, egress: false })],
+            },
+            { wait: true },
+          );
+          const vm = extractArrived(arr) as OciMachine;
+          createdMachines.push(vm.id);
+        }),
+      );
+    }
+    const bootAllMs = Date.now() - tBoot0;
+    const hostMemAfterBootMiB = await readMemUsedMiB();
+
+    // Run identical read-only full table scan across ALL N/N live branches!
+    const tScan0 = Date.now();
+    let verifiedBranches = 0;
+    for (let i = 0; i < createdMachines.length; i += batchSize) {
+      const slice = createdMachines.slice(i, i + batchSize);
+      const results = await Promise.all(
+        slice.map(async (mid) => {
+          try {
+            const out = await execPsqlInVm(
+              client,
+              mid,
+              DEFAULT_PG_PASSWORD,
+              `SELECT count(*)::text || ':' || sum(length(payload))::text FROM d50_rows;`,
+            );
+            return out.startsWith(`${rows}:`);
+          } catch {
+            return false;
+          }
+        }),
+      );
+      verifiedBranches += results.filter(Boolean).length;
+    }
+    const scanAllMs = Date.now() - tScan0;
+    const hostMemAfterScanMiB = await readMemUsedMiB();
+    const { virtaxControl } = await queryHostFullTelemetryFromVm(client, createdMachines[0] ?? "");
+
+    const totalVirtualMemoryMiB = count * memoryMiB;
+    const hostDeltaBootMiB = round(Math.max(0, hostMemAfterBootMiB - hostMemBeforeMiB), 2);
+    const hostDeltaScanMiB = round(Math.max(0, hostMemAfterScanMiB - hostMemBeforeMiB), 2);
+    const effectivePhysicalMiB = virtaxControl?.heldInMemoryMiB ?? hostDeltaScanMiB;
+    const perBranchPhysicalMiB = round(effectivePhysicalMiB / count, 2);
+    const ramSavingsPctVsVirtual = round((1 - effectivePhysicalMiB / totalVirtualMemoryMiB) * 100, 1);
+
+    const allPassed = verifiedBranches === count && ramSavingsPctVsVirtual >= 70;
+    console.log(
+      `  -> Density-${count}: ${verifiedBranches}/${count} verified | boot=${bootAllMs}ms scan=${scanAllMs}ms | virtual=${totalVirtualMemoryMiB} MiB vs physical=${effectivePhysicalMiB} MiB (${perBranchPhysicalMiB} MiB/branch, ${ramSavingsPctVsVirtual}% saved, kernel dedup=${virtaxControl?.dedupRatio ?? "-"}x)`,
+    );
+
+    return {
+      branchCount: count,
+      guestMemoryMiB: memoryMiB,
+      totalVirtualMemoryMiB,
+      rows,
+      tableSizeMiB,
+      sharedBuffers,
+      bootAllMs,
+      scanAllMs,
+      verifiedBranches,
+      hostMemBeforeMiB,
+      hostMemAfterBootMiB,
+      hostMemAfterScanMiB,
+      hostDeltaBootMiB,
+      hostDeltaScanMiB,
+      perBranchPhysicalMiB,
+      ramSavingsPctVsVirtual,
+      ...(virtaxControl ? { virtaxControlAfterScan: virtaxControl } : {}),
+      allPassed,
+    };
+  } finally {
+    for (let i = 0; i < createdMachines.length; i += 8) {
+      await Promise.all(createdMachines.slice(i, i + 8).map((mid) => removeMachineQuiet(client, mid)));
+    }
+    await removeMachineQuiet(client, parentVm.id);
+    if (warmPt) await client.point.remove(warmPt.id).catch(() => undefined);
+    await client.network.remove(net.id).catch(() => undefined);
+  }
 }

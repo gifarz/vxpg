@@ -278,6 +278,8 @@ export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
 NODE0_IF="$(ssh -n virtax-node0 "ip route show default | awk '{print \$5; exit}'")"
 echo "Detected guest worker uplink interface: $NODE0_IF"
 
+ADMIN_TOKEN="${VXPG_HOST_ADMIN_TOKEN:-$(openssl rand -hex 32)}"
+
 cat > "$WORK_DIR/cluster.toml" <<EOF
 [release]
 url = "https://storage.googleapis.com/virtax-releases"
@@ -343,7 +345,7 @@ addresses = ["192.168.100.2"]
 name = "vxpg-host"
 at = "169.254.169.254"
 image = "ghcr.io/${REPO_LC}/host:${IMAGE_TAG}"
-config = { service = "vxpg-host", version = "0.7.0" }
+config = { service = "vxpg-host", version = "0.8.0", adminListen = "0.0.0.0:9465", adminToken = "${ADMIN_TOKEN}" }
 
 [[cluster.guest_services]]
 name = "vxpg-guest"
@@ -355,16 +357,21 @@ EOF
 ./virtax-install up cluster.toml
 
 if [ -n "$TAP_PROBE_BIN" ] && [ -n "$BPF_OBJ" ] && [ -f "$TAP_PROBE_BIN" ] && [ -f "$BPF_OBJ" ]; then
-  echo "=== 8. Deploy vxpg-tap-probe (eBPF TCX + /dev/virtax-control) on BOTH workers ==="
+  echo "=== 8. Deploy vxpg-tap-probe (stateful eBPF TCX + /dev/virtax-control) on BOTH workers ==="
   for h in virtax-node0 virtax-node1; do
     scp -q "$TAP_PROBE_BIN" "$BPF_OBJ" "${h}:/tmp/"
-    ssh -n "$h" 'sudo mv /tmp/vxpg-tap-probe /usr/local/bin/vxpg-tap-probe && sudo mv /tmp/vxpg_tap.bpf.o /usr/local/lib/vxpg_tap.bpf.o && sudo chmod +x /usr/local/bin/vxpg-tap-probe && sudo systemctl stop vxpg-tap-probe.service 2>/dev/null || true; sudo systemctl reset-failed vxpg-tap-probe.service 2>/dev/null || true; sudo systemd-run --unit=vxpg-tap-probe /usr/local/bin/vxpg-tap-probe --bpf-obj /usr/local/lib/vxpg_tap.bpf.o --listen 127.0.0.1:9464 --pin /sys/fs/bpf/vxpg_tap_stats --stats-file /run/vxpg-tap-stats.json --virtax-control-file /run/vxpg-virtax-control.json && sleep 1 && curl -fsS http://127.0.0.1:9464/health && echo "" && curl -fsS http://127.0.0.1:9464/virtax-control | head -c 300 && echo ""'
+    ssh -n "$h" "sudo mv /tmp/vxpg-tap-probe /usr/local/bin/vxpg-tap-probe && sudo mv /tmp/vxpg_tap.bpf.o /usr/local/lib/vxpg_tap.bpf.o && sudo chmod +x /usr/local/bin/vxpg-tap-probe && sudo systemctl stop vxpg-tap-probe.service 2>/dev/null || true; sudo systemctl reset-failed vxpg-tap-probe.service 2>/dev/null || true; sudo systemd-run --unit=vxpg-tap-probe /usr/local/bin/vxpg-tap-probe --bpf-obj /usr/local/lib/vxpg_tap.bpf.o --listen 127.0.0.1:9464 --pin /sys/fs/bpf/vxpg_tap_stats --stats-file /run/vxpg-tap-stats.json --virtax-control-file /run/vxpg-virtax-control.json --admin-token ${ADMIN_TOKEN} && sleep 1 && curl -fsS http://127.0.0.1:9464/health && echo '' && curl -fsS http://127.0.0.1:9464/virtax-control | head -c 300 && echo ''"
   done
 fi
 
 API_KEY="$(cat "$WORK_DIR/.virtax-state/api-key")"
 echo "VIRTAX_API=192.168.100.1" > "$WORK_DIR/env.sh"
 echo "VIRTAX_API_KEY=${API_KEY}" >> "$WORK_DIR/env.sh"
+echo "VXPG_HOST_ADMIN_TOKEN=${ADMIN_TOKEN}" >> "$WORK_DIR/env.sh"
+echo "VXPG_TAP_ADMIN_TOKEN=${ADMIN_TOKEN}" >> "$WORK_DIR/env.sh"
+echo "VXPG_HOST_ADMIN_URL=http://192.168.100.10:9465" >> "$WORK_DIR/env.sh"
+echo "VXPG_WORKER_ADMIN_URLS=worker-0=http://192.168.100.10:9465,worker-1=http://192.168.100.11:9465" >> "$WORK_DIR/env.sh"
+chmod 600 "$WORK_DIR/env.sh"
 
 export VIRTAX_API="192.168.100.1"
 export VIRTAX_API_KEY="${API_KEY}"

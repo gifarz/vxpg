@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ./try — Idempotent single-command evaluator harness for vxpg on any Ubuntu 24.04/26.04 KVM host.
+# Bootstraps stock VirtaX (if VIRTAX_API is unset), compiles & starts vxpg-tap-probe (stateful
+# CO-RE eBPF TCX firewall + /dev/virtax-control ABI v2 telemetry), builds vxpg, and runs the live
+# end-to-end demo (warm template, CoW fork + WhoIs, isolated eBPF networks, stateful TCX_DROP,
+# safety-Point rollback, hibernate -> TLS Wake-on-Connect, and doctor verification).
+#
+# Optional flags:
+#   ./try                 # run full local bootstrap + live demo
+#   ./try --prove         # also run full live KVM proof suite (Exp A-K + Exp M v2)
+#   ./try --keep          # keep demo branches running after completion
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+cd "$ROOT"
+
+RUN_PROVE=0
+KEEP_FLAG=""
+for arg in "$@"; do
+  case "$arg" in
+    --prove) RUN_PROVE=1 ;;
+    --keep) KEEP_FLAG="--keep" ;;
+    --help|-h)
+      echo "Usage: ./try [--prove] [--keep]"
+      exit 0
+      ;;
+  esac
+done
+
+echo "=== [1/5] Preflight: Linux KVM + Node.js 22 + Go 1.24 + clang/libbpf ==="
+if [ ! -e /dev/kvm ]; then
+  echo "ERROR: /dev/kvm is required to run live VirtaX microVMs." >&2
+  exit 1
+fi
+
+if ! command -v node >/dev/null 2>&1 || [ "$(node -v | sed 's/^v//' | cut -d. -f1)" -lt 22 ]; then
+  echo "Installing Node.js 22..."
+  curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+  sudo apt-get install -y -qq nodejs
+fi
+
+if ! command -v clang >/dev/null 2>&1 || [ ! -f /usr/include/bpf/bpf_helpers.h ]; then
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev make jq curl openssl
+fi
+
+echo "=== [2/5] Build vxpg control plane & CO-RE eBPF TCX firewall probe ==="
+npm ci
+npm run build
+npm test
+npm run verify:evidence
+
+if command -v go >/dev/null 2>&1; then
+  make -C services/ebpf all
+fi
+
+echo "=== [3/5] Ensure stock VirtaX cluster + authenticated vxpg-host admin ==="
+CLUSTER_DIR="${VXPG_CLUSTER_DIR:-$HOME/virtax-try}"
+if [ -z "${VIRTAX_API:-}" ] || [ -z "${VIRTAX_API_KEY:-}" ]; then
+  if [ -f "$CLUSTER_DIR/env.sh" ]; then
+    set -a
+    # shellcheck disable=SC1091
+    source "$CLUSTER_DIR/env.sh"
+    set +a
+  else
+    chmod +x scripts/ci-bootstrap-virtax.sh
+    ./scripts/ci-bootstrap-virtax.sh "latest" "$CLUSTER_DIR"
+    set -a
+    # shellcheck disable=SC1091
+    source "$CLUSTER_DIR/env.sh"
+    set +a
+  fi
+fi
+export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
+
+echo "=== [4/5] Start stateful eBPF TCX + /dev/virtax-control probe ==="
+if [ -x "$ROOT/services/ebpf/vxpg-tap-probe" ] && [ -f "$ROOT/services/ebpf/vxpg_tap.bpf.o" ]; then
+  if ! curl -fsS http://127.0.0.1:9464/health >/dev/null 2>&1; then
+    sudo "$ROOT/services/ebpf/vxpg-tap-probe" \
+      --bpf-obj "$ROOT/services/ebpf/vxpg_tap.bpf.o" \
+      --listen 127.0.0.1:9464 \
+      --pin /sys/fs/bpf/vxpg_tap_stats \
+      --stats-file /run/vxpg-tap-stats.json \
+      --virtax-control-file /run/vxpg-virtax-control.json \
+      --admin-token "${VXPG_TAP_ADMIN_TOKEN:-}" \
+      >/tmp/vxpg-tap-probe.log 2>&1 &
+    sleep 1
+  fi
+  curl -fsS http://127.0.0.1:9464/health && echo ""
+fi
+
+echo "=== [5/5] Run live vxpg doctor + end-to-end demo ==="
+node dist/cli.js init --memory 512
+node dist/cli.js doctor
+node dist/cli.js demo --local ${KEEP_FLAG}
+
+if [ "$RUN_PROVE" = "1" ]; then
+  echo "=== Running live full KVM proof suite (Exp A-K + Exp M v2) ==="
+  node dist/cli.js prove \
+    --rows 80000 --writers 4 --trials 2 --cache-pairs 2 --density-count 4 --ext-trials 5 \
+    --memory 512 --shared-buffers 128MB \
+    --pg-cow-image "ghcr.io/gifarz/vxpg/pg17:latest" \
+    --worker-mem-cmd "cat /proc/meminfo" \
+    --out /tmp/vxpg-try-proof.json
+  echo "Proof saved to /tmp/vxpg-try-proof.json"
+fi
+
+echo ""
+echo "vxpg ./try completed cleanly on stock VirtaX."

@@ -103,11 +103,16 @@ export interface CowScrubResult {
   databasesScrubbed?: string[];
   buffersScanned?: number;
   heapBuffersScanned?: number;
+  sharedCatalogBuffersScanned?: number;
+  sharedCatalogBuffersDirtied?: number;
   buffersDirtied?: number;
   buffersSkippedEvicted?: number;
   buffersSkippedRewrite?: number;
   sharedBlksRead?: number;
   tuplesHinted?: number;
+  visibilityMapPagesSet?: number;
+  indexPagesScanned?: number;
+  indexTuplesHinted?: number;
   relationsVisited?: number;
   elapsedMs?: number;
   shmemActive?: boolean;

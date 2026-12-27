@@ -19,7 +19,7 @@
     "node": ">=22.5.0"
   },
   "dependencies": {
-    "virtax": "0.1.21"
+    "virtax": "0.1.24"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

@@ -251,3 +251,102 @@ func TestCollectVirtaxControlAndBranchEnrichment(t *testing.T) {
 		t.Fatalf("expected guestIp WhoIs fallback attribution, got %+v", full.EbpfTap.Interfaces[1])
 	}
 }
+
+func TestGuestMetadataSurfaceBlocksAdminAndScrubsTokens(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	fake := &fakeHostedServer{}
+	srv := grpc.NewServer()
+	hostedpb.RegisterHostedServer(srv, fake)
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial fake worker: %v", err)
+	}
+	defer conn.Close()
+
+	rawCfg := []byte(`{"service":"vxpg-host","version":"0.8.0","adminToken":"super-secret-token","tapAdminToken":"tap-secret","adminListen":"127.0.0.1:9465"}`)
+	st := &hostState{
+		counts:      make(map[string]uint64),
+		seen:        make(map[string]string),
+		ipToMachine: make(map[string]string),
+		machineToIP: make(map[string]string),
+		hosted:      hostedpb.NewHostedClient(conn),
+		cfgJSON:     sanitizePublicConfig(rawCfg),
+	}
+
+	guestMux := buildGuestMux(st)
+
+	// 1. Guest GET /identity succeeds and NEVER leaks adminToken/tapAdminToken/adminListen
+	idRec := httptest.NewRecorder()
+	idReq := httptest.NewRequest(http.MethodGet, "/identity", nil)
+	idReq.RemoteAddr = "10.64.0.9:51234"
+	guestMux.ServeHTTP(idRec, idReq)
+	if idRec.Code != http.StatusOK {
+		t.Fatalf("guest GET /identity = %d, want 200: %s", idRec.Code, idRec.Body.String())
+	}
+	if strings.Contains(idRec.Body.String(), "super-secret-token") || strings.Contains(idRec.Body.String(), "tap-secret") {
+		t.Fatalf("guest /identity leaked secret config: %s", idRec.Body.String())
+	}
+
+	// 2. Guest POST /event succeeds and is stamped with WhoIs identity
+	evRec := httptest.NewRecorder()
+	evReq := httptest.NewRequest(http.MethodPost, "/event", strings.NewReader(`{"moment":"after-start-from-point","lsn":"0/1600000"}`))
+	evReq.RemoteAddr = "10.64.0.9:51235"
+	guestMux.ServeHTTP(evRec, evReq)
+	if evRec.Code != http.StatusOK {
+		t.Fatalf("guest POST /event = %d, want 200: %s", evRec.Code, evRec.Body.String())
+	}
+
+	// 3. Every privileged admin endpoint MUST return 403 Forbidden on guest metadata address 169.254.169.254:80
+	blockedCalls := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/tap-policy", `{"all":true,"mode":"observe"}`},
+		{http.MethodGet, "/probe?machine=mch_verified_42", ""},
+		{http.MethodGet, "/events", ""},
+		{http.MethodGet, "/cow-telemetry", ""},
+		{http.MethodGet, "/metrics", ""},
+		{http.MethodPost, "/attribute", `{"ip":"10.64.0.9","machineId":"mch_fake"}`},
+	}
+	for _, tc := range blockedCalls {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.RemoteAddr = "10.64.0.9:54321"
+		guestMux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("guest %s %s = %d, want 403 Forbidden (body=%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Host-only admin mux enforces constant-time Bearer token auth
+	adminMux := buildAdminMux(st, adminEndpoints{
+		ProcRoot:   t.TempDir(),
+		AdminToken: "super-secret-token",
+	})
+	unauthRec := httptest.NewRecorder()
+	adminMux.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/events", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated admin GET /events = %d, want 401", unauthRec.Code)
+	}
+	wrongTokRec := httptest.NewRecorder()
+	wrongReq := httptest.NewRequest(http.MethodGet, "/events", nil)
+	wrongReq.Header.Set("Authorization", "Bearer wrong-token")
+	adminMux.ServeHTTP(wrongTokRec, wrongReq)
+	if wrongTokRec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong-token admin GET /events = %d, want 401", wrongTokRec.Code)
+	}
+	okRec := httptest.NewRecorder()
+	okReq := httptest.NewRequest(http.MethodGet, "/events", nil)
+	okReq.Header.Set("Authorization", "Bearer super-secret-token")
+	adminMux.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK || !strings.Contains(okRec.Body.String(), "mch_verified_42") {
+		t.Fatalf("authorized admin GET /events = %d, body=%s", okRec.Code, okRec.Body.String())
+	}
+}

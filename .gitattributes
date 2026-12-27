@@ -8,3 +8,4 @@
 *.toml text eol=lf
 Makefile text eol=lf
 Dockerfile* text eol=lf
+try text eol=lf

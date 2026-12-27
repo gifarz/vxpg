@@ -1,58 +1,72 @@
 /*
  * vxpg_cow.c — Native PostgreSQL 17 C extension for Virtax CoW microVM forks.
  *
- * Solves two PostgreSQL x microVM memory-fork problems directly in-engine:
+ * Solves PostgreSQL x microVM CoW memory-fork hazards directly inside the engine:
  *
- * 1. Zero-disk-read in-memory hint-bit scrubbing (vxpg_scrub_shared_buffers):
+ * 1. Zero-TOCTOU, Zero-Disk-Read In-Memory CoW Scrubbing (vxpg_scrub_shared_buffers):
  *    When Virtax captures a live microVM Point, pages resident in PostgreSQL's
  *    shared_buffers are shared Copy-on-Write across forks via /dev/virtax-memory.
- *    If recently committed tuples lack HEAP_XMIN_COMMITTED / HEAP_XMIN_INVALID
- *    hint bits, the very first read-only SELECT on every fork lazily sets those
- *    bits in shared_buffers, faulting 4 KiB pages into Private_Dirty RAM across
- *    all forks.
+ *    Unset tuple hint bits (HEAP_XMIN_COMMITTED), unset Visibility Map bits
+ *    (PD_ALL_VISIBLE / VISIBILITYMAP_ALL_VISIBLE), shared catalog hint bits
+ *    (pg_database / pg_authid), and unset B-tree leaf LP_DEAD bits cause read-only
+ *    queries on forked branches to fault 4 KiB pages into Private_Dirty RAM.
  *
- *    Rather than paying a full-table VACUUM (FREEZE) disk scan + WAL freeze
- *    penalty before capture, vxpg_scrub_shared_buffers():
- *      - Flushes pending commit WAL once (XLogFlush) so SetHintBits() never
- *        skips committed tuples due to XLogNeedsFlush().
- *      - Phase 1: Maps permanent/unlogged heap relations in MyDatabaseId keyed
- *        by full RelFileLocator (spcOid, dbOid, relNumber) so tablespaces never
- *        collide and concurrent TRUNCATE / VACUUM FULL rewrites are detected.
+ *    vxpg_scrub_shared_buffers():
+ *      - Flushes pending commit WAL once (XLogFlush) so SetHintBits() never skips
+ *        committed tuples due to XLogNeedsFlush().
+ *      - Phase 1: Maps permanent/unlogged heap relations, SHARED catalogs
+ *        (relisshared -> GLOBALTABLESPACE_OID, InvalidOid), and B-tree indexes
+ *        keyed by full RelFileLocator (spcOid, dbOid, relNumber).
  *      - Phase 2: Walks BufferDescriptors (0..NBuffers-1) in RAM to collect
- *        already-resident MAIN_FORKNUM heap blocks for MyDatabaseId.
- *      - Phase 3: Re-verifies rel->rd_locator == expected_locator after opening
- *        each relation, re-checks buffer residency via BufTableLookup under
- *        BufMappingPartitionLock (+ BM_VALID / !BM_IO_IN_PROGRESS check) right
- *        before ReadBufferExtended so evicted blocks are skipped without disk
- *        reads, instruments pgBufferUsage.shared_blks_read directly, and runs
- *        PostgreSQL's own HeapTupleSatisfiesVisibility() under BUFFER_LOCK_SHARE
- *        (fully safe with data_checksums=on / wal_log_hints=on FPI_FOR_HINT).
+ *        already-resident MAIN_FORKNUM buffers (zero disk reads).
+ *      - Phase 3: Re-verifies rel->rd_locator against concurrent TRUNCATE / VACUUM FULL,
+ *        then atomically pins each resident buffer via vxpg_pin_if_resident():
+ *        holds a temporary BUF_REFCOUNT_ONE guard under BufMappingPartitionLock +
+ *        LockBufHdr across ReadBufferExtended() (inside PG_TRY/PG_FINALLY),
+ *        eliminating the eviction TOCTOU race and guaranteeing 0 shared_blks_read.
+ *      - Scrubs heap hint bits under BUFFER_LOCK_SHARE (fully safe with
+ *        data_checksums=on / wal_log_hints=on FPI_FOR_HINT), settles PD_ALL_VISIBLE +
+ *        VISIBILITYMAP_ALL_VISIBLE on globally all-visible heap pages for zero-CoW
+ *        Index-Only Scans, scrubs shared catalogs, and marks resident B-tree leaf
+ *        LP_DEAD items whose resident heap tuples are globally dead (deadlock-free
+ *        ConditionalLockBuffer).
  *
- * 2. Post-fork userspace PRNG re-seeding across all backends (fork_epoch +
- *    ExecutorStart_hook + ProcessUtility_hook):
- *    Virtax reseeds the guest Linux kernel's /dev/urandom on fork, but
- *    PostgreSQL's userspace PRNG states (pg_global_prng_state and
- *    pseudorandomfuncs.c's session prng_state) can remain cloned across warm
- *    processes. Calling vxpg_bump_fork_epoch() from HOOK_AFTER_START_FROM_POINT
- *    increments an atomic cluster-wide shared-memory epoch; both
- *    ExecutorStart_hook (DML/queries) and ProcessUtility_hook (DO $$ blocks &
- *    utility statements) detect the epoch delta in every existing or newly
- *    spawned backend across all databases and reseed from pg_strong_random().
+ * 2. Complete Post-Fork Userspace PRNG + OpenSSL CSPRNG Reseeding:
+ *    Virtax CoW microVM forks preserve the exact Linux PID inside every warm
+ *    PostgreSQL backend, so OpenSSL's PID-change DRBG auto-reseed does NOT trigger
+ *    and PostgreSQL's pg_global_prng_state + session prng_state remain cloned.
+ *    vxpg_bump_fork_epoch() increments a cluster-wide atomic epoch in shared memory;
+ *    post_parse_analyze_hook, ExecutorStart_hook, and ProcessUtility_hook detect
+ *    the epoch delta in every backend before planning/execution, read fresh kernel
+ *    entropy via getrandom(2), mix it into OpenSSL via RAND_add() + RAND_poll(),
+ *    and reseed pg_global_prng_state + SQL setseed().
  */
 
 #include "postgres.h"
 
 #include <math.h>
 #include <stdlib.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+#ifdef USE_OPENSSL
+#include <openssl/rand.h>
+#endif
 
 #include "access/heapam.h"
 #include "access/htup_details.h"
+#include "access/itup.h"
+#include "access/nbtree.h"
 #include "access/relation.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "access/transam.h"
+#include "access/visibilitymap.h"
 #include "access/xlog.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_tablespace_d.h"
 #include "common/pg_prng.h"
 #include "common/relpath.h"
 #include "executor/executor.h"
@@ -60,16 +74,19 @@
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "parser/analyze.h"
 #include "port/atomics.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
 #include "storage/bufpage.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
+#include "storage/procarray.h"
 #include "storage/shmem.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
+#include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 
@@ -86,21 +103,32 @@ typedef struct VxpgCowShmem
 {
 	pg_atomic_uint64 fork_epoch;
 	pg_atomic_uint64 backends_reseeded;
+	pg_atomic_uint64 openssl_reseeds;
 	pg_atomic_uint64 last_buffers_scanned;
 	pg_atomic_uint64 last_heap_buffers_scanned;
+	pg_atomic_uint64 last_shared_catalog_buffers_scanned;
+	pg_atomic_uint64 last_shared_catalog_buffers_dirtied;
 	pg_atomic_uint64 last_buffers_dirtied;
 	pg_atomic_uint64 last_buffers_skipped_evicted;
 	pg_atomic_uint64 last_buffers_skipped_rewrite;
 	pg_atomic_uint64 last_shared_blks_read;
 	pg_atomic_uint64 last_tuples_hinted;
+	pg_atomic_uint64 last_vm_pages_set;
+	pg_atomic_uint64 last_index_pages_scanned;
+	pg_atomic_uint64 last_index_tuples_hinted;
 	pg_atomic_uint64 last_relations_visited;
 	pg_atomic_uint64 last_elapsed_us;
 } VxpgCowShmem;
+
+#define VXPG_RELKIND_HEAP  1
+#define VXPG_RELKIND_BTREE 2
 
 typedef struct RelFileEntry
 {
 	RelFileLocator locator;
 	Oid			relid;
+	uint8		kind;
+	bool		is_shared;
 } RelFileEntry;
 
 typedef struct ResidentPage
@@ -108,6 +136,8 @@ typedef struct ResidentPage
 	Oid			relid;
 	RelFileLocator locator;
 	BlockNumber blkno;
+	uint8		kind;
+	bool		is_shared;
 } ResidentPage;
 
 static VxpgCowShmem *vxpg_shmem = NULL;
@@ -115,28 +145,67 @@ static uint64 local_fork_epoch = 0;
 
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
+static post_parse_analyze_hook_type prev_post_parse_analyze_hook = NULL;
 static ExecutorStart_hook_type prev_executor_start_hook = NULL;
 static ProcessUtility_hook_type prev_process_utility_hook = NULL;
 
 static bool
+vxpg_kernel_getrandom(void *buf, size_t len)
+{
+#if defined(__linux__) && defined(SYS_getrandom)
+	unsigned char *p = (unsigned char *) buf;
+	size_t		done = 0;
+
+	while (done < len)
+	{
+		long		r = syscall(SYS_getrandom, p + done, len - done, 0);
+
+		if (r <= 0)
+			return false;
+		done += (size_t) r;
+	}
+	return true;
+#else
+	return pg_strong_random(buf, len);
+#endif
+}
+
+static bool
 vxpg_reseed_current_backend(void)
 {
+	unsigned char os_entropy[48];
 	uint64		seed_global = 0;
 	uint64		seed_sql_bits = 0;
 	double		u01;
 	double		seed_float;
 
-	if (!pg_strong_random(&seed_global, sizeof(seed_global)))
-		return false;
-	if (!pg_strong_random(&seed_sql_bits, sizeof(seed_sql_bits)))
-		return false;
+	if (!vxpg_kernel_getrandom(os_entropy, sizeof(os_entropy)))
+	{
+		if (!pg_strong_random(os_entropy, sizeof(os_entropy)))
+			return false;
+	}
 
-	/* 1. Reseed PostgreSQL internal process-wide PRNG state. */
+	/*
+	 * 1. Force OpenSSL CSPRNG / DRBG reseed with fresh guest-kernel entropy.
+	 *    Because VirtaX CoW VM forks keep identical PIDs across sibling VMs,
+	 *    OpenSSL's PID-change fork detection does not fire automatically.
+	 */
+#ifdef USE_OPENSSL
+	RAND_add(os_entropy, 32, 32.0);
+	(void) RAND_poll();
+	if (vxpg_shmem != NULL)
+		pg_atomic_add_fetch_u64(&vxpg_shmem->openssl_reseeds, 1);
+#endif
+
+	memcpy(&seed_global, os_entropy + 32, sizeof(seed_global));
+	memcpy(&seed_sql_bits, os_entropy + 40, sizeof(seed_sql_bits));
+
+	/* 2. Reseed PostgreSQL internal process-wide PRNG state. */
 	pg_prng_seed(&pg_global_prng_state, seed_global);
 
 	/*
-	 * 2. Reseed PostgreSQL 17 SQL pseudorandomfuncs.c private prng_state via
-	 * setseed(float8 in [-1.0, 1.0]). Map 53 uniform random bits to [-1, 1).
+	 * 3. Reseed PostgreSQL 17 SQL pseudorandomfuncs.c private prng_state via
+	 *    setseed(float8 in [-1.0, 1.0]). Map 53 uniform random bits to [-1, 1).
 	 */
 	u01 = (double) (seed_sql_bits >> 11) * (1.0 / 9007199254740992.0);
 	seed_float = (u01 * 2.0) - 1.0;
@@ -152,10 +221,12 @@ vxpg_reseed_current_backend(void)
 static void
 vxpg_maybe_reseed_backend(void)
 {
+	uint64		cur_epoch;
+
 	if (vxpg_shmem == NULL)
 		return;
 
-	uint64		cur_epoch = pg_atomic_read_u64(&vxpg_shmem->fork_epoch);
+	cur_epoch = pg_atomic_read_u64(&vxpg_shmem->fork_epoch);
 
 	if (cur_epoch != local_fork_epoch)
 	{
@@ -192,17 +263,33 @@ vxpg_shmem_startup(void)
 	{
 		pg_atomic_init_u64(&vxpg_shmem->fork_epoch, 0);
 		pg_atomic_init_u64(&vxpg_shmem->backends_reseeded, 0);
+		pg_atomic_init_u64(&vxpg_shmem->openssl_reseeds, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_buffers_scanned, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_heap_buffers_scanned, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_shared_catalog_buffers_scanned, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_shared_catalog_buffers_dirtied, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_buffers_dirtied, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_buffers_skipped_evicted, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_buffers_skipped_rewrite, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_shared_blks_read, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_tuples_hinted, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_vm_pages_set, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_index_pages_scanned, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_index_tuples_hinted, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_relations_visited, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_elapsed_us, 0);
 	}
 	LWLockRelease(AddinShmemInitLock);
+}
+
+static void
+vxpg_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
+{
+	/* Catch planner-evaluated random()/gen_random_uuid() before ExecutorStart_hook. */
+	vxpg_maybe_reseed_backend();
+
+	if (prev_post_parse_analyze_hook)
+		prev_post_parse_analyze_hook(pstate, query, jstate);
 }
 
 static void
@@ -248,6 +335,9 @@ _PG_init(void)
 	prev_shmem_startup_hook = shmem_startup_hook;
 	shmem_startup_hook = vxpg_shmem_startup;
 
+	prev_post_parse_analyze_hook = post_parse_analyze_hook;
+	post_parse_analyze_hook = vxpg_post_parse_analyze;
+
 	prev_executor_start_hook = ExecutorStart_hook;
 	ExecutorStart_hook = vxpg_executor_start;
 
@@ -261,6 +351,10 @@ cmp_resident_page(const void *a, const void *b)
 	const ResidentPage *pa = (const ResidentPage *) a;
 	const ResidentPage *pb = (const ResidentPage *) b;
 
+	if (pa->kind < pb->kind)
+		return -1;
+	if (pa->kind > pb->kind)
+		return 1;
 	if (pa->relid < pb->relid)
 		return -1;
 	if (pa->relid > pb->relid)
@@ -268,6 +362,10 @@ cmp_resident_page(const void *a, const void *b)
 	if (pa->locator.spcOid < pb->locator.spcOid)
 		return -1;
 	if (pa->locator.spcOid > pb->locator.spcOid)
+		return 1;
+	if (pa->locator.dbOid < pb->locator.dbOid)
+		return -1;
+	if (pa->locator.dbOid > pb->locator.dbOid)
 		return 1;
 	if (pa->locator.relNumber < pb->locator.relNumber)
 		return -1;
@@ -281,20 +379,28 @@ cmp_resident_page(const void *a, const void *b)
 }
 
 /*
- * Check whether (locator, MAIN_FORKNUM, blkno) is still validly resident in
- * shared_buffers without triggering any disk I/O. Follows PostgreSQL's canonical
- * lock ordering: BufMappingPartitionLock (LW_SHARED) -> LockBufHdr -> unlock.
+ * Zero-TOCTOU atomic pin-if-resident helper:
+ *   1. Acquires BufMappingPartitionLock(LW_SHARED) -> BufTableLookup.
+ *   2. Under LockBufHdr, verifies (BM_VALID | BM_TAG_VALID) && !BM_IO_IN_PROGRESS
+ *      and atomically adds a temporary BUF_REFCOUNT_ONE guard before unlocking.
+ *   3. Releases BufMappingPartitionLock while the guard prevents any evictor from
+ *      reclaiming or re-tagging the buffer.
+ *   4. Calls ReadBufferExtended(..., RBM_NORMAL, NULL) inside PG_TRY/PG_FINALLY
+ *      so PostgreSQL acquires its official PrivateRefCount + ResourceOwner pin with
+ *      guaranteed 0 disk reads, then drops the temporary guard under LockBufHdr.
+ * Returns InvalidBuffer when the page is no longer validly resident.
  */
-static bool
-vxpg_buffer_is_still_resident(const RelFileLocator *locator, BlockNumber blkno)
+static Buffer
+vxpg_pin_if_resident(Relation rel, ForkNumber forkNum, BlockNumber blkno, uint64 *shared_blks_read_out)
 {
 	BufferTag	tag;
 	uint32		hashcode;
 	LWLock	   *partition_lock;
 	int			buf_id;
-	bool		resident = false;
+	BufferDesc *volatile guard_hdr = NULL;
+	Buffer		volatile buf = InvalidBuffer;
 
-	InitBufferTag(&tag, locator, MAIN_FORKNUM, blkno);
+	InitBufferTag(&tag, &rel->rd_locator, forkNum, blkno);
 	hashcode = BufTableHashCode(&tag);
 	partition_lock = BufMappingPartitionLock(hashcode);
 
@@ -310,9 +416,11 @@ vxpg_buffer_is_still_resident(const RelFileLocator *locator, BlockNumber blkno)
 #endif
 		buf_state = LockBufHdr(bufHdr);
 		if ((buf_state & (BM_VALID | BM_TAG_VALID | BM_IO_IN_PROGRESS)) ==
-			(BM_VALID | BM_TAG_VALID))
+			(BM_VALID | BM_TAG_VALID) &&
+			BUF_STATE_GET_REFCOUNT(buf_state) < BUF_REFCOUNT_MASK)
 		{
-			resident = true;
+			buf_state += BUF_REFCOUNT_ONE;
+			guard_hdr = bufHdr;
 		}
 #if PG_VERSION_NUM >= 190000
 		UnlockBufHdr(bufHdr);
@@ -322,7 +430,105 @@ vxpg_buffer_is_still_resident(const RelFileLocator *locator, BlockNumber blkno)
 	}
 	LWLockRelease(partition_lock);
 
-	return resident;
+	if (guard_hdr == NULL)
+		return InvalidBuffer;
+
+	PG_TRY();
+	{
+		int64		before_read = pgBufferUsage.shared_blks_read;
+
+		buf = ReadBufferExtended(rel, forkNum, blkno, RBM_NORMAL, NULL);
+		if (shared_blks_read_out != NULL && pgBufferUsage.shared_blks_read > before_read)
+			*shared_blks_read_out += (uint64) (pgBufferUsage.shared_blks_read - before_read);
+	}
+	PG_FINALLY();
+	{
+#if PG_VERSION_NUM >= 190000
+		uint64		s = LockBufHdr(guard_hdr);
+
+		s -= BUF_REFCOUNT_ONE;
+		UnlockBufHdr(guard_hdr);
+#else
+		uint32		s = LockBufHdr(guard_hdr);
+
+		s -= BUF_REFCOUNT_ONE;
+		UnlockBufHdr(guard_hdr, s);
+#endif
+	}
+	PG_END_TRY();
+
+	return buf;
+}
+
+/*
+ * Check whether every slot on a locked heap page is globally live and older than
+ * oldestXmin so marking PD_ALL_VISIBLE + VISIBILITYMAP_ALL_VISIBLE is 100% safe
+ * for Index-Only Scans and pg_amcheck.
+ */
+static bool
+vxpg_heap_page_all_visible(Page page,
+						   Buffer buf,
+						   Oid relid,
+						   BlockNumber blkno,
+						   TransactionId oldestXmin,
+						   TransactionId *cutoff_xid_out)
+{
+	OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+	TransactionId cutoff_xid = InvalidTransactionId;
+	bool		has_live = false;
+
+	if (PageIsAllVisible(page))
+		return false;
+
+	for (OffsetNumber off = FirstOffsetNumber;
+		 off <= maxoff;
+		 off = OffsetNumberNext(off))
+	{
+		ItemId		lp = PageGetItemId(page, off);
+		HeapTupleData htup;
+		HTSV_Result res;
+		TransactionId xmin;
+
+		if (ItemIdIsUnused(lp))
+			continue;
+		/* Be conservative: skip pages with dead/redirected line pointers (let VACUUM prune). */
+		if (!ItemIdIsNormal(lp))
+			return false;
+
+		htup.t_data = (HeapTupleHeader) PageGetItem(page, lp);
+		htup.t_len = ItemIdGetLength(lp);
+		htup.t_tableOid = relid;
+		ItemPointerSet(&htup.t_self, blkno, off);
+
+		res = HeapTupleSatisfiesVacuum(&htup, oldestXmin, buf);
+		if (res != HEAPTUPLE_LIVE)
+			return false;
+
+		/* Must have no active/locking/deleting xmax. */
+		if (!(htup.t_data->t_infomask & HEAP_XMAX_INVALID))
+			return false;
+
+		xmin = HeapTupleHeaderGetXmin(htup.t_data);
+		if (!TransactionIdIsNormal(xmin))
+		{
+			if (xmin != FrozenTransactionId && xmin != BootstrapTransactionId)
+				return false;
+		}
+		else
+		{
+			if (!TransactionIdPrecedes(xmin, oldestXmin))
+				return false;
+			if (!TransactionIdIsValid(cutoff_xid) || TransactionIdPrecedes(cutoff_xid, xmin))
+				cutoff_xid = xmin;
+		}
+		has_live = true;
+	}
+
+	if (!has_live)
+		return false;
+
+	*cutoff_xid_out = cutoff_xid;
+	return true;
 }
 
 Datum
@@ -341,10 +547,15 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	Size		pages_len = 0;
 	uint64		buffers_scanned = 0;
 	uint64		heap_buffers_scanned = 0;
+	uint64		shared_catalog_buffers_scanned = 0;
+	uint64		shared_catalog_buffers_dirtied = 0;
 	uint64		buffers_dirtied = 0;
 	uint64		buffers_skipped_evicted = 0;
 	uint64		buffers_skipped_rewrite = 0;
 	uint64		tuples_hinted = 0;
+	uint64		vm_pages_set = 0;
+	uint64		index_pages_scanned = 0;
+	uint64		index_tuples_hinted = 0;
 	uint64		relations_visited = 0;
 	uint64		shared_blks_read = 0;
 	Snapshot	snap;
@@ -359,24 +570,23 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	t0 = GetCurrentTimestamp();
 
 	/*
-	 * Ensure all committed transactions' WAL records are durable before
-	 * calling HeapTupleSatisfiesVisibility(), so PostgreSQL's SetHintBits()
-	 * never skips hint-bit updates due to XLogNeedsFlush(commitLSN).
+	 * Ensure all committed transactions' WAL records are durable before calling
+	 * HeapTupleSatisfiesVisibility(), so SetHintBits() never skips hint bits due
+	 * to XLogNeedsFlush(commitLSN).
 	 */
 	XLogFlush(GetXLogInsertRecPtr());
 
 	/*
 	 * Phase 1: Build RelFileLocator (spcOid, dbOid, relNumber) -> relid lookup
-	 * table for permanent/unlogged heap relations (tables, TOAST tables,
-	 * materialized views) in MyDatabaseId. Indexes, sequences, temp tables, and
-	 * non-heap AMs are strictly excluded.
+	 * table for permanent/unlogged heap relations, SHARED catalogs (relisshared),
+	 * and B-tree indexes.
 	 */
 	MemSet(&hash_ctl, 0, sizeof(hash_ctl));
 	hash_ctl.keysize = sizeof(RelFileLocator);
 	hash_ctl.entrysize = sizeof(RelFileEntry);
 	hash_ctl.hcxt = CurrentMemoryContext;
 	relfile_htab = hash_create("vxpg_cow_relfiles",
-							   256,
+							   512,
 							   &hash_ctl,
 							   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 
@@ -388,24 +598,43 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		RelFileLocator loc;
 		bool		found;
 		RelFileEntry *entry;
+		uint8		entry_kind = 0;
 
-		if (classForm->relisshared)
-			continue;
 		if (classForm->relpersistence == RELPERSISTENCE_TEMP)
-			continue;
-		if (classForm->relam != HEAP_TABLE_AM_OID)
-			continue;
-		if (classForm->relkind != RELKIND_RELATION &&
-			classForm->relkind != RELKIND_TOASTVALUE &&
-			classForm->relkind != RELKIND_MATVIEW)
 			continue;
 		if (classForm->relfilenode == InvalidRelFileNumber)
 			continue;
 
-		loc.spcOid = (classForm->reltablespace != InvalidOid)
-			? classForm->reltablespace
-			: MyDatabaseTableSpace;
-		loc.dbOid = MyDatabaseId;
+		if (classForm->relam == HEAP_TABLE_AM_OID &&
+			(classForm->relkind == RELKIND_RELATION ||
+			 classForm->relkind == RELKIND_TOASTVALUE ||
+			 classForm->relkind == RELKIND_MATVIEW))
+		{
+			entry_kind = VXPG_RELKIND_HEAP;
+		}
+		else if (!classForm->relisshared &&
+				 classForm->relkind == RELKIND_INDEX &&
+				 classForm->relam == BTREE_AM_OID)
+		{
+			entry_kind = VXPG_RELKIND_BTREE;
+		}
+		else
+		{
+			continue;
+		}
+
+		if (classForm->relisshared)
+		{
+			loc.spcOid = GLOBALTABLESPACE_OID;
+			loc.dbOid = InvalidOid;
+		}
+		else
+		{
+			loc.spcOid = (classForm->reltablespace != InvalidOid)
+				? classForm->reltablespace
+				: MyDatabaseTableSpace;
+			loc.dbOid = MyDatabaseId;
+		}
 		loc.relNumber = classForm->relfilenode;
 
 		entry = (RelFileEntry *) hash_search(relfile_htab,
@@ -413,13 +642,16 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 											 HASH_ENTER,
 											 &found);
 		entry->relid = classForm->oid;
+		entry->kind = entry_kind;
+		entry->is_shared = classForm->relisshared;
 	}
 	table_endscan(scan);
 	table_close(classRel, AccessShareLock);
 
 	/*
 	 * Phase 2: Inspect shared BufferDescriptors in RAM (zero disk reads) and
-	 * record only valid, permanent, MAIN_FORKNUM heap blocks in MyDatabaseId.
+	 * record valid, resident MAIN_FORKNUM buffers belonging to MyDatabaseId or
+	 * shared global catalogs (GLOBALTABLESPACE_OID / InvalidOid).
 	 */
 	pages_cap = (NBuffers < 1024) ? (Size) NBuffers : 1024;
 	if (pages_cap < 16)
@@ -453,7 +685,8 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		if ((buf_state & (BM_VALID | BM_TAG_VALID | BM_IO_IN_PROGRESS)) !=
 			(BM_VALID | BM_TAG_VALID))
 			continue;
-		if (tag.dbOid != MyDatabaseId)
+		if (tag.dbOid != MyDatabaseId &&
+			!(tag.dbOid == InvalidOid && tag.spcOid == GLOBALTABLESPACE_OID))
 			continue;
 		if (BufTagGetForkNum(&tag) != MAIN_FORKNUM)
 			continue;
@@ -474,17 +707,20 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		pages[pages_len].relid = entry->relid;
 		pages[pages_len].locator = key_loc;
 		pages[pages_len].blkno = tag.blockNum;
+		pages[pages_len].kind = entry->kind;
+		pages[pages_len].is_shared = entry->is_shared;
 		pages_len++;
 	}
 
 	hash_destroy(relfile_htab);
 
 	/*
-	 * Phase 3: Group resident pages by (relid, RelFileLocator) & block number,
-	 * re-verify relation locator against concurrent TRUNCATE / VACUUM FULL,
-	 * re-check shared_buffers residency via BufTableLookup immediately before
-	 * pinning so evicted blocks are skipped without disk reads, and invoke
-	 * PostgreSQL's own HeapTupleSatisfiesVisibility() under BUFFER_LOCK_SHARE.
+	 * Phase 3: Group resident pages by (kind, relid, RelFileLocator), verify
+	 * locator against concurrent rewrites, atomically pin via vxpg_pin_if_resident
+	 * (zero TOCTOU / zero disk reads), and scrub:
+	 *   - Heap & shared-catalog tuple hint bits (HEAP_XMIN_COMMITTED/INVALID)
+	 *   - Visibility Map bits (PD_ALL_VISIBLE + VISIBILITYMAP_ALL_VISIBLE)
+	 *   - Resident B-tree leaf LP_DEAD hint bits (deadlock-free)
 	 */
 	if (pages_len > 1)
 		qsort(pages, pages_len, sizeof(ResidentPage), cmp_resident_page);
@@ -495,12 +731,15 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	{
 		Oid			relid = pages[idx].relid;
 		RelFileLocator expected_loc = pages[idx].locator;
+		uint8		kind = pages[idx].kind;
+		bool		is_shared = pages[idx].is_shared;
 		Size		group_end = idx + 1;
 		Relation	rel;
 		BlockNumber nblocks;
 		BlockNumber prev_blk = InvalidBlockNumber;
 
 		while (group_end < pages_len &&
+			   pages[group_end].kind == kind &&
 			   pages[group_end].relid == relid &&
 			   RelFileLocatorEquals(pages[group_end].locator, expected_loc))
 			group_end++;
@@ -512,11 +751,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 			idx = group_end;
 			continue;
 		}
-		if (rel->rd_rel->relam != HEAP_TABLE_AM_OID ||
-			rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP ||
-			(rel->rd_rel->relkind != RELKIND_RELATION &&
-			 rel->rd_rel->relkind != RELKIND_TOASTVALUE &&
-			 rel->rd_rel->relkind != RELKIND_MATVIEW) ||
+		if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP ||
 			!RelFileLocatorEquals(rel->rd_locator, expected_loc))
 		{
 			buffers_skipped_rewrite += (uint64) (group_end - idx);
@@ -525,82 +760,283 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 			continue;
 		}
 
-		relations_visited++;
-		nblocks = RelationGetNumberOfBlocks(rel);
-
-		for (Size j = idx; j < group_end; j++)
+		if (kind == VXPG_RELKIND_HEAP)
 		{
-			BlockNumber blkno = pages[j].blkno;
-			Buffer		buf;
-			Page		page;
+			bool		can_set_vm = (!is_shared &&
+									  (rel->rd_rel->relkind == RELKIND_RELATION ||
+									   rel->rd_rel->relkind == RELKIND_MATVIEW));
+			TransactionId oldestXmin = can_set_vm ? GetOldestNonRemovableTransactionId(rel) : InvalidTransactionId;
+			Buffer		vmbuf = InvalidBuffer;
 
-			CHECK_FOR_INTERRUPTS();
-
-			if (blkno == prev_blk || blkno >= nblocks)
-				continue;
-			prev_blk = blkno;
-
-			/*
-			 * Re-verify the block is still validly resident in shared_buffers
-			 * immediately before pinning so evicted blocks under memory pressure
-			 * are skipped instead of being synchronously read back from disk.
-			 * Measure pgBufferUsage.shared_blks_read strictly around
-			 * ReadBufferExtended() (excluding relcache catalog opens).
-			 */
-			if (!vxpg_buffer_is_still_resident(&rel->rd_locator, blkno))
+			if (rel->rd_rel->relam != HEAP_TABLE_AM_OID ||
+				(rel->rd_rel->relkind != RELKIND_RELATION &&
+				 rel->rd_rel->relkind != RELKIND_TOASTVALUE &&
+				 rel->rd_rel->relkind != RELKIND_MATVIEW))
 			{
-				buffers_skipped_evicted++;
+				buffers_skipped_rewrite += (uint64) (group_end - idx);
+				relation_close(rel, AccessShareLock);
+				idx = group_end;
 				continue;
 			}
 
+			relations_visited++;
+			nblocks = RelationGetNumberOfBlocks(rel);
+
+			for (Size j = idx; j < group_end; j++)
 			{
-				int64		before_read = pgBufferUsage.shared_blks_read;
+				BlockNumber blkno = pages[j].blkno;
+				Buffer		buf;
+				Page		page;
+				bool		vm_candidate = false;
 
-				buf = ReadBufferExtended(rel, MAIN_FORKNUM, blkno, RBM_NORMAL, NULL);
-				if (pgBufferUsage.shared_blks_read > before_read)
-					shared_blks_read += (uint64) (pgBufferUsage.shared_blks_read - before_read);
-			}
-			LockBuffer(buf, BUFFER_LOCK_SHARE);
+				CHECK_FOR_INTERRUPTS();
 
-			page = BufferGetPage(buf);
-			if (!PageIsNew(page) && PageGetSpecialSize(page) == 0)
-			{
-				OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
-				bool		page_hinted = false;
+				if (blkno == prev_blk || blkno >= nblocks)
+					continue;
+				prev_blk = blkno;
 
-				heap_buffers_scanned++;
-				for (OffsetNumber off = FirstOffsetNumber;
-					 off <= maxoff;
-					 off = OffsetNumberNext(off))
+				buf = vxpg_pin_if_resident(rel, MAIN_FORKNUM, blkno, &shared_blks_read);
+				if (!BufferIsValid(buf))
 				{
-					ItemId		lp = PageGetItemId(page, off);
-					HeapTupleData htup;
-					uint16		before_mask;
-					uint16		after_mask;
+					buffers_skipped_evicted++;
+					continue;
+				}
 
-					if (!ItemIdIsNormal(lp))
-						continue;
+				LockBuffer(buf, BUFFER_LOCK_SHARE);
 
-					htup.t_data = (HeapTupleHeader) PageGetItem(page, lp);
-					htup.t_len = ItemIdGetLength(lp);
-					htup.t_tableOid = relid;
-					ItemPointerSet(&htup.t_self, blkno, off);
+				page = BufferGetPage(buf);
+				if (!PageIsNew(page) && PageGetSpecialSize(page) == 0)
+				{
+					OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+					bool		page_hinted = false;
 
-					before_mask = htup.t_data->t_infomask;
-					(void) HeapTupleSatisfiesVisibility(&htup, snap, buf);
-					after_mask = htup.t_data->t_infomask;
+					heap_buffers_scanned++;
+					if (is_shared)
+						shared_catalog_buffers_scanned++;
 
-					if (after_mask != before_mask)
+					for (OffsetNumber off = FirstOffsetNumber;
+						 off <= maxoff;
+						 off = OffsetNumberNext(off))
 					{
-						tuples_hinted++;
-						page_hinted = true;
+						ItemId		lp = PageGetItemId(page, off);
+						HeapTupleData htup;
+						uint16		before_mask;
+						uint16		after_mask;
+
+						if (!ItemIdIsNormal(lp))
+							continue;
+
+						htup.t_data = (HeapTupleHeader) PageGetItem(page, lp);
+						htup.t_len = ItemIdGetLength(lp);
+						htup.t_tableOid = relid;
+						ItemPointerSet(&htup.t_self, blkno, off);
+
+						before_mask = htup.t_data->t_infomask;
+						(void) HeapTupleSatisfiesVisibility(&htup, snap, buf);
+						after_mask = htup.t_data->t_infomask;
+
+						if (after_mask != before_mask)
+						{
+							tuples_hinted++;
+							page_hinted = true;
+						}
+					}
+					if (page_hinted)
+					{
+						buffers_dirtied++;
+						if (is_shared)
+							shared_catalog_buffers_dirtied++;
+					}
+
+					if (can_set_vm && !PageIsAllVisible(page) && maxoff >= FirstOffsetNumber)
+					{
+						TransactionId dummy_cutoff = InvalidTransactionId;
+
+						if (vxpg_heap_page_all_visible(page, buf, relid, blkno, oldestXmin, &dummy_cutoff))
+							vm_candidate = true;
 					}
 				}
-				if (page_hinted)
-					buffers_dirtied++;
+
+				LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+
+				/*
+				 * Set PD_ALL_VISIBLE + VISIBILITYMAP_ALL_VISIBLE following PostgreSQL's
+				 * canonical lock order (pin vmbuf BEFORE acquiring exclusive heap lock)
+				 * so Index-Only Scans on forked branches avoid heap fetches & CoW faults.
+				 */
+				if (vm_candidate)
+				{
+					visibilitymap_pin(rel, blkno, &vmbuf);
+					if (ConditionalLockBuffer(buf))
+					{
+						TransactionId cutoff_xid = InvalidTransactionId;
+
+						page = BufferGetPage(buf);
+						if (!PageIsNew(page) && PageGetSpecialSize(page) == 0 &&
+							vxpg_heap_page_all_visible(page, buf, relid, blkno, oldestXmin, &cutoff_xid))
+						{
+							START_CRIT_SECTION();
+							PageSetAllVisible(page);
+							MarkBufferDirty(buf);
+							visibilitymap_set(rel, blkno, buf, InvalidXLogRecPtr,
+											  vmbuf, cutoff_xid, VISIBILITYMAP_ALL_VISIBLE);
+							END_CRIT_SECTION();
+							vm_pages_set++;
+						}
+						LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+					}
+				}
+
+				ReleaseBuffer(buf);
 			}
 
-			UnlockReleaseBuffer(buf);
+			if (BufferIsValid(vmbuf))
+				ReleaseBuffer(vmbuf);
+		}
+		else if (kind == VXPG_RELKIND_BTREE)
+		{
+			Relation	heapRel = NULL;
+			TransactionId oldestXmin = InvalidTransactionId;
+			BlockNumber heapNblocks = 0;
+
+			if (rel->rd_rel->relkind != RELKIND_INDEX || rel->rd_rel->relam != BTREE_AM_OID || rel->rd_index == NULL)
+			{
+				buffers_skipped_rewrite += (uint64) (group_end - idx);
+				relation_close(rel, AccessShareLock);
+				idx = group_end;
+				continue;
+			}
+
+			heapRel = try_relation_open(rel->rd_index->indrelid, AccessShareLock);
+			if (heapRel == NULL)
+			{
+				relation_close(rel, AccessShareLock);
+				idx = group_end;
+				continue;
+			}
+
+			relations_visited++;
+			nblocks = RelationGetNumberOfBlocks(rel);
+			heapNblocks = RelationGetNumberOfBlocks(heapRel);
+			oldestXmin = GetOldestNonRemovableTransactionId(heapRel);
+
+			for (Size j = idx; j < group_end; j++)
+			{
+				BlockNumber blkno = pages[j].blkno;
+				Buffer		ibuf;
+				Page		ipage;
+				BTPageOpaque opaque;
+
+				CHECK_FOR_INTERRUPTS();
+
+				if (blkno == prev_blk || blkno >= nblocks || blkno == BTREE_METAPAGE)
+					continue;
+				prev_blk = blkno;
+
+				ibuf = vxpg_pin_if_resident(rel, MAIN_FORKNUM, blkno, &shared_blks_read);
+				if (!BufferIsValid(ibuf))
+				{
+					buffers_skipped_evicted++;
+					continue;
+				}
+
+				LockBuffer(ibuf, BUFFER_LOCK_SHARE);
+				ipage = BufferGetPage(ibuf);
+				if (!PageIsNew(ipage) && PageGetSpecialSize(ipage) == MAXALIGN(sizeof(BTPageOpaqueData)))
+				{
+					opaque = BTPageGetOpaque(ipage);
+					if (!P_ISMETA(opaque) && !P_IGNORE(opaque) && P_ISLEAF(opaque))
+					{
+						OffsetNumber firstoff = P_FIRSTDATAKEY(opaque);
+						OffsetNumber maxoff = PageGetMaxOffsetNumber(ipage);
+						bool		idx_hinted = false;
+
+						index_pages_scanned++;
+
+						for (OffsetNumber off = firstoff;
+							 off <= maxoff;
+							 off = OffsetNumberNext(off))
+						{
+							ItemId		iid = PageGetItemId(ipage, off);
+							IndexTuple	itup;
+							ItemPointer tid;
+							BlockNumber hblk;
+							OffsetNumber hoff;
+							Buffer		hbuf;
+
+							if (!ItemIdIsNormal(iid) || ItemIdIsDead(iid))
+								continue;
+
+							itup = (IndexTuple) PageGetItem(ipage, iid);
+							/* Skip posting-list deduplicated tuples for conservative safety. */
+							if (BTreeTupleIsPosting(itup))
+								continue;
+
+							tid = &itup->t_tid;
+							hblk = ItemPointerGetBlockNumber(tid);
+							hoff = ItemPointerGetOffsetNumber(tid);
+							if (hblk >= heapNblocks)
+								continue;
+
+							/* Only inspect already-resident heap pages (zero disk reads, deadlock-free). */
+							hbuf = vxpg_pin_if_resident(heapRel, MAIN_FORKNUM, hblk, &shared_blks_read);
+							if (!BufferIsValid(hbuf))
+								continue;
+
+							if (LWLockConditionalAcquire(BufferDescriptorGetContentLock(GetBufferDescriptor(hbuf - 1)), LW_SHARED))
+							{
+								Page		hpage = BufferGetPage(hbuf);
+								bool		is_dead_entry = false;
+
+								if (!PageIsNew(hpage) && PageGetSpecialSize(hpage) == 0 &&
+									hoff >= FirstOffsetNumber && hoff <= PageGetMaxOffsetNumber(hpage))
+								{
+									ItemId		hlp = PageGetItemId(hpage, hoff);
+
+									if (ItemIdIsDead(hlp) || ItemIdIsUnused(hlp))
+									{
+										is_dead_entry = true;
+									}
+									else if (ItemIdIsNormal(hlp))
+									{
+										HeapTupleData htup;
+
+										htup.t_data = (HeapTupleHeader) PageGetItem(hpage, hlp);
+										htup.t_len = ItemIdGetLength(hlp);
+										htup.t_tableOid = RelationGetRelid(heapRel);
+										ItemPointerSet(&htup.t_self, hblk, hoff);
+
+										if (!HeapTupleIsHotUpdated(&htup) &&
+											HeapTupleSatisfiesVacuum(&htup, oldestXmin, hbuf) == HEAPTUPLE_DEAD)
+										{
+											is_dead_entry = true;
+										}
+									}
+								}
+								LWLockRelease(BufferDescriptorGetContentLock(GetBufferDescriptor(hbuf - 1)));
+
+								if (is_dead_entry)
+								{
+									ItemIdMarkDead(iid);
+									opaque->btpo_flags |= BTP_HAS_GARBAGE;
+									index_tuples_hinted++;
+									idx_hinted = true;
+								}
+							}
+							ReleaseBuffer(hbuf);
+						}
+
+						if (idx_hinted)
+						{
+							MarkBufferDirtyHint(ibuf, true);
+							buffers_dirtied++;
+						}
+					}
+				}
+				UnlockReleaseBuffer(ibuf);
+			}
+
+			relation_close(heapRel, AccessShareLock);
 		}
 
 		relation_close(rel, AccessShareLock);
@@ -617,11 +1053,16 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	{
 		pg_atomic_write_u64(&vxpg_shmem->last_buffers_scanned, buffers_scanned);
 		pg_atomic_write_u64(&vxpg_shmem->last_heap_buffers_scanned, heap_buffers_scanned);
+		pg_atomic_write_u64(&vxpg_shmem->last_shared_catalog_buffers_scanned, shared_catalog_buffers_scanned);
+		pg_atomic_write_u64(&vxpg_shmem->last_shared_catalog_buffers_dirtied, shared_catalog_buffers_dirtied);
 		pg_atomic_write_u64(&vxpg_shmem->last_buffers_dirtied, buffers_dirtied);
 		pg_atomic_write_u64(&vxpg_shmem->last_buffers_skipped_evicted, buffers_skipped_evicted);
 		pg_atomic_write_u64(&vxpg_shmem->last_buffers_skipped_rewrite, buffers_skipped_rewrite);
 		pg_atomic_write_u64(&vxpg_shmem->last_shared_blks_read, shared_blks_read);
 		pg_atomic_write_u64(&vxpg_shmem->last_tuples_hinted, tuples_hinted);
+		pg_atomic_write_u64(&vxpg_shmem->last_vm_pages_set, vm_pages_set);
+		pg_atomic_write_u64(&vxpg_shmem->last_index_pages_scanned, index_pages_scanned);
+		pg_atomic_write_u64(&vxpg_shmem->last_index_tuples_hinted, index_tuples_hinted);
 		pg_atomic_write_u64(&vxpg_shmem->last_relations_visited, relations_visited);
 		pg_atomic_write_u64(&vxpg_shmem->last_elapsed_us, (uint64) elapsed_us);
 	}
@@ -630,21 +1071,31 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	appendStringInfo(&out,
 					 "{\"buffersScanned\":" UINT64_FORMAT
 					 ",\"heapBuffersScanned\":" UINT64_FORMAT
+					 ",\"sharedCatalogBuffersScanned\":" UINT64_FORMAT
+					 ",\"sharedCatalogBuffersDirtied\":" UINT64_FORMAT
 					 ",\"buffersDirtied\":" UINT64_FORMAT
 					 ",\"buffersSkippedEvicted\":" UINT64_FORMAT
 					 ",\"buffersSkippedRewrite\":" UINT64_FORMAT
 					 ",\"sharedBlksRead\":" UINT64_FORMAT
 					 ",\"tuplesHinted\":" UINT64_FORMAT
+					 ",\"visibilityMapPagesSet\":" UINT64_FORMAT
+					 ",\"indexPagesScanned\":" UINT64_FORMAT
+					 ",\"indexTuplesHinted\":" UINT64_FORMAT
 					 ",\"relationsVisited\":" UINT64_FORMAT
 					 ",\"elapsedMs\":%.3f"
 					 ",\"shmemActive\":%s}",
 					 buffers_scanned,
 					 heap_buffers_scanned,
+					 shared_catalog_buffers_scanned,
+					 shared_catalog_buffers_dirtied,
 					 buffers_dirtied,
 					 buffers_skipped_evicted,
 					 buffers_skipped_rewrite,
 					 shared_blks_read,
 					 tuples_hinted,
+					 vm_pages_set,
+					 index_pages_scanned,
+					 index_tuples_hinted,
 					 relations_visited,
 					 (double) elapsed_us / 1000.0,
 					 (vxpg_shmem != NULL) ? "true" : "false");
@@ -698,13 +1149,19 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 	StringInfoData out;
 	uint64		epoch = 0;
 	uint64		reseeded = 0;
+	uint64		openssl_reseeds = 0;
 	uint64		scanned = 0;
 	uint64		heap_scanned = 0;
+	uint64		shared_cat_scanned = 0;
+	uint64		shared_cat_dirtied = 0;
 	uint64		dirtied = 0;
 	uint64		skipped_evicted = 0;
 	uint64		skipped_rewrite = 0;
 	uint64		blks_read = 0;
 	uint64		hinted = 0;
+	uint64		vm_set = 0;
+	uint64		idx_scanned = 0;
+	uint64		idx_hinted = 0;
 	uint64		rels = 0;
 	uint64		elapsed_us = 0;
 
@@ -712,13 +1169,19 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 	{
 		epoch = pg_atomic_read_u64(&vxpg_shmem->fork_epoch);
 		reseeded = pg_atomic_read_u64(&vxpg_shmem->backends_reseeded);
+		openssl_reseeds = pg_atomic_read_u64(&vxpg_shmem->openssl_reseeds);
 		scanned = pg_atomic_read_u64(&vxpg_shmem->last_buffers_scanned);
 		heap_scanned = pg_atomic_read_u64(&vxpg_shmem->last_heap_buffers_scanned);
+		shared_cat_scanned = pg_atomic_read_u64(&vxpg_shmem->last_shared_catalog_buffers_scanned);
+		shared_cat_dirtied = pg_atomic_read_u64(&vxpg_shmem->last_shared_catalog_buffers_dirtied);
 		dirtied = pg_atomic_read_u64(&vxpg_shmem->last_buffers_dirtied);
 		skipped_evicted = pg_atomic_read_u64(&vxpg_shmem->last_buffers_skipped_evicted);
 		skipped_rewrite = pg_atomic_read_u64(&vxpg_shmem->last_buffers_skipped_rewrite);
 		blks_read = pg_atomic_read_u64(&vxpg_shmem->last_shared_blks_read);
 		hinted = pg_atomic_read_u64(&vxpg_shmem->last_tuples_hinted);
+		vm_set = pg_atomic_read_u64(&vxpg_shmem->last_vm_pages_set);
+		idx_scanned = pg_atomic_read_u64(&vxpg_shmem->last_index_pages_scanned);
+		idx_hinted = pg_atomic_read_u64(&vxpg_shmem->last_index_tuples_hinted);
 		rels = pg_atomic_read_u64(&vxpg_shmem->last_relations_visited);
 		elapsed_us = pg_atomic_read_u64(&vxpg_shmem->last_elapsed_us);
 	}
@@ -729,26 +1192,38 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 ",\"forkEpoch\":" UINT64_FORMAT
 					 ",\"localForkEpoch\":" UINT64_FORMAT
 					 ",\"backendsReseeded\":" UINT64_FORMAT
+					 ",\"opensslReseeds\":" UINT64_FORMAT
 					 ",\"lastBuffersScanned\":" UINT64_FORMAT
 					 ",\"lastHeapBuffersScanned\":" UINT64_FORMAT
+					 ",\"lastSharedCatalogBuffersScanned\":" UINT64_FORMAT
+					 ",\"lastSharedCatalogBuffersDirtied\":" UINT64_FORMAT
 					 ",\"lastBuffersDirtied\":" UINT64_FORMAT
 					 ",\"lastBuffersSkippedEvicted\":" UINT64_FORMAT
 					 ",\"lastBuffersSkippedRewrite\":" UINT64_FORMAT
 					 ",\"lastSharedBlksRead\":" UINT64_FORMAT
 					 ",\"lastTuplesHinted\":" UINT64_FORMAT
+					 ",\"lastVisibilityMapPagesSet\":" UINT64_FORMAT
+					 ",\"lastIndexPagesScanned\":" UINT64_FORMAT
+					 ",\"lastIndexTuplesHinted\":" UINT64_FORMAT
 					 ",\"lastRelationsVisited\":" UINT64_FORMAT
 					 ",\"lastElapsedMs\":%.3f}",
 					 (vxpg_shmem != NULL) ? "true" : "false",
 					 epoch,
 					 local_fork_epoch,
 					 reseeded,
+					 openssl_reseeds,
 					 scanned,
 					 heap_scanned,
+					 shared_cat_scanned,
+					 shared_cat_dirtied,
 					 dirtied,
 					 skipped_evicted,
 					 skipped_rewrite,
 					 blks_read,
 					 hinted,
+					 vm_set,
+					 idx_scanned,
+					 idx_hinted,
 					 rels,
 					 (double) elapsed_us / 1000.0);
 

@@ -137,6 +137,37 @@ jobs:
             console.log("POST_SCRUB_SCAN_OK", { dirtied, hits: j["Shared Hit Blocks"] });
           ' "$EXP"
 
+          # Verify Visibility Map settling enables zero-Heap-Fetch Index-Only Scan WITHOUT VACUUM,
+          # and verify shared catalog scrubbing + B-tree LP_DEAD index scrubbing!
+          IOS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SET enable_seqscan = off; EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(id) FROM app_items;")
+          node -e '
+            const appScrub = JSON.parse(process.argv[1]);
+            const findHF = (n) => {
+              if (!n) return undefined;
+              if (typeof n["Heap Fetches"] === "number") return n["Heap Fetches"];
+              for (const p of (n.Plans || [])) { const r = findHF(p); if (r !== undefined) return r; }
+              return undefined;
+            };
+            const hf = findHF(JSON.parse(process.argv[2])[0].Plan);
+            if ((appScrub.visibilityMapPagesSet ?? 0) <= 0) throw new Error("expected visibilityMapPagesSet > 0, got " + appScrub.visibilityMapPagesSet);
+            if ((appScrub.sharedCatalogBuffersScanned ?? 0) <= 0) throw new Error("expected sharedCatalogBuffersScanned > 0");
+            if (hf !== 0) throw new Error("expected Index-Only Scan Heap Fetches === 0 after VM scrub, got " + hf);
+            console.log("VM_INDEX_ONLY_SCAN_AND_SHARED_CATALOG_OK", { vmPagesSet: appScrub.visibilityMapPagesSet, sharedCat: appScrub.sharedCatalogBuffersScanned, heapFetches: hf });
+          ' "$APP_SCRUB" "$IOS"
+
+          # Verify B-tree leaf LP_DEAD hint-bit scrubbing after DELETE without VACUUM
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c \
+            "DELETE FROM app_items WHERE id <= 500; SELECT count(*) FROM app_items WHERE id <= 1000;"
+          IDX_SCRUB=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc "SELECT vxpg_scrub_shared_buffers()::text;")
+          echo "B-tree LP_DEAD scrub: $IDX_SCRUB"
+          node -e '
+            const s = JSON.parse(process.argv[1]);
+            if (s.sharedBlksRead !== 0) throw new Error("expected 0 disk reads during B-tree scrub");
+            if ((s.indexPagesScanned ?? 0) <= 0) throw new Error("expected indexPagesScanned > 0");
+            console.log("BTREE_INDEX_SCRUB_OK", { idxPages: s.indexPagesScanned, idxHinted: s.indexTuplesHinted });
+          ' "$IDX_SCRUB"
+
           # Verify 0 heap & btree index corruptions via amcheck under data_checksums=on
           CORRUPT_PG=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc \
             "SELECT count(*)::text FROM verify_heapam('ci_rows', true, false);")
@@ -157,14 +188,19 @@ jobs:
           BEFORE_RESEED=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT (vxpg_cow_stats()->>'backendsReseeded')::int;")
           docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c \
             "DO \$\$ BEGIN PERFORM 1; END \$\$;"
-          AFTER_RESEED=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT (vxpg_cow_stats()->>'backendsReseeded')::int;")
-          echo "ProcessUtility_hook reseed count: before=$BEFORE_RESEED after=$AFTER_RESEED"
+          AFTER_STATS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT vxpg_cow_stats()::text;")
+          echo "Post-epoch vxpg_cow_stats: $AFTER_STATS"
           node -e '
-            if (Number(process.argv[2]) <= Number(process.argv[1])) {
-              throw new Error("ProcessUtility_hook did not reseed backend in appdb");
+            const before = Number(process.argv[1]);
+            const st = JSON.parse(process.argv[2]);
+            if (Number(st.backendsReseeded ?? 0) <= before) {
+              throw new Error("ProcessUtility_hook/post_parse_analyze_hook did not reseed backend in appdb");
             }
-            console.log("PRNG_UTILITY_AND_EXECUTOR_HOOK_OK");
-          ' "$BEFORE_RESEED" "$AFTER_RESEED"
+            if (Number(st.opensslReseeds ?? 0) <= 0) {
+              throw new Error("OpenSSL CSPRNG reseed counter (opensslReseeds) was 0");
+            }
+            console.log("PRNG_OPENSSL_AND_PARSE_UTILITY_HOOK_OK", { before, after: st.backendsReseeded, opensslReseeds: st.opensslReseeds });
+          ' "$BEFORE_RESEED" "$AFTER_STATS"
 
   publish-images:
     name: Publish Permanent GHCR Images

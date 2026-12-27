@@ -26,6 +26,7 @@ describe("virtax fake control plane integration", () => {
   let tempDir: string | undefined;
 
   afterEach(() => {
+    StateStore.closeAll();
     if (tempDir) {
       rmSync(tempDir, { recursive: true, force: true });
       tempDir = undefined;

@@ -72,13 +72,21 @@ CREATE TABLE IF NOT EXISTS pending_ops (
 `;
 
 export class StateStore {
+  private static readonly openStores = new Set<StateStore>();
   readonly path: string;
   private state: ClusterState;
+  private db: SqliteDatabase | null = null;
 
   constructor(path: string = defaultStatePath()) {
     this.path = path;
     this.ensureInitialized();
     this.state = this.load();
+  }
+
+  static closeAll(): void {
+    for (const s of Array.from(StateStore.openStores)) {
+      s.close();
+    }
   }
 
   private openDb(): SqliteDatabase {
@@ -91,13 +99,29 @@ export class StateStore {
     return db;
   }
 
-  private withDb<T>(fn: (db: SqliteDatabase) => T): T {
-    const db = this.openDb();
-    try {
-      return fn(db);
-    } finally {
-      db.close();
+  private getDb(): SqliteDatabase {
+    if (!this.db) {
+      this.db = this.openDb();
+      StateStore.openStores.add(this);
     }
+    return this.db;
+  }
+
+  close(): void {
+    StateStore.openStores.delete(this);
+    if (this.db) {
+      try {
+        this.db.close();
+      } catch {
+        // ignore close error
+      }
+      this.db = null;
+    }
+  }
+
+  private withDb<T>(fn: (db: SqliteDatabase) => T): T {
+    const db = this.getDb();
+    return fn(db);
   }
 
   private withTx<T>(fn: (db: SqliteDatabase) => T): T {

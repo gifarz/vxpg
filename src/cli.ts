@@ -12,11 +12,14 @@ import { startProxy } from "./proxy.js";
 import { formatReconcileReport, reconcileCluster } from "./reconcile.js";
 import { StateStore } from "./store.js";
 import {
+  applyBranchTapPolicy,
   captureBranchPoint,
   compactBranch,
   connectVirtax,
   createBranchFromTemplate,
   destroyBranch,
+  disableSyncWal,
+  enableSyncWal,
   failoverBranch,
   forkBranch,
   getBranchStatus,
@@ -24,8 +27,8 @@ import {
   moveBranch,
   probeBranchViaHost,
   promoteBranch,
-  queryHostCowTelemetryFromBranch,
-  queryHostEventsFromBranch,
+  queryHostCowTelemetry,
+  queryHostEvents,
   rollbackBranch,
   runBranchSQL,
   syncBranchPhase,
@@ -73,6 +76,8 @@ Usage:
   vxpg diff <branchA> <branchB>
   vxpg rollback <name> [pointId] [--no-safety-point]
   vxpg compact <branch> [--idle 120] [--db postgres] [--json]
+  vxpg sync-wal <enable|disable> <branch> [--standby-worker <worker>] [--wal-gib 1]
+  vxpg policy <branch> <pg-only|observe> [--port 5432] [--allow-outbound-pg]
   vxpg promote <source> [target] [--no-safety-point] [--destroy-old] [--shadow-gate] [--ui-port 7543] [--max-p95-ratio 2.5] [--min-queries 1]
   vxpg move <branch> [--to <worker>] [--held-still-ms 50]
   vxpg failover <branch> [--to <worker>] [--from-point <pointId>]
@@ -92,7 +97,8 @@ Usage:
   vxpg proxy [--host 127.0.0.1] [--port 5432] [--ui-host 127.0.0.1] [--ui-port 7543] [--default main] [--api-token <tok>] [--enable-sql-console] [--no-tls] [--passthrough]
   vxpg bench [--runs 3] [--out bench-results.json]
   vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--skip-cow-extension] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.21.json]
-  vxpg demo [--keep]
+  vxpg prove-density50 [--count 50] [--memory 512] [--rows 200000] [--shared-buffers 128MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--out docs/proof-density50.json]
+  vxpg demo [--keep] [--local]
 `);
 }
 
@@ -411,6 +417,7 @@ async function main(): Promise<void> {
               activeClients?: number;
               movesCount?: number;
               failoversCount?: number;
+              rpo0?: boolean;
             }) => Promise<{ allPassed: boolean; workerCount: number } & Record<string, unknown>>;
           }>("prove-v7");
           const out = typeof flags.out === "string" ? flags.out : "docs/proof-exp-l-2worker-ci.json";
@@ -434,6 +441,7 @@ async function main(): Promise<void> {
               activeClients: flags.clients ? Number(flags.clients) : 8,
               movesCount: flags.moves ? Number(flags.moves) : 5,
               failoversCount: flags.failovers ? Number(flags.failovers) : 3,
+              rpo0: !Boolean(flags["no-rpo0"]),
             });
             const payload = {
               timestamp: new Date().toISOString(),
@@ -511,6 +519,81 @@ async function main(): Promise<void> {
         break;
       }
 
+      case "prove-density50": {
+        const compiled = new URL("../dist-bench/bench/prove-v7.js", import.meta.url).href;
+        const mod = (await import(compiled).catch(() => import(new URL("../bench/prove-v7.ts", import.meta.url).href))) as {
+          runHighDensityBranchesProof: (p: {
+            client: typeof client;
+            count?: number;
+            rows?: number;
+            memoryMiB?: number;
+            sharedBuffers?: string;
+            pgCowImage?: string;
+          }) => Promise<{ allPassed: boolean } & Record<string, unknown>>;
+        };
+        const out = typeof flags.out === "string" ? flags.out : "docs/proof-density50.json";
+        const ver = await client.cluster.version();
+        const provenance = await collectProvenance(client);
+        const density = await mod.runHighDensityBranchesProof({
+          client,
+          count: flags.count ? Number(flags.count) : 50,
+          rows: flags.rows ? Number(flags.rows) : 200_000,
+          memoryMiB: flags.memory ? Number(flags.memory) : 512,
+          sharedBuffers: typeof flags["shared-buffers"] === "string" ? flags["shared-buffers"] : "128MB",
+          pgCowImage: typeof flags["pg-cow-image"] === "string" ? flags["pg-cow-image"] : undefined,
+        });
+        const payload = {
+          timestamp: new Date().toISOString(),
+          commit: provenance.commit,
+          serviceImagesTag: provenance.serviceImagesTag,
+          serviceImages: provenance.serviceImages,
+          environment: provenance.environment,
+          clusterBuild: ver.build,
+          clusterRules: ver.rules,
+          highDensityBranches: density,
+        };
+        writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", "utf8");
+        console.log(`Saved high-density branch proof JSON to ${out}`);
+        if (!density.allPassed) process.exitCode = 1;
+        break;
+      }
+
+      case "sync-wal": {
+        const sub = positional[1];
+        const name = positional[2];
+        if (!sub || !name || (sub !== "enable" && sub !== "disable")) {
+          throw new Error("Usage: vxpg sync-wal <enable|disable> <branch> [--standby-worker <worker>] [--wal-gib 1]");
+        }
+        if (sub === "enable") {
+          const res = await enableSyncWal(client, store, name, {
+            standbyWorker: typeof flags["standby-worker"] === "string" ? (flags["standby-worker"] as any) : undefined,
+            walDiskGiB: flags["wal-gib"] ? Number(flags["wal-gib"]) : undefined,
+          });
+          console.log(
+            `Enabled RPO=0 synchronous WAL archiving on "${name}": standby=${res.syncWal.walWorkerNode} walDisk=${res.syncWal.walDiskId} slot=${res.syncWal.slotName} baselinePoint=${res.baselinePointId} (${res.setupMs} ms)`,
+          );
+        } else {
+          await disableSyncWal(client, store, name);
+          console.log(`Disabled synchronous WAL archiving on "${name}"`);
+        }
+        break;
+      }
+
+      case "policy": {
+        const name = positional[1];
+        const mode = positional[2];
+        if (!name || (mode !== "pg-only" && mode !== "observe")) {
+          throw new Error("Usage: vxpg policy <branch> <pg-only|observe> [--port 5432] [--allow-outbound-pg]");
+        }
+        const res = await applyBranchTapPolicy(client, store, name, {
+          mode,
+          allowedPort: flags.port ? Number(flags.port) : 5432,
+          allowOutboundPg: Boolean(flags["allow-outbound-pg"]),
+        });
+        console.log(JSON.stringify(res, null, 2));
+        break;
+      }
+
       case "reconcile": {
         const report = await reconcileCluster(client, store, { apply: Boolean(flags.apply) });
         if (flags.json) {
@@ -553,9 +636,9 @@ async function main(): Promise<void> {
       }
 
       case "host-events": {
-        const name = positional[1] ?? store.listBranches().find((b) => b.lastPhase === "running")?.name;
-        if (!name) throw new Error("No running branch found to query vxpg-host.");
-        const ev = await queryHostEventsFromBranch(client, store, name);
+        const name = positional[1];
+        const workerNode = name ? store.requireBranch(name).workerNode : store.listBranches().find((b) => b.lastPhase === "running")?.workerNode;
+        const ev = await queryHostEvents(workerNode);
         console.log(JSON.stringify(ev, null, 2));
         break;
       }
@@ -664,9 +747,9 @@ async function main(): Promise<void> {
       }
 
       case "cow-telemetry": {
-        const name = positional[1] ?? store.listBranches().find((b) => b.lastPhase === "running")?.name;
-        if (!name) throw new Error("No running branch found to query vxpg-host /cow-telemetry.");
-        const tel = await queryHostCowTelemetryFromBranch(client, store, name);
+        const name = positional[1];
+        const workerNode = name ? store.requireBranch(name).workerNode : store.listBranches().find((b) => b.lastPhase === "running")?.workerNode;
+        const tel = await queryHostCowTelemetry(workerNode);
         console.log(JSON.stringify(tel, null, 2));
         break;
       }
@@ -751,6 +834,7 @@ async function main(): Promise<void> {
         throw new Error(`Unknown command: ${cmd}`);
     }
   } finally {
+    store.close();
     await Promise.race([client.close().catch(() => undefined), new Promise((r) => setTimeout(r, 1500))]);
   }
   if (cmd !== "proxy") {
