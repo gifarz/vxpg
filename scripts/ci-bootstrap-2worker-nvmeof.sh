@@ -120,7 +120,7 @@ echo "=== 4. Boot virtax-node0 (2 vCPU / 5 GiB) and virtax-node1 (2 vCPU / 5 GiB
 sudo qemu-system-x86_64 \
   -enable-kvm -cpu host \
   -smp 2 -m 5120 \
-  -drive file="$WORK_DIR/virtax-node0.qcow2",if=virtio,cache=writeback \
+  -drive file="$WORK_DIR/virtax-node0.qcow2",if=virtio,cache=unsafe \
   -drive file="$WORK_DIR/seed-virtax-node0.iso",media=cdrom,if=virtio \
   -netdev tap,id=net0,ifname=tap0,script=no,downscript=no \
   -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:10 \
@@ -129,7 +129,7 @@ sudo qemu-system-x86_64 \
 sudo qemu-system-x86_64 \
   -enable-kvm -cpu host \
   -smp 2 -m 5120 \
-  -drive file="$WORK_DIR/virtax-node1.qcow2",if=virtio,cache=writeback \
+  -drive file="$WORK_DIR/virtax-node1.qcow2",if=virtio,cache=unsafe \
   -drive file="$WORK_DIR/seed-virtax-node1.iso",media=cdrom,if=virtio \
   -netdev tap,id=net0,ifname=tap1,script=no,downscript=no \
   -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:11 \
@@ -210,6 +210,7 @@ echo 1 > "$SUB/attr_allow_any_host"
 
 mkdir -p "$SUB/namespaces/1"
 echo -n "$LOOP" > "$SUB/namespaces/1/device_path"
+echo 1 > "$SUB/namespaces/1/buffered_io" 2>/dev/null || true
 echo "11223344-5566-4777-8888-99aabbccddee" > "$SUB/namespaces/1/device_nguid"
 echo 1 > "$SUB/namespaces/1/enable"
 

@@ -194,9 +194,9 @@ jobs:
           source "$HOME/virtax-2w-ci/env.sh"
           set +a
           export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
-          export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 2-Worker Nested KVM NVMe-oF TCP (2x 2vCPU/6GiB)"
+          export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 2-Worker Nested KVM NVMe-oF TCP (2x 2vCPU/5GiB)"
 
-          node dist/cli.js init --force --memory 384
+          node dist/cli.js init --force --memory 512
           node dist/cli.js doctor
           node dist/cli.js prove \
             --only-exp-l \
@@ -226,6 +226,24 @@ jobs:
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
           cat /tmp/ci-2worker-exp-l.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Diagnostics on 2-worker Exp L failure
+        if: failure()
+        run: |
+          set -a
+          source "$HOME/virtax-2w-ci/env.sh" 2>/dev/null || true
+          set +a
+          export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
+          vx node list || true
+          vx machine list || true
+          for mid in $(vx machine list 2>/dev/null | awk 'NR>1{print $1}'); do
+            echo "=== logs for $mid ==="
+            vx machine logs "$mid" 2>&1 | tail -n 60 || true
+            echo "=== ps inside $mid ==="
+            vx machine exec "$mid" -- ps aux 2>&1 || true
+          done
+          ssh -n virtax-node0 'sudo journalctl -u virtax-worker -n 40 --no-pager' 2>&1 || true
+          ssh -n virtax-node1 'sudo journalctl -u virtax-worker -n 40 --no-pager' 2>&1 || true
 
       - name: Upload 2-worker Exp L receipts
         if: always()
