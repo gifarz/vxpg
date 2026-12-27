@@ -1,0 +1,158 @@
+{
+  "timestamp": "2026-12-27T11:57:10.474Z",
+  "commit": "36fa749a6138737df529ba37d9003611b09450b8",
+  "serviceImagesTag": "36fa749a6138737df529ba37d9003611b09450b8",
+  "serviceImages": {
+    "guest": "ghcr.io/gifarz/vxpg/guest:36fa749a6138737df529ba37d9003611b09450b8",
+    "host": "ghcr.io/gifarz/vxpg/host:36fa749a6138737df529ba37d9003611b09450b8"
+  },
+  "environment": "2-Worker Nested KVM L3 + NVMe-oF TCP VirtaX 0.1.23 (Ubuntu 26.04 kernel 7.0, worker-0 4vCPU/10G + worker-1 4vCPU/10G inside boxd 8x32G)",
+  "clusterBuild": "517bf4dd52412aa4",
+  "clusterRules": 12,
+  "multiWorkerMoveAndFailover": {
+    "workerCount": 2,
+    "activeClients": 8,
+    "movesCount": 5,
+    "medianMoveMs": 360,
+    "minMoveMs": 298,
+    "maxMoveMs": 763,
+    "moveRuns": [
+      {
+        "run": 1,
+        "fromWorker": "worker-0",
+        "toWorker": "worker-1",
+        "durationMs": 763,
+        "rounds": 8,
+        "openTlsClientsPreserved": 8
+      },
+      {
+        "run": 2,
+        "fromWorker": "worker-1",
+        "toWorker": "worker-0",
+        "durationMs": 396,
+        "rounds": 1,
+        "openTlsClientsPreserved": 8
+      },
+      {
+        "run": 3,
+        "fromWorker": "worker-0",
+        "toWorker": "worker-1",
+        "durationMs": 315,
+        "rounds": 1,
+        "openTlsClientsPreserved": 8
+      },
+      {
+        "run": 4,
+        "fromWorker": "worker-1",
+        "toWorker": "worker-0",
+        "durationMs": 360,
+        "rounds": 1,
+        "openTlsClientsPreserved": 8
+      },
+      {
+        "run": 5,
+        "fromWorker": "worker-0",
+        "toWorker": "worker-1",
+        "durationMs": 298,
+        "rounds": 1,
+        "openTlsClientsPreserved": 8
+      }
+    ],
+    "failoversCount": 3,
+    "medianFailoverMs": 2762,
+    "failoverRuns": [
+      {
+        "run": 1,
+        "fromWorker": "worker-1",
+        "toWorker": "worker-0",
+        "oldMachineId": "mch_20e5738ebc9b79d575db",
+        "newMachineId": "mch_3ba3e2371df96bb08c11",
+        "pointId": "pnt_e4f06142c7f55a589d1c",
+        "failoverMs": 2762,
+        "rpoSeconds": 2.6,
+        "openTlsClientsPreserved": 8
+      },
+      {
+        "run": 2,
+        "fromWorker": "worker-0",
+        "toWorker": "worker-1",
+        "oldMachineId": "mch_3ba3e2371df96bb08c11",
+        "newMachineId": "mch_9ca0ce46c839c3b21333",
+        "pointId": "pnt_4fbd5be5e81676674936",
+        "failoverMs": 2373,
+        "rpoSeconds": 2.2,
+        "openTlsClientsPreserved": 8
+      },
+      {
+        "run": 3,
+        "fromWorker": "worker-1",
+        "toWorker": "worker-0",
+        "oldMachineId": "mch_9ca0ce46c839c3b21333",
+        "newMachineId": "mch_4d61b51909c6e781aa99",
+        "pointId": "pnt_041c2e6c14eb026c3ae3",
+        "failoverMs": 3232,
+        "rpoSeconds": 3.1,
+        "openTlsClientsPreserved": 8
+      }
+    ],
+    "totalCommittedTxns": 52,
+    "failedTxns": 0,
+    "lostCommittedTxns": 0,
+    "droppedConnections": 0,
+    "expectedLedgerSum": 100000,
+    "actualLedgerSum": 100000,
+    "ledgerConserved": true,
+    "amcheckHeapCorruptions": 0,
+    "amcheckIndexOk": true,
+    "allNamedStatementsSurvived": true,
+    "liveMove": {
+      "fromWorker": "worker-0",
+      "toWorker": "worker-1",
+      "durationMs": 360,
+      "rounds": 8,
+      "openTlsClientsPreserved": 8,
+      "namedStatementSurvived": true
+    },
+    "workerFailover": {
+      "fromWorker": "worker-1",
+      "toWorker": "worker-0",
+      "oldMachineId": "mch_20e5738ebc9b79d575db",
+      "newMachineId": "mch_3ba3e2371df96bb08c11",
+      "pointId": "pnt_e4f06142c7f55a589d1c",
+      "failoverMs": 2762,
+      "rpoSeconds": 2.6,
+      "namedStatementSurvived": true
+    },
+    "virtaxControlWorkers": [
+      {
+        "available": true,
+        "device": "/dev/virtax-control",
+        "abiVersion": 2,
+        "mostLayers": 64,
+        "heldInMemoryMiB": 251.14,
+        "heldPutAwayMiB": 0,
+        "heldLayers": 2,
+        "heldRegions": 1,
+        "regionCount": 1,
+        "totalVirtualMiB": 384,
+        "totalOwnHeldMiB": 27.54,
+        "dedupRatio": 1.53
+      },
+      {
+        "available": true,
+        "device": "/dev/virtax-control",
+        "abiVersion": 2,
+        "mostLayers": 64,
+        "heldInMemoryMiB": 251.65,
+        "heldPutAwayMiB": 0,
+        "heldLayers": 2,
+        "heldRegions": 1,
+        "regionCount": 1,
+        "totalVirtualMiB": 384,
+        "totalOwnHeldMiB": 28.05,
+        "dedupRatio": 1.53
+      }
+    ],
+    "allPassed": true
+  }
+}

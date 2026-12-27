@@ -1,0 +1,99 @@
+{
+  "timestamp": "2026-12-27T09:59:52.607Z",
+  "commit": "36fa749a6138737df529ba37d9003611b09450b8",
+  "serviceImagesTag": "36fa749a6138737df529ba37d9003611b09450b8",
+  "serviceImages": {
+    "guest": "ghcr.io/gifarz/vxpg/guest:36fa749a6138737df529ba37d9003611b09450b8",
+    "host": "ghcr.io/gifarz/vxpg/host:36fa749a6138737df529ba37d9003611b09450b8"
+  },
+  "environment": "GitHub Actions ubuntu-26.04 L1 KVM (7.0.0-1024-azure, 4 vCPU, 15 GiB RAM)",
+  "clusterBuild": "517bf4dd52412aa4",
+  "clusterRules": 12,
+  "image": "docker.io/library/postgres:17-alpine",
+  "metrics": [
+    {
+      "label": "Cold OCI Postgres boot -> ready",
+      "runsMs": [
+        2230,
+        2224,
+        2494
+      ],
+      "medianMs": 2230,
+      "minMs": 2224,
+      "maxMs": 2494,
+      "notes": "cached OCI image + initdb + WAL startup (excludes registry pull)"
+    },
+    {
+      "label": "Warm pinned template -> ready",
+      "runsMs": [
+        344,
+        318,
+        312
+      ],
+      "medianMs": 318,
+      "minMs": 312,
+      "maxMs": 344,
+      "notes": "CoW disk copy + memory resume"
+    },
+    {
+      "label": "Live Point capture (CHECKPOINT hook)",
+      "runsMs": [
+        263,
+        260,
+        274
+      ],
+      "medianMs": 263,
+      "minMs": 260,
+      "maxMs": 274,
+      "notes": "includes HOOK_BEFORE_CAPTURE"
+    },
+    {
+      "label": "Idle template branch fork -> ready",
+      "runsMs": [
+        314,
+        294,
+        329
+      ],
+      "medianMs": 314,
+      "minMs": 294,
+      "maxMs": 329,
+      "notes": "idle CoW fork + HOOK_AFTER_START_FROM_POINT"
+    },
+    {
+      "label": "Hibernate (CHECKPOINT hook)",
+      "runsMs": [
+        389,
+        391,
+        405
+      ],
+      "medianMs": 391,
+      "minMs": 389,
+      "maxMs": 405,
+      "notes": "includes HOOK_BEFORE_CAPTURE"
+    },
+    {
+      "label": "Wake (API -> running)",
+      "runsMs": [
+        272,
+        282,
+        296
+      ],
+      "medianMs": 282,
+      "minMs": 272,
+      "maxMs": 296,
+      "notes": "includes HOOK_AFTER_WAKE"
+    },
+    {
+      "label": "Wake-on-Connect (psql SELECT 1)",
+      "runsMs": [
+        469,
+        440,
+        456
+      ],
+      "medianMs": 456,
+      "minMs": 440,
+      "maxMs": 469,
+      "notes": "hibernated -> TCP proxy -> query result"
+    }
+  ]
+}

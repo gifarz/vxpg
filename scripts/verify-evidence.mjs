@@ -48,7 +48,7 @@ function verifyBench(path) {
   return raw;
 }
 
-function verifyProof(path, { requireMultiWorker = true } = {}) {
+function verifyProof(path, { requireMultiWorker = true, requireV2Features = false } = {}) {
   assert(existsSync(path), `${path}: required proof artifact is missing`);
   if (!existsSync(path)) return "";
   const raw = readFileSync(path, "utf8");
@@ -67,10 +67,7 @@ function verifyProof(path, { requireMultiWorker = true } = {}) {
   let totalChecks = 0;
   let totalCommitted = 0;
   let totalFailed = 0;
-  assert(
-    data.config?.logicalSubscriptionEnabled === true,
-    `${path}: config.logicalSubscriptionEnabled must be true`,
-  );
+  assert(data.config?.logicalSubscriptionEnabled === true, `${path}: config.logicalSubscriptionEnabled must be true`);
   const requiredNewInvariants = [
     "inherited_subscription_disabled",
     "parent_subscription_still_active",
@@ -236,7 +233,8 @@ function verifyProof(path, { requireMultiWorker = true } = {}) {
   assert(Boolean(data.liveSigkillRecovery), `${path}: missing liveSigkillRecovery (Exp F)`);
   if (data.liveSigkillRecovery) {
     const f = data.liveSigkillRecovery;
-    assert(Array.isArray(f.scenarios) && f.scenarios.length >= 2, `${path}: expected >= 2 live SIGKILL scenarios`);
+    const minScenarios = requireV2Features ? 3 : 2;
+    assert(Array.isArray(f.scenarios) && f.scenarios.length >= minScenarios, `${path}: expected >= ${minScenarios} live SIGKILL scenarios`);
     assert(f.allPassed === true, `${path}: liveSigkillRecovery.allPassed must be true`);
     for (const sc of f.scenarios) {
       assert(sc.walIntegrity === "ok" && sc.walJournalMode === "wal", `${path} [${sc.scenario}]: WAL integrity failed`);
@@ -362,7 +360,7 @@ function verifyProof(path, { requireMultiWorker = true } = {}) {
     }
   }
 
-  // 13. Native vxpg_cow.so C extension 3-way CoW comparison + pg_amcheck + PRNG epoch + CO-RE eBPF TCX (Exp M)
+  // 13. Native vxpg_cow.so C extension + pg_amcheck + PRNG epoch + CO-RE eBPF TCX + /dev/virtax-control + Compaction (Exp M)
   assert(Boolean(data.cowExtensionAndPrng), `${path}: missing cowExtensionAndPrng (Exp M)`);
   if (data.cowExtensionAndPrng) {
     const m = data.cowExtensionAndPrng;
@@ -410,12 +408,109 @@ function verifyProof(path, { requireMultiWorker = true } = {}) {
         (m.ebpfTap.deltaPgTcpRstDuringMoveOrWake === undefined || m.ebpfTap.deltaPgTcpRstDuringMoveOrWake === 0),
       `${path}: Exp M live CO-RE eBPF TCX tap check failed (${JSON.stringify(m.ebpfTap)})`,
     );
+
+    if (requireV2Features) {
+      assert(m.dataChecksumsOn === true, `${path}: Exp M v2 requires data_checksums=on`);
+      assert(m.trialsCount >= 5 && Array.isArray(m.scrubTrialsMs) && m.scrubTrialsMs.length >= 5, `${path}: Exp M v2 requires n>=5 scrub trials`);
+      assert(m.extensionScrub.scrubElapsedMs === round(median(m.scrubTrialsMs), 2), `${path}: Exp M v2 scrub median mismatch`);
+      assert(m.vacuumFreeze.scrubElapsedMs === round(median(m.vacuumTrialsMs), 2), `${path}: Exp M v2 vacuum median mismatch`);
+      assert(m.extensionScrub.sharedBlksRead === 0, `${path}: Exp M v2 extensionScrub.sharedBlksRead must be 0`);
+
+      const p = m.pressureAndMultiDb;
+      assert(
+        Boolean(p?.allPassed) &&
+          p.dataChecksumsOn === true &&
+          p.partialResidencyVerified === true &&
+          p.sharedBlksRead === 0 &&
+          p.concurrentTxnsCommitted > 0 &&
+          p.databasesScrubbed?.includes("postgres") &&
+          p.databasesScrubbed?.includes("appdb") &&
+          p.appdbPostScrubDirtiedBlocks === 0 &&
+          p.amcheckHeapCorruptions === 0 &&
+          p.amcheckIndexOk === true &&
+          p.processUtilityPrngReseeded === true,
+        `${path}: Exp M v2 pressureAndMultiDb assertion failed`,
+      );
+
+      const vc = m.virtaxControl;
+      assert(
+        Boolean(vc?.available) && vc.abiVersion === 2 && vc.mostLayers === 64 && vc.dedupRatio > 1,
+        `${path}: Exp M v2 /dev/virtax-control ABI v2 assertion failed`,
+      );
+
+      const ap = m.ebpfActivePolicy;
+      assert(
+        Boolean(ap?.allPassed) &&
+          ap.baselinePort4444Reachable === true &&
+          ap.policyPort4444Dropped === true &&
+          ap.policyDroppedPacketsDelta >= 1 &&
+          ap.pgPort5432StillReachable === true &&
+          ap.hostService169StillReachable === true &&
+          m.ebpfTap.totalPgRxBytes > 0 &&
+          m.ebpfTap.totalPgTxBytes > 0 &&
+          m.ebpfTap.totalPolicyDroppedPackets >= 1,
+        `${path}: Exp M v2 active eBPF TCX_DROP negative-control assertion failed`,
+      );
+
+      const cmp = m.liveCompaction;
+      assert(
+        Boolean(cmp?.allPassed) &&
+          cmp.previousCowDepth >= 4 &&
+          cmp.newCowDepth === 1 &&
+          cmp.previousMachineId !== cmp.newMachineId &&
+          cmp.databasesCopied?.includes("postgres") &&
+          cmp.databasesCopied?.includes("appdb") &&
+          cmp.openTlsClientPreserved === true &&
+          cmp.postgresRowsVerified === true &&
+          cmp.appdbRowsVerified === true,
+        `${path}: Exp M v2 liveCompaction assertion failed`,
+      );
+    }
   }
 
   const m = data.cowExtensionAndPrng;
   const l = data.multiWorkerMoveAndFailover;
+  const v2Tag = requireV2Features
+    ? `, n=${m.trialsCount} checksums=on, 32MB/appdb 0-read, /dev/virtax-control ABI v${m.virtaxControl.abiVersion} (${m.virtaxControl.dedupRatio}x), TCX_DROP=+${m.ebpfActivePolicy.policyDroppedPacketsDelta}, compact ${m.liveCompaction.previousCowDepth}->${m.liveCompaction.newCowDepth}`
+    : "";
   console.log(
-    `[OK]   ${path} (${totalPassed}/${totalChecks} inv, ${cwf.medianSpeedupVsDumpRestore}x vs pg_dump, ${wsb.medianFirstQuerySpeedup}x warm, ${data.cowMemoryDensity.memorySavingsPct}% post-scan RAM, PrepareCapture ${data.twoPhaseCaptureAB.medianTwoPhaseHookMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseHookMs}ms, TLS ${data.multiplexedTlsContinuity.clientCount}/${data.multiplexedTlsContinuity.clientCount} + ${data.multiplexedTlsContinuity.cancelLatencyMs}ms cancel, SIGKILL 2/2, shadow gate OK, bisect #11/16 in 4 forks, Parse/Bind 0 drops, ${l?.liveMove ? `2w move ${l.liveMove.durationMs}ms + fo ${l.workerFailover.failoverMs}ms` : "1w CI"}, vxpg_cow ${m.extensionScrub.scrubElapsedMs}ms vs VACUUM ${m.vacuumFreeze.scrubElapsedMs}ms (${m.prepareSpeedupVsVacuum}x, amcheck=0, PRNG ${m.prngEpochCheck.forkAReseededBackends}/${m.prngEpochCheck.forkBReseededBackends}), eBPF TCX ${m.ebpfTap.totalIfacesSeen ?? m.ebpfTap.attachedIfaces} TAPs / ${m.ebpfTap.totalPgPackets} pg pkts / ${m.ebpfTap.totalPgTcpRst} RST, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (${totalPassed}/${totalChecks} inv, ${cwf.medianSpeedupVsDumpRestore}x vs pg_dump, ${wsb.medianFirstQuerySpeedup}x warm, ${data.cowMemoryDensity.memorySavingsPct}% post-scan RAM, PrepareCapture ${data.twoPhaseCaptureAB.medianTwoPhaseHookMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseHookMs}ms, TLS ${data.multiplexedTlsContinuity.clientCount}/${data.multiplexedTlsContinuity.clientCount} + ${data.multiplexedTlsContinuity.cancelLatencyMs}ms cancel, SIGKILL ${data.liveSigkillRecovery.scenarios.length}/${data.liveSigkillRecovery.scenarios.length}, shadow gate OK, bisect #11/16 in 4 forks, Parse/Bind 0 drops, ${l?.liveMove ? `2w move ${l.liveMove.durationMs}ms + fo ${l.workerFailover.failoverMs}ms` : "1w CI"}, vxpg_cow ${m.extensionScrub.scrubElapsedMs}ms vs VACUUM ${m.vacuumFreeze.scrubElapsedMs}ms (${m.prepareSpeedupVsVacuum}x, amcheck=0${v2Tag}), eBPF TCX ${m.ebpfTap.totalIfacesSeen ?? m.ebpfTap.attachedIfaces} TAPs / ${m.ebpfTap.totalPgPackets} pg pkts / ${m.ebpfTap.totalPgTcpRst} RST, sha256=${sha256(raw)})`,
+  );
+  return raw;
+}
+
+function verifyExpLStress(path) {
+  assert(existsSync(path), `${path}: required 2-worker Exp L stress artifact is missing`);
+  if (!existsSync(path)) return "";
+  const raw = readFileSync(path, "utf8");
+  const data = JSON.parse(raw);
+  assert(typeof data.commit === "string" && data.commit.length >= 7, `${path}: missing commit provenance`);
+  const l = data.multiWorkerMoveAndFailover;
+  assert(Boolean(l) && l.allPassed === true, `${path}: multiWorkerMoveAndFailover.allPassed must be true`);
+  assert(l.workerCount >= 2, `${path}: expected >= 2 workers`);
+  assert(l.activeClients >= 8, `${path}: expected >= 8 active TLS Extended Query writers`);
+  assert(l.movesCount >= 5 && Array.isArray(l.moveRuns) && l.moveRuns.length === l.movesCount, `${path}: expected >= 5 live moves`);
+  assert(
+    l.failoversCount >= 3 && Array.isArray(l.failoverRuns) && l.failoverRuns.length === l.failoversCount,
+    `${path}: expected >= 3 cross-worker failovers`,
+  );
+  const moveDurs = l.moveRuns.map((r) => r.durationMs);
+  const foDurs = l.failoverRuns.map((r) => r.failoverMs);
+  assert(l.medianMoveMs === Math.round(median(moveDurs)), `${path}: medianMoveMs mismatch`);
+  assert(l.minMoveMs === Math.min(...moveDurs) && l.maxMoveMs === Math.max(...moveDurs), `${path}: min/max moveMs mismatch`);
+  assert(l.medianFailoverMs === Math.round(median(foDurs)), `${path}: medianFailoverMs mismatch`);
+  assert(l.totalCommittedTxns > 0 && l.failedTxns === 0 && l.lostCommittedTxns === 0, `${path}: active-load txn integrity failed`);
+  assert(l.droppedConnections === 0 && l.allNamedStatementsSurvived === true, `${path}: TLS continuity failed`);
+  assert(l.actualLedgerSum === l.expectedLedgerSum && l.ledgerConserved === true, `${path}: ledger sum not conserved`);
+  assert(l.amcheckHeapCorruptions === 0 && l.amcheckIndexOk === true, `${path}: pg_amcheck failed after moves/failovers`);
+  assert(
+    Array.isArray(l.virtaxControlWorkers) &&
+      l.virtaxControlWorkers.length >= 2 &&
+      l.virtaxControlWorkers.every((w) => w.available === true && w.abiVersion === 2 && w.mostLayers === 64),
+    `${path}: expected /dev/virtax-control ABI v2 telemetry from both workers`,
+  );
+  console.log(
+    `[OK]   ${path} (${l.movesCount}x move med=${l.medianMoveMs}ms [${l.minMoveMs}-${l.maxMoveMs}ms], ${l.failoversCount}x failover med=${l.medianFailoverMs}ms, ${l.activeClients}/${l.activeClients} TLS writers, ${l.totalCommittedTxns} txns / 0 failed / 0 lost / 0 drops, sum=${l.actualLedgerSum}, amcheck=0, 2x /dev/virtax-control ABI v2, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
   );
   return raw;
 }
@@ -428,21 +523,26 @@ function verifyMirror(docsPath, sitePath, docsRaw) {
   console.log(`[OK]   mirror ${sitePath} === ${docsPath} (byte-for-byte)`);
 }
 
-// Primary 2-worker NVMe-oF TCP proof & benchmark (Exp A-M, all 13 live)
+// 1. Public GitHub Actions ubuntu-26.04 L1 KVM CI proof & bench (VirtaX 0.1.23, Exp A-K + Exp M v2)
+const benchCi = resolve("docs/bench-results-virtax-0.1.23-ci-l1.json");
+const proofCi = resolve("docs/proof-virtax-0.1.23-ci-l1.json");
+const benchCiRaw = verifyBench(benchCi);
+const proofCiRaw = verifyProof(proofCi, { requireMultiWorker: false, requireV2Features: true });
+verifyMirror(benchCi, resolve("site/bench-results-ci-l1.json"), benchCiRaw);
+verifyMirror(proofCi, resolve("site/proof-results-ci-l1.json"), proofCiRaw);
+
+// 2. Active-load 2-Worker NVMe-oF TCP Exp L stress proof (VirtaX 0.1.23, 5x move + 3x failover, 8 TLS writers)
+const proofExpL = resolve("docs/proof-exp-l-2worker-0.1.23.json");
+const proofExpLRaw = verifyExpLStress(proofExpL);
+verifyMirror(proofExpL, resolve("site/proof-exp-l-2worker.json"), proofExpLRaw);
+
+// 3. 2-Worker NVMe-oF TCP 450k-row / 12-branch proof & benchmark (Exp A-M, 76/76 invariants)
 const bench2w = resolve("docs/bench-results-virtax-0.1.21-l3.json");
 const proof2w = resolve("docs/proof-virtax-0.1.21.json");
 const bench2wRaw = verifyBench(bench2w);
-const proof2wRaw = verifyProof(proof2w, { requireMultiWorker: true });
+const proof2wRaw = verifyProof(proof2w, { requireMultiWorker: true, requireV2Features: false });
 verifyMirror(bench2w, resolve("site/bench-results.json"), bench2wRaw);
 verifyMirror(proof2w, resolve("site/proof-results.json"), proof2wRaw);
-
-// Public GitHub Actions ubuntu-26.04 L1 KVM CI proof & benchmark (Exp A-K, M + eBPF TCX)
-const benchCi = resolve("docs/bench-results-virtax-0.1.21-ci-l1.json");
-const proofCi = resolve("docs/proof-virtax-0.1.21-ci-l1.json");
-const benchCiRaw = verifyBench(benchCi);
-const proofCiRaw = verifyProof(proofCi, { requireMultiWorker: false });
-verifyMirror(benchCi, resolve("site/bench-results-ci-l1.json"), benchCiRaw);
-verifyMirror(proofCi, resolve("site/proof-results-ci-l1.json"), proofCiRaw);
 
 if (process.exitCode && process.exitCode !== 0) {
   process.exit(process.exitCode);

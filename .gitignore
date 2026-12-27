@@ -6,3 +6,4 @@ dist-bench/
 .env
 bench-results.json
 !site/bench-results.json
+site/vxpg-demo.mp4

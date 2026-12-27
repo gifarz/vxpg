@@ -7,6 +7,11 @@ on:
         description: "GHCR image tag for guest/host/pg17 (defaults to latest)"
         required: false
         default: "latest"
+      run_2worker_nested:
+        description: "Run nested 2-worker NVMe-oF TCP Exp L job (requires fast nested KVM / AVIC)"
+        required: false
+        type: boolean
+        default: false
   workflow_run:
     workflows: ["CI & Publish GHCR Service Images"]
     types: [completed]
@@ -147,7 +152,7 @@ jobs:
 
   live-2worker-exp-l:
     name: "Live 2-Worker NVMe-oF TCP Proof (Exp L — 5x Move + 3x Failover, 8 Active TLS Writers)"
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: github.event_name == 'workflow_dispatch' && inputs.run_2worker_nested == true
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
