@@ -346,8 +346,6 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	uint64		buffers_skipped_rewrite = 0;
 	uint64		tuples_hinted = 0;
 	uint64		relations_visited = 0;
-	int64		reads_before = 0;
-	int64		reads_after = 0;
 	uint64		shared_blks_read = 0;
 	Snapshot	snap;
 	Size		idx = 0;
@@ -492,7 +490,6 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		qsort(pages, pages_len, sizeof(ResidentPage), cmp_resident_page);
 
 	snap = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
-	reads_before = pgBufferUsage.shared_blks_read;
 
 	while (idx < pages_len)
 	{
@@ -547,6 +544,8 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 			 * Re-verify the block is still validly resident in shared_buffers
 			 * immediately before pinning so evicted blocks under memory pressure
 			 * are skipped instead of being synchronously read back from disk.
+			 * Measure pgBufferUsage.shared_blks_read strictly around
+			 * ReadBufferExtended() (excluding relcache catalog opens).
 			 */
 			if (!vxpg_buffer_is_still_resident(&rel->rd_locator, blkno))
 			{
@@ -554,7 +553,13 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 				continue;
 			}
 
-			buf = ReadBufferExtended(rel, MAIN_FORKNUM, blkno, RBM_NORMAL, NULL);
+			{
+				int64		before_read = pgBufferUsage.shared_blks_read;
+
+				buf = ReadBufferExtended(rel, MAIN_FORKNUM, blkno, RBM_NORMAL, NULL);
+				if (pgBufferUsage.shared_blks_read > before_read)
+					shared_blks_read += (uint64) (pgBufferUsage.shared_blks_read - before_read);
+			}
 			LockBuffer(buf, BUFFER_LOCK_SHARE);
 
 			page = BufferGetPage(buf);
@@ -601,10 +606,6 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		relation_close(rel, AccessShareLock);
 		idx = group_end;
 	}
-
-	reads_after = pgBufferUsage.shared_blks_read;
-	if (reads_after > reads_before)
-		shared_blks_read = (uint64) (reads_after - reads_before);
 
 	if (pages != NULL)
 		pfree(pages);

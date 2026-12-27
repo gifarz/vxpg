@@ -1,0 +1,54 @@
+# Upstream VirtaX Findings, Kernel Mechanics & Workarounds
+
+During the design, implementation, and live multi-environment testing of `vxpg` on VirtaX `0.1.17`–`0.1.21` (single-node L1 KVM on Linux `7.0`, nested 2-worker NVMe-oF TCP on Linux `6.17`/`7.0`, and `boxd` cloud VMs), we uncovered and engineered around nine concrete VirtaX platform and kernel mechanics.
+
+---
+
+## 1. Boxd Cloud Guest Kernel Missing VirtaX Host Module Prerequisites ([`boxd-sh/virtax#2049`](https://github.com/boxd-sh/virtax/issues/2049))
+
+- **Observed:** On `boxd` cloud machines upgraded to loadable-module kernel `6.18.0-boxd1`, `virtax_host.ko` DKMS failed to build/load because the kernel config lacked `CONFIG_MAPPING_DIRTY_HELPERS`, `CONFIG_VHOST_NET`, and `CONFIG_VHOST_VSOCK`.
+- **Upstream action:** Filed [`boxd-sh/virtax#2049`](https://github.com/boxd-sh/virtax/issues/2049). Maintainers confirmed all three missing configs and escalated to the `boxd` kernel team.
+- **Workaround / Verification:** Used Ubuntu 24.04 HWE (`6.17`) and Ubuntu 26.04 (`7.0.0-1024-azure`) KVM hosts with `CONFIG_MAPPING_DIRTY_HELPERS=y` and `CONFIG_NET_TCX=y`, plus free public GitHub Actions `ubuntu-26.04` L1 KVM CI (`.github/workflows/live-virtax.yml`).
+
+## 2. `virtax_host.ko` 4 KiB CoW Page Amplification from PostgreSQL MVCC Hint Bits
+
+- **Observed:** Profiling `/proc/<vmm_pid>/smaps_rollup`, `minflt`, and PostgreSQL `EXPLAIN (ANALYZE, BUFFERS)` revealed that a 100% read-only `SELECT` on a CoW-forked PostgreSQL 17 microVM dirtied `5,715/5,715` heap pages in `shared_buffers` and faulted `+50–52 MiB` of `Private_Dirty` RAM per fork.
+- **Root cause:** VirtaX shares guest RAM across forks as write-protected 4 KiB CoW pages in `/dev/virtax-memory`. Recently committed PostgreSQL tuples lack `HEAP_XMIN_COMMITTED` hint bits until their first scan; every forked VM independently mutates those 2 bits inside `shared_buffers`, triggering kernel CoW copy-ups across every 8 KiB Postgres page.
+- **Fix:** Built native PostgreSQL 17 C extension [`extensions/vxpg_cow/vxpg_cow.c`](../extensions/vxpg_cow/vxpg_cow.c) (`vxpg_scrub_shared_buffers()`) which flushes commit WAL once, keys heap relations by full `RelFileLocator`, re-checks buffer residency via `BufTableLookup` under `BufMappingPartitionLock` to guarantee `0` disk reads under memory pressure, and settles hint bits in RAM via PostgreSQL's own `HeapTupleSatisfiesVisibility()` in milliseconds (`44×–122×` faster than `VACUUM (FREEZE)`), verified with `data_checksums=on` (`FPI_FOR_HINT`) and `pg_amcheck` = `0` corruptions.
+
+## 3. `virtax_host.ko` Hard 64-Layer CoW Depth Limit (`MOST_LAYERS = 64`) & `/dev/virtax-control` ABI v2
+
+- **Observed:** `worker/kernel/src/abi.rs` enforces `pub const MOST_LAYERS: usize = 64;` (returning `Unencodable::Deep` once a memory/disk backing chain exceeds 64 layers). Additionally, `/dev/virtax-control` is created with `mode = 0600` (`root:root`), `REGIONS` (`_IOWR('x', 16, 40)`) returns `Listed.held` / `Listed.away` in **4 KiB pages** (whereas `HELD` returns bytes), and `HOLDS` (`_IOWR('x', 8, 96)`) returns `-ENOSPC` with the required run count when the caller's buffer is too small.
+- **Fix:**
+  - Implemented exact ABI v2 Go ioctl bindings ([`services/ebpf/virtax_control_linux.go`](../services/ebpf/virtax_control_linux.go)) matching `boxd-sh/virtax` struct sizes (`40`, `224`, `40`, `16`, `96` bytes) with `ENOSPC` retry on `HOLDS`, `ENOTTY` fallback for ABI v1, and exact `PAGE` (`4096`) scaling on `Listed`.
+  - Tracked `cowDepth` per branch and Point in SQLite WAL, added a depth-60 compaction guard + zero-downtime `vxpg compact <branch>` (rebasing onto a fresh depth-1 base disk while preserving open TLS Extended Query clients across isolated `egress: false` networks), and verified a 65-generation chain test ([`test/compact.test.ts`](../test/compact.test.ts)).
+
+## 4. `image.point()` (`FromPoint`) Does Not Inherit `device.net({ egress: false })`
+
+- **Observed:** Forking or rolling back a branch created on an isolated VirtaX eBPF network (`egress: false`) silently re-enabled outbound egress if the `FromPoint` `machine.create()` call omitted `egress: false` on its network device specification.
+- **Fix:** Explicitly pass `egress: false` on every `create`, `fork`, `rollback`, `failover`, and `compact` `machine.create()` call, and verify both lateral-movement blocking and internet-egress blocking live in Experiment J (with a positive `nc -z 127.0.0.1 5432` control).
+
+## 5. 5-Second `HOOK_BEFORE_CAPTURE` Deadline vs Heavy PostgreSQL `CHECKPOINT`
+
+- **Observed:** Under sustained write load (150k+ dirty rows), running a synchronous `CHECKPOINT` inside VirtaX's `HOOK_BEFORE_CAPTURE` routinely hit VirtaX init's 5-second per-hook deadline (and our 3.5 s internal cap), forcing aborted flushes.
+- **Fix:** Split capture into LSN-aware two-phase capture: `/vxpg.Guest/PrepareCapture` runs `vxpg_scrub_shared_buffers()` + `CHECKPOINT` outside the hook window and records `preparedLSN`; `HOOK_BEFORE_CAPTURE` checks `pg_wal_lsn_diff(pg_current_wal_lsn(), preparedLSN)` and skips redundant flushing when `walDelta == 0` (cutting in-hook time to `22–35 ms` while keeping heavy checkpoints uncancelled).
+
+## 6. Unary `Hosted.Call` Requires an Explicit Empty `HostedChunk` (`0x12 0x00`)
+
+- **Observed:** Calling zero-argument guest gRPC methods (`/vxpg.Guest/Status`) from `vxpg-host` over `virtax-worker`'s bidirectional `Hosted/Call` stream hung if `CloseSend()` was invoked immediately after `HostedStart` without sending a `HostedChunk`.
+- **Fix:** Always send `&hostedpb.HostedCall{ Body: &hostedpb.HostedCall_Chunk{ Chunk: &hostedpb.HostedChunk{ Data: payload } } }` (marshalling field 2 as `0x12 0x00` even when `payload` is empty) prior to `CloseSend()`, unit-tested byte-for-byte in [`services/host/main_test.go`](../services/host/main_test.go).
+
+## 7. Post-Fork Guest Identity & Userspace PRNG Cloning
+
+- **Observed:** Memory-preserving CoW forks clone both the `vxpg-guest` Go daemon's heap variables (preserving the parent's `mch_...` ID) and PostgreSQL's userspace PRNG state (`pg_global_prng_state` and `pseudorandomfuncs.c` session `prng_state`). Additionally, `Configure(WHY_CONFIG_CHANGED)` immediately post-fork can still carry the Point's parent `machine` field.
+- **Fix:** Query `169.254.169.254/identity` → `Hosted/WhoIs` with bounded retry inside both `HOOK_AFTER_START_FROM_POINT` and `Configure()`, and invoke `vxpg_bump_fork_epoch()` so `ExecutorStart_hook` and `ProcessUtility_hook` reseed every backend's userspace PRNG from `pg_strong_random()`.
+
+## 8. Transient Disk-Release Contention After Hibernate or Live Move
+
+- **Observed:** Calling `machine.capture`, `disk.copy`, or `image.point` immediately after a branch auto-hibernates or finishes `machine.move()` can transiently fail with `"another worker has not let the disk go yet"`.
+- **Fix:** Wrapped capture, disk copy, point image creation, and tunnel dial paths in `withTransientRetry()` with bounded exponential backoff (`src/virtax.ts`).
+
+## 9. Unprivileged `vxpg-host` Sandboxing (`CAP_BPF` / `smaps_rollup` / `/dev/virtax-control`)
+
+- **Observed:** VirtaX runs `[[cluster.host_services]]` containers unprivileged (`virtax-vxpg-host`) in the host PID and network namespace without `CAP_BPF`, `CAP_NET_ADMIN`, or root access to `/dev/virtax-control` (`0600`) or `/proc/<vmm>/smaps_rollup`.
+- **Fix:** Kept `vxpg-host` strictly unprivileged and privilege-separated kernel access into a small worker daemon (`services/ebpf/vxpg-tap-probe`) that owns `CAP_BPF` (CO-RE TCX ingress/egress + `tap_policy` map) and `/dev/virtax-control` ABI v2 reads, publishing read-only snapshots over `127.0.0.1:9464` + pinned `/sys/fs/bpf/vxpg_tap_stats` + atomic `/run/*.json` files. `vxpg-host` degrades cleanly (`attached: false` / `available: false`) whenever the worker probe is not deployed.
