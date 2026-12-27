@@ -170,11 +170,27 @@ func collectVirtaxControlTelemetry(ctrlURL, ctrlFile string) *virtaxControlTelem
 	return &virtaxControlTelemetry{Available: false, Device: "/dev/virtax-control", MostLayers: 64}
 }
 
+func isVmTapName(name string) bool {
+	if name == "" {
+		return false
+	}
+	if name == "virtax-net0" || name == "virtax-net-tun" || name == "vx-ing" ||
+		strings.HasPrefix(name, "virtax-net") || strings.HasPrefix(name, "vx-ing") || strings.HasPrefix(name, "vx-net") {
+		return false
+	}
+	return true
+}
+
 func enrichTapWithBranches(tap *ebpfTapTelemetry, seen map[string]string, ipToMachine map[string]string) {
 	if tap == nil {
 		return
 	}
 	for i := range tap.Interfaces {
+		if !isVmTapName(tap.Interfaces[i].IfName) {
+			tap.Interfaces[i].MachineID = ""
+			tap.Interfaces[i].BranchName = ""
+			continue
+		}
 		if tap.Interfaces[i].MachineID == "" && tap.Interfaces[i].GuestIP != "" && len(ipToMachine) > 0 {
 			if mid, ok := ipToMachine[tap.Interfaces[i].GuestIP]; ok && mid != "" {
 				tap.Interfaces[i].MachineID = mid

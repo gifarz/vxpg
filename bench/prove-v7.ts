@@ -2146,8 +2146,12 @@ export async function runProofV7Extensions(params: {
               const droppedAfter = postTel.ebpfTap?.totalPolicyDroppedPackets ?? droppedBefore;
               const policyDroppedPacketsDelta = Math.max(0, droppedAfter - droppedBefore);
 
-              const forkAIface = postTel.rawInterfaces.find((i) => i.machineId === forkA.id);
-              const forkBIface = postTel.rawInterfaces.find((i) => i.machineId === forkB.id);
+              const forkAIface = postTel.rawInterfaces.find(
+                (i) => i.ifindex === appliedIfindexes[0] && i.machineId === forkA.id,
+              );
+              const forkBIface = postTel.rawInterfaces.find(
+                (i) => i.machineId === forkB.id && i.ifindex !== appliedIfindexes[0],
+              );
               const siblingUnrestrictedObserved =
                 Boolean(forkAIface && forkAIface.policyMode === "pg-only") &&
                 Boolean(forkBIface && forkBIface.policyMode === "observe" && (forkBIface.policyDroppedPackets ?? 0) === 0);

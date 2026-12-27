@@ -235,16 +235,18 @@ func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 			log.Printf("vxpg-tap-probe: map lookup ifindex=%d: %v", att.ifindex, err)
 		}
 		a := attr[att.ifname]
-		guestIP := FormatIPv4FromBPF(agg.LastGuestIPv4)
-		machineID := a.MachineID
-		branchName := ""
-		if guestIP != "" {
-			if bind, ok := ipBindingsCopy[guestIP]; ok {
-				if machineID == "" {
-					machineID = bind.MachineID
-				}
-				if bind.MachineName != "" {
-					branchName = strings.TrimPrefix(bind.MachineName, "vxpg-")
+		var guestIP, machineID, branchName string
+		if IsVmTapInterface(att.ifname) {
+			guestIP = FormatIPv4FromBPF(agg.LastGuestIPv4)
+			machineID = a.MachineID
+			if guestIP != "" {
+				if bind, ok := ipBindingsCopy[guestIP]; ok {
+					if machineID == "" {
+						machineID = bind.MachineID
+					}
+					if bind.MachineName != "" {
+						branchName = strings.TrimPrefix(bind.MachineName, "vxpg-")
+					}
 				}
 			}
 		}

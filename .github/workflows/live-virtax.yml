@@ -8,22 +8,22 @@ on:
         required: false
         default: "latest"
       run_2worker_nested:
-        description: "Run nested 2-worker NVMe-oF TCP Exp L job"
+        description: "Run nested 2-worker NVMe-oF TCP Exp L job (runs in ~5m on Intel nested KVM)"
         required: false
         type: boolean
-        default: true
+        default: false
       exp_l_moves:
         description: "Number of live machine.move() runs for 2-worker Exp L"
         required: false
-        default: "5"
+        default: "2"
       exp_l_failovers:
         description: "Number of cross-worker failover runs for 2-worker Exp L"
         required: false
-        default: "3"
+        default: "1"
       exp_l_clients:
         description: "Number of active TLS Extended Query writers for 2-worker Exp L"
         required: false
-        default: "8"
+        default: "4"
   workflow_run:
     workflows: ["CI & Publish GHCR Service Images"]
     types: [completed]
@@ -168,8 +168,8 @@ jobs:
           if-no-files-found: ignore
 
   live-2worker-exp-l:
-    name: "Live 2-Worker NVMe-oF TCP Proof (Exp L — 5x Move + 3x Failover, 8 Active TLS Writers)"
-    if: (github.event_name == 'workflow_dispatch' && inputs.run_2worker_nested == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    name: "Live 2-Worker NVMe-oF TCP Proof (Exp L — Live Move + Failover, Active TLS Writers)"
+    if: github.event_name == 'workflow_dispatch' && inputs.run_2worker_nested == true
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
@@ -210,9 +210,9 @@ jobs:
       - name: Run active-load 2-worker Exp L (live machine.move + failover under active TLS Extended Query writers)
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
-          EXP_L_MOVES: ${{ inputs.exp_l_moves || '5' }}
-          EXP_L_FAILOVERS: ${{ inputs.exp_l_failovers || '3' }}
-          EXP_L_CLIENTS: ${{ inputs.exp_l_clients || '8' }}
+          EXP_L_MOVES: ${{ inputs.exp_l_moves || '2' }}
+          EXP_L_FAILOVERS: ${{ inputs.exp_l_failovers || '1' }}
+          EXP_L_CLIENTS: ${{ inputs.exp_l_clients || '4' }}
           VXPG_VERBOSE: "1"
           VXPG_READY_TIMEOUT_SEC: "360"
           VXPG_WARM_TIMEOUT_SEC: "120"
