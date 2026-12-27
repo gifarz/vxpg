@@ -137,35 +137,44 @@ jobs:
             console.log("POST_SCRUB_SCAN_OK", { dirtied, hits: j["Shared Hit Blocks"] });
           ' "$EXP"
 
-          # Verify Visibility Map settling enables zero-Heap-Fetch Index-Only Scan WITHOUT VACUUM,
+          # Verify Visibility Map settling enables natural zero-Heap-Fetch Index-Only Scan WITHOUT VACUUM,
           # and verify shared catalog scrubbing (pg_filenode.map via RelationMapOidToFilenumber) + B-tree LP_DEAD!
+          # Note: ANALYZE never sets Visibility Map bits; it only counts existing VM bits (visibilitymap_count)
+          # into pg_class.relallvisible so the planner naturally picks Index-Only Scan without planner hacks.
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c "ANALYZE app_items;"
+          REL_AV=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SELECT relallvisible::text FROM pg_class WHERE relname = 'app_items';")
           IOS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -X -q -tA \
-            -c "SET enable_seqscan = off;" \
             -c "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(id) FROM app_items;")
           node -e '
             const appScrub = JSON.parse(process.argv[1]);
-            const findHF = (n) => {
+            const relAllVisible = Number(process.argv[2]);
+            const plan = JSON.parse(process.argv[3])[0].Plan;
+            const findIos = (n) => {
               if (!n) return undefined;
-              if (typeof n["Heap Fetches"] === "number") return n["Heap Fetches"];
-              for (const p of (n.Plans || [])) { const r = findHF(p); if (r !== undefined) return r; }
+              if (n["Node Type"] === "Index Only Scan") return n;
+              for (const p of (n.Plans || [])) { const r = findIos(p); if (r) return r; }
               return undefined;
             };
-            const hf = findHF(JSON.parse(process.argv[2])[0].Plan);
+            const iosNode = findIos(plan);
+            const hf = iosNode ? iosNode["Heap Fetches"] : undefined;
             if ((appScrub.visibilityMapPagesSet ?? 0) <= 0) throw new Error("expected visibilityMapPagesSet > 0, got " + appScrub.visibilityMapPagesSet);
+            if (relAllVisible <= 0) throw new Error("expected pg_class.relallvisible > 0 after VM scrub + ANALYZE, got " + relAllVisible);
             if ((appScrub.sharedCatalogBuffersScanned ?? 0) <= 0) throw new Error("expected sharedCatalogBuffersScanned > 0");
-            if (hf !== 0) throw new Error("expected Index-Only Scan Heap Fetches === 0 after VM scrub, got " + hf);
-            console.log("VM_INDEX_ONLY_SCAN_AND_SHARED_CATALOG_OK", { vmPagesSet: appScrub.visibilityMapPagesSet, sharedCat: appScrub.sharedCatalogBuffersScanned, heapFetches: hf });
-          ' "$APP_SCRUB" "$IOS"
+            if (!iosNode || hf !== 0) throw new Error("expected natural Index Only Scan with Heap Fetches === 0, got plan=" + JSON.stringify(plan));
+            console.log("VM_INDEX_ONLY_SCAN_AND_SHARED_CATALOG_OK", { vmPagesSet: appScrub.visibilityMapPagesSet, relAllVisible, sharedCat: appScrub.sharedCatalogBuffersScanned, heapFetches: hf });
+          ' "$APP_SCRUB" "$REL_AV" "$IOS"
 
           # Verify B-tree leaf LP_DEAD hint-bit scrubbing after DELETE without VACUUM
           docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c \
-            "DELETE FROM app_items WHERE id <= 500; SELECT count(*) FROM app_items WHERE id <= 1000;"
+            "DELETE FROM app_items WHERE id <= 500;"
           IDX_SCRUB=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc "SELECT vxpg_scrub_shared_buffers()::text;")
           echo "B-tree LP_DEAD scrub: $IDX_SCRUB"
           node -e '
             const s = JSON.parse(process.argv[1]);
             if (s.sharedBlksRead !== 0) throw new Error("expected 0 disk reads during B-tree scrub");
             if ((s.indexPagesScanned ?? 0) <= 0) throw new Error("expected indexPagesScanned > 0");
+            if ((s.indexTuplesHinted ?? 0) < 500) throw new Error("expected >=500 B-tree LP_DEAD indexTuplesHinted, got " + s.indexTuplesHinted);
             console.log("BTREE_INDEX_SCRUB_OK", { idxPages: s.indexPagesScanned, idxHinted: s.indexTuplesHinted });
           ' "$IDX_SCRUB"
 

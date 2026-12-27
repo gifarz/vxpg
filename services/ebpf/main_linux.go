@@ -277,11 +277,17 @@ func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 		pol := policiesCopy[att.ifindex]
 		// Auto-apply pending machine policy (e.g. pre-registered before machine.move() cutover)
 		// or upgrade ExpectedGuestIPv4 once WhoIs IP attribution arrives.
+		// Supports multi-NIC VMs (e.g. primary eth0 + ephemeral replication/compact NIC) by binding
+		// each TAP to its own WhoIs-verified guest IP when multiple IPs belong to the same machine.
 		if machineID != "" && IsVmTapInterface(att.ifname) {
 			if pend, ok := pendingCopy[machineID]; ok {
 				wantPol := pend
-				if wantPol.ExpectedGuestIPv4 == 0 && guestIP != "" {
-					wantPol.ExpectedGuestIPv4 = ParseIPv4ToBPF(guestIP)
+				if guestIP != "" {
+					if bind, ok2 := ipBindingsCopy[guestIP]; ok2 && bind.MachineID == machineID {
+						wantPol.ExpectedGuestIPv4 = ParseIPv4ToBPF(guestIP)
+					} else if wantPol.ExpectedGuestIPv4 == 0 {
+						wantPol.ExpectedGuestIPv4 = ParseIPv4ToBPF(guestIP)
+					}
 				}
 				if pol != wantPol {
 					toApply = append(toApply, autoApply{ifindex: att.ifindex, pol: wantPol})

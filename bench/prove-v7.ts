@@ -126,6 +126,7 @@ export interface MultiWorkerMoveRun {
   durationMs: number;
   rounds: number;
   heldStillMs?: number;
+  policyPersisted?: boolean;
   openTlsClientsPreserved: number;
 }
 
@@ -143,6 +144,7 @@ export interface MultiWorkerFailoverRun {
   walSegmentsReplayed?: number;
   postPointAckedCommits?: number;
   postPointLostCommits?: number;
+  policyPersisted?: boolean;
   openTlsClientsPreserved: number;
 }
 
@@ -853,6 +855,16 @@ export async function runMultiWorkerStressExpL(params: {
       })(),
     );
 
+    // Persist strict stateful eBPF pg-only policy on the branch before live moves/failovers so
+    // we prove the policy is re-applied on every destination worker across move() & failover().
+    let tapPolicyArmed = false;
+    try {
+      await applyBranchTapPolicy(client, store, mwName, { mode: "pg-only", allowedPort: 5432 });
+      tapPolicyArmed = true;
+    } catch {
+      // non-fatal when worker host-admin endpoint isn't configured
+    }
+
     // Let writers establish steady concurrent throughput before first migration.
     await new Promise((r) => setTimeout(r, 400));
 
@@ -883,6 +895,7 @@ export async function runMultiWorkerStressExpL(params: {
         durationMs: moved.durationMs,
         rounds: moved.rounds,
         heldStillMs: moved.heldStillMs,
+        ...(tapPolicyArmed ? { policyPersisted: moved.policyPersisted === true } : {}),
         openTlsClientsPreserved: aliveCount,
       });
 
@@ -1015,6 +1028,7 @@ export async function runMultiWorkerStressExpL(params: {
               postPointLostCommits,
             }
           : {}),
+        ...(tapPolicyArmed ? { policyPersisted: fo.policyPersisted === true } : {}),
         openTlsClientsPreserved: aliveCount,
       });
 
@@ -2025,14 +2039,15 @@ export async function runProofV7Extensions(params: {
         const appPlan = (JSON.parse(appExpRaw) as Array<{ Plan?: Record<string, number> }>)[0]?.Plan ?? {};
         const appdbPostScrubDirtiedBlocks = Number(appPlan["Shared Dirtied Blocks"] ?? 0);
 
-        // Verify Visibility Map settling enables zero-Heap-Fetch Index-Only Scans WITHOUT running VACUUM!
+        // Verify Visibility Map settling enables natural zero-Heap-Fetch Index-Only Scans WITHOUT running VACUUM!
+        // ANALYZE does NOT set VM bits; it only runs visibilitymap_count() to refresh pg_class.relallvisible.
         let indexOnlyScanHeapFetches: number | undefined;
         try {
+          await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `ANALYZE app_orders;`, "appdb");
           const iosExec = await client.machine.exec(
             pressVm.id as MachineId,
             [
               "psql", "-U", "postgres", "-h", "127.0.0.1", "-d", "appdb", "-X", "-q", "-t", "-A",
-              "-c", "SET enable_seqscan = off;",
               "-c", "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(id) FROM app_orders;",
             ],
             { env: { PGPASSWORD: DEFAULT_PG_PASSWORD }, timeout: 30 },
@@ -2040,7 +2055,9 @@ export async function runProofV7Extensions(params: {
           const iosRaw = new TextDecoder().decode(iosExec.output).trim();
           const findHeapFetches = (node: Record<string, unknown> | undefined): number | undefined => {
             if (!node) return undefined;
-            if (typeof node["Heap Fetches"] === "number") return node["Heap Fetches"] as number;
+            if (node["Node Type"] === "Index Only Scan" && typeof node["Heap Fetches"] === "number") {
+              return node["Heap Fetches"] as number;
+            }
             const plans = node["Plans"] as Array<Record<string, unknown>> | undefined;
             if (Array.isArray(plans)) {
               for (const p of plans) {

@@ -2137,6 +2137,11 @@ export async function enableSyncWal(
   if (!primaryReplIp) {
     throw new Error(`Could not resolve primary IP on replication network ${replNet.id}`);
   }
+  // Register secondary replication NIC IP with vxpg-tap-probe so multi-NIC anti-spoof rules allow it.
+  await pushHostWhoIsAttribute(
+    { ip: primaryReplIp, machineId: branch.machineId, machineName: `vxpg-${branchName}` },
+    primaryWorker,
+  );
 
   // 3. Configure pg_hba replication rule + create physical replication slot BEFORE capturing
   //    the baseline Point so every WAL segment from the checkpoint onward is retained.
@@ -2518,7 +2523,9 @@ recovery_target_action = 'promote'
 EOF
 touch "$PGDATA/recovery.signal"
 chown postgres:postgres "$PGDATA/recovery.signal" "$PGDATA/postgresql.auto.conf"
-exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10`;
+PRELOAD_OPT=""
+if [ -f /usr/local/lib/postgresql/vxpg_cow.so ]; then PRELOAD_OPT="-c shared_preload_libraries=vxpg_cow"; fi
+exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT`;
 
     const arrival = await client.machine.create(
       {
