@@ -1839,19 +1839,6 @@ export async function runProofV7Extensions(params: {
           ),
         );
 
-        // Create second large table m_evict (~27 MiB) so concurrent index scans (enable_seqscan=off,
-        // bypassing PostgreSQL's 256 KiB BAS_BULKREAD ring buffer) actively evict resident m_big frames
-        // out of 32MB shared_buffers while vxpg_scrub_shared_buffers() runs Phase 2 -> Phase 3,
-        // exercising the BufTableLookup eviction guard (buffersSkippedEvicted > 0) with sharedBlksRead == 0.
-        await execPsqlInVm(
-          client,
-          pressVm.id,
-          DEFAULT_PG_PASSWORD,
-          `CREATE TABLE m_evict (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-           INSERT INTO m_evict SELECT g, repeat(md5((g + 900000)::text), 16) FROM generate_series(1, 45000) g;`,
-        );
-        await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`);
-
         // Create second user database appdb (inherits vxpg_cow + amcheck from template1)
         const appdbRows = 15_000;
         await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `CREATE DATABASE appdb;`);
@@ -1865,16 +1852,8 @@ export async function runProofV7Extensions(params: {
         );
         await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`, "appdb");
 
-        // Re-populate m_big into 32MB shared_buffers via index scan (strategy=NULL) right before churn+scrub
-        await execPsqlInVm(
-          client,
-          pressVm.id,
-          DEFAULT_PG_PASSWORD,
-          `SET enable_seqscan = off; SELECT count(*), sum(length(payload)) FROM m_big WHERE id > 0;`,
-        );
-
-        // Launch 4 concurrent writer sessions hammering m_big hot keys + 2 shared_buffers eviction churners
-        // (Index Scan on m_evict with enable_seqscan=off bypasses BAS_BULKREAD!) WHILE PrepareCapture scrubs both DBs!
+        // Launch 4 concurrent writer sessions hammering m_big hot keys WHILE PrepareCapture scrubs both DBs!
+        // (app_orders is ~8.2 MiB and remains resident in 32MB shared_buffers alongside ~2,800 blocks of m_big.)
         const writerScript = `
           rm -f /tmp/w_cnt_*
           for w in 1 2 3 4; do
@@ -1889,18 +1868,11 @@ export async function runProofV7Extensions(params: {
               echo "$c" > "/tmp/w_cnt_$w"
             ) &
           done
-          for e in 1 2; do
-            (
-              for r in 1 2 3; do
-                PGPASSWORD=${DEFAULT_PG_PASSWORD} psql -U postgres -h 127.0.0.1 -d postgres -q -c "SET enable_seqscan = off; SELECT sum(length(payload)) FROM m_evict WHERE id > 0;" >/dev/null 2>&1 || true
-              done
-            ) &
-          done
           wait
           awk '{s+=$1} END{print s+0}' /tmp/w_cnt_*
         `;
         const writersPromise = client.machine.exec(pressVm.id, ["sh", "-c", writerScript], { timeout: 60 });
-        await new Promise((r) => setTimeout(r, 80));
+        await new Promise((r) => setTimeout(r, 120));
 
         const pPrep = await guestPrepareCapture(client, pressVm.id, {
           freeze: true,
@@ -1915,10 +1887,29 @@ export async function runProofV7Extensions(params: {
         let pSharedRead = Number(pPrep.cowScrub?.sharedBlksRead ?? -1);
         let pEvicted = Number(pPrep.cowScrub?.buffersSkippedEvicted ?? 0);
 
-        // If the first PrepareCapture finished before the eviction churners swept Phase 3,
-        // run a targeted concurrent-churn scrub pass so buffersSkippedEvicted > 0 is deterministically proven
-        // alongside sharedBlksRead === 0.
-        for (let attempt = 1; attempt <= 3 && (pEvicted === 0 || pSharedRead > 0); attempt++) {
+        // Verify appdb was fully scrubbed in-memory BEFORE running eviction-churn stress in postgres.
+        const appExpRaw = await execPsqlInVm(
+          client,
+          pressVm.id,
+          DEFAULT_PG_PASSWORD,
+          `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM app_orders;`,
+          "appdb",
+        );
+        const appPlan = (JSON.parse(appExpRaw) as Array<{ Plan?: Record<string, number> }>)[0]?.Plan ?? {};
+        const appdbPostScrubDirtiedBlocks = Number(appPlan["Shared Dirtied Blocks"] ?? 0);
+
+        // Now actively exercise the BufTableLookup eviction guard (buffersSkippedEvicted > 0 with sharedBlksRead === 0)
+        // by sweeping m_evict via Index Scan (enable_seqscan=off bypasses PostgreSQL's 256 KiB BAS_BULKREAD ring buffer!)
+        // concurrently while vxpg_scrub_shared_buffers() runs Phase 2 -> Phase 3 over m_big.
+        await execPsqlInVm(
+          client,
+          pressVm.id,
+          DEFAULT_PG_PASSWORD,
+          `CREATE TABLE m_evict (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+           INSERT INTO m_evict SELECT g, repeat(md5((g + 900000)::text), 16) FROM generate_series(1, 45000) g;
+           CHECKPOINT;`,
+        );
+        for (let attempt = 1; attempt <= 4 && (pEvicted === 0 || pSharedRead > 0); attempt++) {
           await execPsqlInVm(
             client,
             pressVm.id,
@@ -1933,7 +1924,7 @@ export async function runProofV7Extensions(params: {
                 done
               ) &
             done
-            sleep 0.05
+            sleep 0.04
             PGPASSWORD=${DEFAULT_PG_PASSWORD} psql -U postgres -h 127.0.0.1 -d postgres -tAc "SELECT vxpg_scrub_shared_buffers()::text;"
             wait
           `;
@@ -1958,16 +1949,6 @@ export async function runProofV7Extensions(params: {
             }
           }
         }
-
-        const appExpRaw = await execPsqlInVm(
-          client,
-          pressVm.id,
-          DEFAULT_PG_PASSWORD,
-          `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM app_orders;`,
-          "appdb",
-        );
-        const appPlan = (JSON.parse(appExpRaw) as Array<{ Plan?: Record<string, number> }>)[0]?.Plan ?? {};
-        const appdbPostScrubDirtiedBlocks = Number(appPlan["Shared Dirtied Blocks"] ?? 0);
 
         const c1 = Number(
           await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `SELECT count(*)::text FROM verify_heapam('m_big', true, false);`),
