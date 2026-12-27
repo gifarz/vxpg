@@ -220,3 +220,30 @@ func TestCollectEbpfTapTelemetryHTTPFileAndDegrade(t *testing.T) {
 		t.Fatalf("expected attached=false when probe absent, got %+v", gotAbsent)
 	}
 }
+
+func TestCollectVirtaxControlAndBranchEnrichment(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/virtax-control" {
+			_, _ = w.Write([]byte(`{"available":true,"device":"/dev/virtax-control","abiVersion":2,"mostLayers":64,"held":{"inMemoryBytes":268435456,"putAwayBytes":0,"roomBytes":1073741824,"layers":9,"regions":4},"regionCount":4,"totalVirtualBytes":2147483648,"totalOwnHeldBytes":67108864,"dedupRatio":8.0}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"attached":true,"probeKind":"tcx-ebpf","attachedIfaces":1,"activePolicyIfaces":1,"totalPgPackets":12,"totalPgTcpRst":0,"totalPolicyDroppedPackets":3,"interfaces":[{"ifindex":9,"ifname":"virtax-x1","machineId":"mch_main_1","policyMode":"pg-only","pgPackets":12,"policyDroppedPackets":3}]}`))
+	}))
+	defer srv.Close()
+
+	full := collectFullCowTelemetry(
+		t.TempDir(),
+		srv.URL+"/tap-stats",
+		"",
+		srv.URL+"/virtax-control",
+		"",
+		map[string]string{"mch_main_1": "vxpg-main"},
+	)
+	if full.VirtaxControl == nil || !full.VirtaxControl.Available || full.VirtaxControl.ABIVersion != 2 || full.VirtaxControl.MostLayers != 64 || full.VirtaxControl.DedupRatio != 8.0 {
+		t.Fatalf("unexpected virtaxControl telemetry: %+v", full.VirtaxControl)
+	}
+	if full.EbpfTap == nil || !full.EbpfTap.Attached || full.EbpfTap.TotalPolicyDroppedPackets != 3 || len(full.EbpfTap.Interfaces) != 1 || full.EbpfTap.Interfaces[0].BranchName != "main" {
+		t.Fatalf("unexpected enriched ebpfTap telemetry: %+v", full.EbpfTap)
+	}
+}

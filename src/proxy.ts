@@ -39,6 +39,7 @@ import {
 import { getOrCreateSelfSignedCert, type SelfSignedCert } from "./tls-cert.js";
 import type { StateStore } from "./store.js";
 import {
+  compactBranch as virtaxCompactBranch,
   failoverBranch as virtaxFailoverBranch,
   forkBranch,
   getBranchStatus,
@@ -54,7 +55,7 @@ import {
   withTransientRetry,
 } from "./virtax.js";
 import { renderDashboardHtml } from "./ui.js";
-import type { ProxyEvent } from "./types.js";
+import type { BranchRecord, ProxyEvent } from "./types.js";
 
 export interface ProxyOptions {
   client: Client;
@@ -77,6 +78,12 @@ export interface ProxyOptions {
   apiToken?: string;
   /** Enable arbitrary SQL execution via POST /api/sql (disabled by default for safety). */
   enableSqlConsole?: boolean;
+  /**
+   * Optional kernel eBPF TCX idle-seconds lookup consulted by the auto-hibernate reaper
+   * so branches serving direct/replication port-5432 traffic are not hibernated mid-query.
+   * Defaults to querying vxpg-host /cow-telemetry when guestServiceEnabled is true.
+   */
+  ebpfIdleLookup?: (branch: BranchRecord) => Promise<number | null>;
 }
 
 export interface RunningProxy {
@@ -98,6 +105,10 @@ export interface RunningProxy {
     branchName: string,
     options?: { to?: NodeName; fromPointId?: string },
   ): Promise<Awaited<ReturnType<typeof virtaxFailoverBranch>>>;
+  compactBranch(
+    branchName: string,
+    options?: { captureSafetyPoint?: boolean; scrubMode?: "auto" | "extension" | "vacuum" | "none"; on?: NodeName },
+  ): Promise<Awaited<ReturnType<typeof virtaxCompactBranch>>>;
   startShadow(
     sourceBranch: string,
     candidateBranch: string,
@@ -118,8 +129,12 @@ export interface RunningProxy {
     totalPromotesPreservingClients: number;
     totalMovesPreservingClients: number;
     totalFailoversPreservingClients: number;
+    totalCompactsPreservingClients: number;
+    totalReaperDeferralsFromEbpf: number;
     totalStatementsRehydrated: number;
     totalSetsRehydrated: number;
+    pinnedSessions: number;
+    totalAutoPinnedSessions: number;
     activeShadows: number;
   };
   close(): Promise<void>;
@@ -174,6 +189,39 @@ export function extractDeallocateAction(sql: string): "all" | "discard" | string
   const m = /^DEALLOCATE\s+(?:PREPARE\s+)?("[^"]+"|[a-zA-Z_][a-zA-Z0-9_$]*)$/i.exec(trimmed);
   if (!m) return null;
   return m[1]!.replace(/^"|"$/g, "");
+}
+
+/**
+ * Detects session-scoped PostgreSQL features that require keeping the client pinned
+ * to a single backend connection instead of returning the backend to the transaction pool.
+ * Replaces the global --passthrough cliff with automatic per-session pinning while
+ * preserving auto-hibernate and CancelRequest for all other sessions.
+ */
+export function detectSessionPinReason(sql: string): string | null {
+  const trimmed = sql.trim().replace(/;+\s*$/, "");
+  if (!trimmed) return null;
+  if (/\bCREATE\s+(?:TEMP|TEMPORARY)\s+(?:TABLE|VIEW|SEQUENCE)\b/i.test(trimmed)) return "temp-object";
+  if (/(?:^|;\s*)LISTEN\s+/i.test(trimmed)) return "listen";
+  if (/\bpg_(?:try_)?advisory_lock(?:_shared)?\s*\(/i.test(trimmed)) return "advisory-lock";
+  if (/(?:^|;\s*)PREPARE\s+[a-zA-Z_"]/i.test(trimmed)) return "sql-prepare";
+  if (
+    /^SET\s+(?:SESSION\s+)?(?!LOCAL\b|TRANSACTION\b|CONSTRAINTS\b|ROLE\b)/i.test(trimmed) &&
+    !extractSessionSetGuc(trimmed)
+  ) {
+    return "custom-guc";
+  }
+  return null;
+}
+
+export function shouldClearSessionPin(sql: string, currentReason: string | null): boolean {
+  if (!currentReason) return false;
+  const trimmed = sql.trim().replace(/;+\s*$/, "");
+  if (/^DISCARD\s+ALL$/i.test(trimmed)) return true;
+  if (currentReason === "listen" && /^UNLISTEN\s+\*$/i.test(trimmed)) return true;
+  if (currentReason === "advisory-lock" && /\bpg_advisory_unlock_all\s*\(\s*\)/i.test(trimmed)) return true;
+  if (currentReason === "custom-guc" && /^RESET\s+ALL$/i.test(trimmed)) return true;
+  if (currentReason === "sql-prepare" && /^DEALLOCATE\s+(?:PREPARE\s+)?ALL$/i.test(trimmed)) return true;
+  return false;
 }
 
 function writeToStream(stream: NodeDuplex, data: Buffer | Uint8Array): Promise<void> {
@@ -242,8 +290,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   let totalPromotesPreservingClients = 0;
   let totalMovesPreservingClients = 0;
   let totalFailoversPreservingClients = 0;
+  let totalCompactsPreservingClients = 0;
+  let totalReaperDeferralsFromEbpf = 0;
   let totalStatementsRehydrated = 0;
   let totalSetsRehydrated = 0;
+  let pinnedSessions = 0;
+  let totalAutoPinnedSessions = 0;
 
   // Map "${clientId}:${clientSecret}" -> active multiplexed session for PG CancelRequest (Ctrl+C) forwarding.
   const clientSessions = new Map<string, { branchName: string; getPinned: () => PgBackendConnection | null }>();
@@ -679,6 +731,30 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     }
   };
 
+  const drainAndCompact = async (
+    branchName: string,
+    compactOpts?: { captureSafetyPoint?: boolean; scrubMode?: "auto" | "extension" | "vacuum" | "none"; on?: NodeName },
+  ) => {
+    const release = await acquireDrain(branchName);
+    try {
+      store.reload();
+      const existing = store.requireBranch(branchName);
+      await closeIdleBackendsForMachine(existing.machineId);
+      const parked = parkedConns.get(branchName) ?? 0;
+      const result = await virtaxCompactBranch(client, store, branchName, compactOpts);
+      if (parked > 0) totalCompactsPreservingClients++;
+      emit({
+        type: "compact",
+        branch: branchName,
+        durationMs: result.compactedMs,
+        detail: `Compacted ${branchName} CoW depth ${result.previousCowDepth} -> ${result.newCowDepth} (${result.compactedMs} ms, ${parked} parked TLS client${parked === 1 ? "" : "s"} preserved)`,
+      });
+      return result;
+    } finally {
+      release();
+    }
+  };
+
   // ─── PostgreSQL v3 Connection Handler ───
 
   const handlePassthroughClient = (rawSocket: Socket) => {
@@ -885,6 +961,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     let turnReplayBufs: Buffer[] = [];
     let pendingSyncs = 0;
     let hasUnsyncedExtended = false;
+    let sessionPinnedReason: string | null = null;
     let txStatus: "I" | "T" | "E" = "I";
     let backendPumpPromise: Promise<void> | null = null;
 
@@ -926,6 +1003,22 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     }, 15_000);
     startupTimer.unref?.();
 
+    const setSessionPin = (reason: string | null) => {
+      if (reason && !sessionPinnedReason) {
+        sessionPinnedReason = reason;
+        pinnedSessions++;
+        totalAutoPinnedSessions++;
+        emit({
+          type: "session-pin",
+          branch: boundBranch ?? undefined,
+          detail: `Auto-pinned client pid=${clientId} to dedicated backend (${reason}; CancelRequest preserved, auto-hibernate paused for this session)`,
+        });
+      } else if (!reason && sessionPinnedReason) {
+        sessionPinnedReason = null;
+        pinnedSessions = Math.max(0, pinnedSessions - 1);
+      }
+    };
+
     const releasePinned = (healthy: boolean) => {
       const conn = pinned;
       pinned = null;
@@ -934,6 +1027,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       turnReplayBufs = [];
       pendingSyncs = 0;
       hasUnsyncedExtended = false;
+      setSessionPin(null);
       txStatus = "I";
       resetShadowCapture(null);
       if (conn && boundBranch) {
@@ -1079,9 +1173,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
             const st = parseReadyForQueryStatus(frame);
             if (st) txStatus = st;
             pendingSyncs = Math.max(0, pendingSyncs - 1);
-            if (pendingSyncs === 0) hasUnsyncedExtended = false;
+            // Note: do NOT clear hasUnsyncedExtended here — a pipelining client may have
+            // already sent Parse/Bind for the NEXT query while waiting for this ReadyForQuery.
 
-            if (pendingSyncs === 0 && !hasUnsyncedExtended && txStatus === "I") {
+            if (pendingSyncs === 0 && !hasUnsyncedExtended && txStatus === "I" && !sessionPinnedReason) {
               if (txShadowSession) {
                 if (txShadowAborted) {
                   txShadowSession.recordSkippedTurn();
@@ -1252,6 +1347,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
             totalQueriesRouted++;
             if (f.type === "Q") {
               const sql = extractSqlFromFrame(f) ?? "";
+              if (shouldClearSessionPin(sql, sessionPinnedReason)) {
+                setSessionPin(null);
+              } else {
+                const pinReason = detectSessionPinReason(sql);
+                if (pinReason) setSessionPin(pinReason);
+              }
               const dealloc = extractDeallocateAction(sql);
               if (dealloc === "discard") {
                 clientPreparedStmts.clear();
@@ -1286,6 +1387,13 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           ) {
             hasUnsyncedExtended = true;
             if (f.type === "P") {
+              const parseSql = extractSqlFromFrame(f) ?? "";
+              if (shouldClearSessionPin(parseSql, sessionPinnedReason)) {
+                setSessionPin(null);
+              } else {
+                const pinReason = detectSessionPinReason(parseSql);
+                if (pinReason) setSessionPin(pinReason);
+              }
               const stmtName = extractParseStatementName(f);
               if (stmtName) {
                 const rawCopy = Buffer.from(f.raw);
@@ -1509,6 +1617,46 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
   // Auto-hibernate idle branches.
   // In multiplex mode, branches with activeTxns === 0 auto-hibernate EVEN while client TCP/TLS sockets remain parked!
+  // Before hibernating, consult kernel eBPF TCX port-5432 idleSeconds (via vxpg-host /cow-telemetry or
+  // injected ebpfIdleLookup) so direct/replication TCP clients are never hibernated mid-query.
+  let cachedEbpfTapAt = 0;
+  let cachedEbpfIfaces: Array<{ machineId?: string; branchName?: string; idleSeconds?: number }> = [];
+
+  const lookupKernelEbpfIdleSec = async (b: BranchRecord): Promise<number | null> => {
+    if (opts.ebpfIdleLookup) {
+      try {
+        return await opts.ebpfIdleLookup(b);
+      } catch {
+        return null;
+      }
+    }
+    if (!b.guestServiceEnabled) return null;
+    try {
+      const nowMs = Date.now();
+      if (nowMs - cachedEbpfTapAt > 2000) {
+        const tel = (await queryHostCowTelemetryFromBranch(client, store, b.name)) as {
+          ebpfTap?: {
+            attached?: boolean;
+            interfaces?: Array<{ machineId?: string; branchName?: string; idleSeconds?: number }>;
+          };
+        };
+        cachedEbpfTapAt = nowMs;
+        cachedEbpfIfaces = tel?.ebpfTap?.attached ? (tel.ebpfTap.interfaces ?? []) : [];
+      }
+      const matched = cachedEbpfIfaces.find(
+        (ifc) =>
+          (ifc.machineId && ifc.machineId === b.machineId) ||
+          (ifc.branchName && ifc.branchName === b.name),
+      );
+      if (matched && typeof matched.idleSeconds === "number" && Number.isFinite(matched.idleSeconds)) {
+        return matched.idleSeconds;
+      }
+    } catch {
+      // Fail open: if vxpg-host or eBPF tap probe is unavailable, fall back to proxy lastActiveMs.
+    }
+    return null;
+  };
+
   const reaper = setInterval(async () => {
     store.reload();
     const now = Date.now();
@@ -1520,6 +1668,13 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
       const lastMs = lastActiveMs.get(b.name) ?? Date.parse(b.lastActivityAt);
       if (now - lastMs < b.autoHibernateSec * 1000) continue;
+
+      const kernelIdleSec = await lookupKernelEbpfIdleSec(b);
+      if (kernelIdleSec !== null && kernelIdleSec < b.autoHibernateSec) {
+        lastActiveMs.set(b.name, now - Math.round(kernelIdleSec * 1000));
+        totalReaperDeferralsFromEbpf++;
+        continue;
+      }
 
       try {
         await drainAndHibernate(b.name, true);
@@ -1797,6 +1952,18 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         return;
       }
 
+      if (req.method === "POST" && url.pathname === "/api/compact") {
+        const body = JSON.parse(await readBody(req)) as {
+          branch: string;
+          captureSafetyPoint?: boolean;
+        };
+        const result = await drainAndCompact(body.branch, {
+          captureSafetyPoint: body.captureSafetyPoint,
+        });
+        json(res, 200, { ...result, branch: sanitizeBranch(result.branch) });
+        return;
+      }
+
       if (req.method === "POST" && url.pathname === "/api/sql") {
         if (!enableSqlConsole) {
           json(res, 403, {
@@ -1851,6 +2018,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     async failoverBranch(branchName: string, foOpts?: { to?: NodeName; fromPointId?: string }) {
       return drainAndFailover(branchName, foOpts);
     },
+    async compactBranch(
+      branchName: string,
+      compactOpts?: { captureSafetyPoint?: boolean; scrubMode?: "auto" | "extension" | "vacuum" | "none"; on?: NodeName },
+    ) {
+      return drainAndCompact(branchName, compactOpts);
+    },
     async startShadow(
       sourceBranch: string,
       candidateBranch: string,
@@ -1882,8 +2055,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         totalPromotesPreservingClients,
         totalMovesPreservingClients,
         totalFailoversPreservingClients,
+        totalCompactsPreservingClients,
+        totalReaperDeferralsFromEbpf,
         totalStatementsRehydrated,
         totalSetsRehydrated,
+        pinnedSessions,
+        totalAutoPinnedSessions,
         activeShadows: shadowSessions.size,
       };
     },

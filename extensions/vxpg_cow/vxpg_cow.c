@@ -3,7 +3,7 @@
  *
  * Solves two PostgreSQL x microVM memory-fork problems directly in-engine:
  *
- * 1. Sub-second in-memory hint-bit scrubbing (vxpg_scrub_shared_buffers):
+ * 1. Zero-disk-read in-memory hint-bit scrubbing (vxpg_scrub_shared_buffers):
  *    When Virtax captures a live microVM Point, pages resident in PostgreSQL's
  *    shared_buffers are shared Copy-on-Write across forks via /dev/virtax-memory.
  *    If recently committed tuples lack HEAP_XMIN_COMMITTED / HEAP_XMIN_INVALID
@@ -12,23 +12,32 @@
  *    all forks.
  *
  *    Rather than paying a full-table VACUUM (FREEZE) disk scan + WAL freeze
- *    penalty before capture, vxpg_scrub_shared_buffers() flushes pending commit
- *    WAL once, maps MyDatabaseId heap relations (RELKIND_RELATION/TOASTVALUE/
- *    MATVIEW with HEAP_TABLE_AM_OID), walks BufferDescriptors (0..NBuffers-1)
- *    to locate ONLY already-resident MAIN_FORKNUM heap blocks (zero disk reads),
- *    and runs PostgreSQL's own HeapTupleSatisfiesVisibility() under
- *    BUFFER_LOCK_SHARE so SetHintBits() + XLogNeedsFlush() + MarkBufferDirtyHint()
- *    settle every committed/aborted hint bit safely in memory.
+ *    penalty before capture, vxpg_scrub_shared_buffers():
+ *      - Flushes pending commit WAL once (XLogFlush) so SetHintBits() never
+ *        skips committed tuples due to XLogNeedsFlush().
+ *      - Phase 1: Maps permanent/unlogged heap relations in MyDatabaseId keyed
+ *        by full RelFileLocator (spcOid, dbOid, relNumber) so tablespaces never
+ *        collide and concurrent TRUNCATE / VACUUM FULL rewrites are detected.
+ *      - Phase 2: Walks BufferDescriptors (0..NBuffers-1) in RAM to collect
+ *        already-resident MAIN_FORKNUM heap blocks for MyDatabaseId.
+ *      - Phase 3: Re-verifies rel->rd_locator == expected_locator after opening
+ *        each relation, re-checks buffer residency via BufTableLookup under
+ *        BufMappingPartitionLock (+ BM_VALID / !BM_IO_IN_PROGRESS check) right
+ *        before ReadBufferExtended so evicted blocks are skipped without disk
+ *        reads, instruments pgBufferUsage.shared_blks_read directly, and runs
+ *        PostgreSQL's own HeapTupleSatisfiesVisibility() under BUFFER_LOCK_SHARE
+ *        (fully safe with data_checksums=on / wal_log_hints=on FPI_FOR_HINT).
  *
  * 2. Post-fork userspace PRNG re-seeding across all backends (fork_epoch +
- *    ExecutorStart_hook):
+ *    ExecutorStart_hook + ProcessUtility_hook):
  *    Virtax reseeds the guest Linux kernel's /dev/urandom on fork, but
- *    PostgreSQL's userspace xoroshiro128** state (both pg_global_prng_state and
+ *    PostgreSQL's userspace PRNG states (pg_global_prng_state and
  *    pseudorandomfuncs.c's session prng_state) can remain cloned across warm
  *    processes. Calling vxpg_bump_fork_epoch() from HOOK_AFTER_START_FROM_POINT
- *    increments an atomic shared-memory epoch; ExecutorStart_hook detects the
- *    epoch change in every existing or newly spawned backend and reseeds both
- *    pg_global_prng_state and SQL random() from pg_strong_random().
+ *    increments an atomic cluster-wide shared-memory epoch; both
+ *    ExecutorStart_hook (DML/queries) and ProcessUtility_hook (DO $$ blocks &
+ *    utility statements) detect the epoch delta in every existing or newly
+ *    spawned backend across all databases and reseed from pg_strong_random().
  */
 
 #include "postgres.h"
@@ -45,7 +54,9 @@
 #include "catalog/pg_am.h"
 #include "catalog/pg_class.h"
 #include "common/pg_prng.h"
+#include "common/relpath.h"
 #include "executor/executor.h"
+#include "executor/instrument.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
@@ -56,6 +67,7 @@
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
+#include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
 #include "utils/snapmgr.h"
@@ -77,6 +89,9 @@ typedef struct VxpgCowShmem
 	pg_atomic_uint64 last_buffers_scanned;
 	pg_atomic_uint64 last_heap_buffers_scanned;
 	pg_atomic_uint64 last_buffers_dirtied;
+	pg_atomic_uint64 last_buffers_skipped_evicted;
+	pg_atomic_uint64 last_buffers_skipped_rewrite;
+	pg_atomic_uint64 last_shared_blks_read;
 	pg_atomic_uint64 last_tuples_hinted;
 	pg_atomic_uint64 last_relations_visited;
 	pg_atomic_uint64 last_elapsed_us;
@@ -84,13 +99,14 @@ typedef struct VxpgCowShmem
 
 typedef struct RelFileEntry
 {
-	RelFileNumber relnumber;
+	RelFileLocator locator;
 	Oid			relid;
 } RelFileEntry;
 
 typedef struct ResidentPage
 {
 	Oid			relid;
+	RelFileLocator locator;
 	BlockNumber blkno;
 } ResidentPage;
 
@@ -100,6 +116,7 @@ static uint64 local_fork_epoch = 0;
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 static ExecutorStart_hook_type prev_executor_start_hook = NULL;
+static ProcessUtility_hook_type prev_process_utility_hook = NULL;
 
 static bool
 vxpg_reseed_current_backend(void)
@@ -133,6 +150,24 @@ vxpg_reseed_current_backend(void)
 }
 
 static void
+vxpg_maybe_reseed_backend(void)
+{
+	if (vxpg_shmem == NULL)
+		return;
+
+	uint64		cur_epoch = pg_atomic_read_u64(&vxpg_shmem->fork_epoch);
+
+	if (cur_epoch != local_fork_epoch)
+	{
+		if (vxpg_reseed_current_backend())
+		{
+			local_fork_epoch = cur_epoch;
+			pg_atomic_add_fetch_u64(&vxpg_shmem->backends_reseeded, 1);
+		}
+	}
+}
+
+static void
 vxpg_shmem_request(void)
 {
 	if (prev_shmem_request_hook)
@@ -160,6 +195,9 @@ vxpg_shmem_startup(void)
 		pg_atomic_init_u64(&vxpg_shmem->last_buffers_scanned, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_heap_buffers_scanned, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_buffers_dirtied, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_buffers_skipped_evicted, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_buffers_skipped_rewrite, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_shared_blks_read, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_tuples_hinted, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_relations_visited, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_elapsed_us, 0);
@@ -170,24 +208,32 @@ vxpg_shmem_startup(void)
 static void
 vxpg_executor_start(QueryDesc *queryDesc, int eflags)
 {
-	if (vxpg_shmem != NULL)
-	{
-		uint64		cur_epoch = pg_atomic_read_u64(&vxpg_shmem->fork_epoch);
-
-		if (cur_epoch != local_fork_epoch)
-		{
-			if (vxpg_reseed_current_backend())
-			{
-				local_fork_epoch = cur_epoch;
-				pg_atomic_add_fetch_u64(&vxpg_shmem->backends_reseeded, 1);
-			}
-		}
-	}
+	vxpg_maybe_reseed_backend();
 
 	if (prev_executor_start_hook)
 		prev_executor_start_hook(queryDesc, eflags);
 	else
 		standard_ExecutorStart(queryDesc, eflags);
+}
+
+static void
+vxpg_process_utility(PlannedStmt *pstmt,
+					 const char *queryString,
+					 bool readOnlyTree,
+					 ProcessUtilityContext context,
+					 ParamListInfo params,
+					 QueryEnvironment *queryEnv,
+					 DestReceiver *dest,
+					 QueryCompletion *qc)
+{
+	vxpg_maybe_reseed_backend();
+
+	if (prev_process_utility_hook)
+		prev_process_utility_hook(pstmt, queryString, readOnlyTree, context,
+								  params, queryEnv, dest, qc);
+	else
+		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+								params, queryEnv, dest, qc);
 }
 
 void
@@ -204,6 +250,9 @@ _PG_init(void)
 
 	prev_executor_start_hook = ExecutorStart_hook;
 	ExecutorStart_hook = vxpg_executor_start;
+
+	prev_process_utility_hook = ProcessUtility_hook;
+	ProcessUtility_hook = vxpg_process_utility;
 }
 
 static int
@@ -216,11 +265,64 @@ cmp_resident_page(const void *a, const void *b)
 		return -1;
 	if (pa->relid > pb->relid)
 		return 1;
+	if (pa->locator.spcOid < pb->locator.spcOid)
+		return -1;
+	if (pa->locator.spcOid > pb->locator.spcOid)
+		return 1;
+	if (pa->locator.relNumber < pb->locator.relNumber)
+		return -1;
+	if (pa->locator.relNumber > pb->locator.relNumber)
+		return 1;
 	if (pa->blkno < pb->blkno)
 		return -1;
 	if (pa->blkno > pb->blkno)
 		return 1;
 	return 0;
+}
+
+/*
+ * Check whether (locator, MAIN_FORKNUM, blkno) is still validly resident in
+ * shared_buffers without triggering any disk I/O. Follows PostgreSQL's canonical
+ * lock ordering: BufMappingPartitionLock (LW_SHARED) -> LockBufHdr -> unlock.
+ */
+static bool
+vxpg_buffer_is_still_resident(const RelFileLocator *locator, BlockNumber blkno)
+{
+	BufferTag	tag;
+	uint32		hashcode;
+	LWLock	   *partition_lock;
+	int			buf_id;
+	bool		resident = false;
+
+	InitBufferTag(&tag, locator, MAIN_FORKNUM, blkno);
+	hashcode = BufTableHashCode(&tag);
+	partition_lock = BufMappingPartitionLock(hashcode);
+
+	LWLockAcquire(partition_lock, LW_SHARED);
+	buf_id = BufTableLookup(&tag, hashcode);
+	if (buf_id >= 0)
+	{
+		BufferDesc *bufHdr = GetBufferDescriptor(buf_id);
+#if PG_VERSION_NUM >= 190000
+		uint64		buf_state;
+#else
+		uint32		buf_state;
+#endif
+		buf_state = LockBufHdr(bufHdr);
+		if ((buf_state & (BM_VALID | BM_TAG_VALID | BM_IO_IN_PROGRESS)) ==
+			(BM_VALID | BM_TAG_VALID))
+		{
+			resident = true;
+		}
+#if PG_VERSION_NUM >= 190000
+		UnlockBufHdr(bufHdr);
+#else
+		UnlockBufHdr(bufHdr, buf_state);
+#endif
+	}
+	LWLockRelease(partition_lock);
+
+	return resident;
 }
 
 Datum
@@ -240,8 +342,13 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	uint64		buffers_scanned = 0;
 	uint64		heap_buffers_scanned = 0;
 	uint64		buffers_dirtied = 0;
+	uint64		buffers_skipped_evicted = 0;
+	uint64		buffers_skipped_rewrite = 0;
 	uint64		tuples_hinted = 0;
 	uint64		relations_visited = 0;
+	int64		reads_before = 0;
+	int64		reads_after = 0;
+	uint64		shared_blks_read = 0;
 	Snapshot	snap;
 	Size		idx = 0;
 	StringInfoData out;
@@ -261,12 +368,13 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	XLogFlush(GetXLogInsertRecPtr());
 
 	/*
-	 * Phase 1: Build relfilenode -> relid lookup table for permanent/unlogged
-	 * heap relations (tables, TOAST tables, materialized views) in MyDatabaseId.
-	 * Indexes, sequences, temp tables, and non-heap AMs are strictly excluded.
+	 * Phase 1: Build RelFileLocator (spcOid, dbOid, relNumber) -> relid lookup
+	 * table for permanent/unlogged heap relations (tables, TOAST tables,
+	 * materialized views) in MyDatabaseId. Indexes, sequences, temp tables, and
+	 * non-heap AMs are strictly excluded.
 	 */
 	MemSet(&hash_ctl, 0, sizeof(hash_ctl));
-	hash_ctl.keysize = sizeof(RelFileNumber);
+	hash_ctl.keysize = sizeof(RelFileLocator);
 	hash_ctl.entrysize = sizeof(RelFileEntry);
 	hash_ctl.hcxt = CurrentMemoryContext;
 	relfile_htab = hash_create("vxpg_cow_relfiles",
@@ -279,6 +387,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	while ((tuple = heap_getnext(scan, ForwardScanDirection)) != NULL)
 	{
 		Form_pg_class classForm = (Form_pg_class) GETSTRUCT(tuple);
+		RelFileLocator loc;
 		bool		found;
 		RelFileEntry *entry;
 
@@ -295,8 +404,14 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		if (classForm->relfilenode == InvalidRelFileNumber)
 			continue;
 
+		loc.spcOid = (classForm->reltablespace != InvalidOid)
+			? classForm->reltablespace
+			: MyDatabaseTableSpace;
+		loc.dbOid = MyDatabaseId;
+		loc.relNumber = classForm->relfilenode;
+
 		entry = (RelFileEntry *) hash_search(relfile_htab,
-											 &classForm->relfilenode,
+											 &loc,
 											 HASH_ENTER,
 											 &found);
 		entry->relid = classForm->oid;
@@ -322,7 +437,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		uint32		buf_state;
 #endif
 		BufferTag	tag;
-		RelFileNumber relnum;
+		RelFileLocator key_loc;
 		RelFileEntry *entry;
 
 		CHECK_FOR_INTERRUPTS();
@@ -337,7 +452,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 #endif
 		buffers_scanned++;
 
-		if ((buf_state & (BM_VALID | BM_TAG_VALID)) !=
+		if ((buf_state & (BM_VALID | BM_TAG_VALID | BM_IO_IN_PROGRESS)) !=
 			(BM_VALID | BM_TAG_VALID))
 			continue;
 		if (tag.dbOid != MyDatabaseId)
@@ -345,9 +460,9 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		if (BufTagGetForkNum(&tag) != MAIN_FORKNUM)
 			continue;
 
-		relnum = BufTagGetRelNumber(&tag);
+		key_loc = BufTagGetRelFileLocator(&tag);
 		entry = (RelFileEntry *) hash_search(relfile_htab,
-											 &relnum,
+											 &key_loc,
 											 HASH_FIND,
 											 NULL);
 		if (entry == NULL)
@@ -359,6 +474,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 			pages = (ResidentPage *) repalloc(pages, sizeof(ResidentPage) * pages_cap);
 		}
 		pages[pages_len].relid = entry->relid;
+		pages[pages_len].locator = key_loc;
 		pages[pages_len].blkno = tag.blockNum;
 		pages_len++;
 	}
@@ -366,28 +482,36 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	hash_destroy(relfile_htab);
 
 	/*
-	 * Phase 3: Group resident pages by relation OID & block number, then invoke
+	 * Phase 3: Group resident pages by (relid, RelFileLocator) & block number,
+	 * re-verify relation locator against concurrent TRUNCATE / VACUUM FULL,
+	 * re-check shared_buffers residency via BufTableLookup immediately before
+	 * pinning so evicted blocks are skipped without disk reads, and invoke
 	 * PostgreSQL's own HeapTupleSatisfiesVisibility() under BUFFER_LOCK_SHARE.
 	 */
 	if (pages_len > 1)
 		qsort(pages, pages_len, sizeof(ResidentPage), cmp_resident_page);
 
 	snap = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
+	reads_before = pgBufferUsage.shared_blks_read;
 
 	while (idx < pages_len)
 	{
 		Oid			relid = pages[idx].relid;
+		RelFileLocator expected_loc = pages[idx].locator;
 		Size		group_end = idx + 1;
 		Relation	rel;
 		BlockNumber nblocks;
 		BlockNumber prev_blk = InvalidBlockNumber;
 
-		while (group_end < pages_len && pages[group_end].relid == relid)
+		while (group_end < pages_len &&
+			   pages[group_end].relid == relid &&
+			   RelFileLocatorEquals(pages[group_end].locator, expected_loc))
 			group_end++;
 
 		rel = try_relation_open(relid, AccessShareLock);
 		if (rel == NULL)
 		{
+			buffers_skipped_rewrite += (uint64) (group_end - idx);
 			idx = group_end;
 			continue;
 		}
@@ -395,8 +519,10 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 			rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP ||
 			(rel->rd_rel->relkind != RELKIND_RELATION &&
 			 rel->rd_rel->relkind != RELKIND_TOASTVALUE &&
-			 rel->rd_rel->relkind != RELKIND_MATVIEW))
+			 rel->rd_rel->relkind != RELKIND_MATVIEW) ||
+			!RelFileLocatorEquals(rel->rd_locator, expected_loc))
 		{
+			buffers_skipped_rewrite += (uint64) (group_end - idx);
 			relation_close(rel, AccessShareLock);
 			idx = group_end;
 			continue;
@@ -416,6 +542,17 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 			if (blkno == prev_blk || blkno >= nblocks)
 				continue;
 			prev_blk = blkno;
+
+			/*
+			 * Re-verify the block is still validly resident in shared_buffers
+			 * immediately before pinning so evicted blocks under memory pressure
+			 * are skipped instead of being synchronously read back from disk.
+			 */
+			if (!vxpg_buffer_is_still_resident(&rel->rd_locator, blkno))
+			{
+				buffers_skipped_evicted++;
+				continue;
+			}
 
 			buf = ReadBufferExtended(rel, MAIN_FORKNUM, blkno, RBM_NORMAL, NULL);
 			LockBuffer(buf, BUFFER_LOCK_SHARE);
@@ -465,6 +602,10 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		idx = group_end;
 	}
 
+	reads_after = pgBufferUsage.shared_blks_read;
+	if (reads_after > reads_before)
+		shared_blks_read = (uint64) (reads_after - reads_before);
+
 	if (pages != NULL)
 		pfree(pages);
 
@@ -476,6 +617,9 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		pg_atomic_write_u64(&vxpg_shmem->last_buffers_scanned, buffers_scanned);
 		pg_atomic_write_u64(&vxpg_shmem->last_heap_buffers_scanned, heap_buffers_scanned);
 		pg_atomic_write_u64(&vxpg_shmem->last_buffers_dirtied, buffers_dirtied);
+		pg_atomic_write_u64(&vxpg_shmem->last_buffers_skipped_evicted, buffers_skipped_evicted);
+		pg_atomic_write_u64(&vxpg_shmem->last_buffers_skipped_rewrite, buffers_skipped_rewrite);
+		pg_atomic_write_u64(&vxpg_shmem->last_shared_blks_read, shared_blks_read);
 		pg_atomic_write_u64(&vxpg_shmem->last_tuples_hinted, tuples_hinted);
 		pg_atomic_write_u64(&vxpg_shmem->last_relations_visited, relations_visited);
 		pg_atomic_write_u64(&vxpg_shmem->last_elapsed_us, (uint64) elapsed_us);
@@ -486,6 +630,9 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					 "{\"buffersScanned\":" UINT64_FORMAT
 					 ",\"heapBuffersScanned\":" UINT64_FORMAT
 					 ",\"buffersDirtied\":" UINT64_FORMAT
+					 ",\"buffersSkippedEvicted\":" UINT64_FORMAT
+					 ",\"buffersSkippedRewrite\":" UINT64_FORMAT
+					 ",\"sharedBlksRead\":" UINT64_FORMAT
 					 ",\"tuplesHinted\":" UINT64_FORMAT
 					 ",\"relationsVisited\":" UINT64_FORMAT
 					 ",\"elapsedMs\":%.3f"
@@ -493,6 +640,9 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					 buffers_scanned,
 					 heap_buffers_scanned,
 					 buffers_dirtied,
+					 buffers_skipped_evicted,
+					 buffers_skipped_rewrite,
+					 shared_blks_read,
 					 tuples_hinted,
 					 relations_visited,
 					 (double) elapsed_us / 1000.0,
@@ -550,6 +700,9 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 	uint64		scanned = 0;
 	uint64		heap_scanned = 0;
 	uint64		dirtied = 0;
+	uint64		skipped_evicted = 0;
+	uint64		skipped_rewrite = 0;
+	uint64		blks_read = 0;
 	uint64		hinted = 0;
 	uint64		rels = 0;
 	uint64		elapsed_us = 0;
@@ -561,6 +714,9 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 		scanned = pg_atomic_read_u64(&vxpg_shmem->last_buffers_scanned);
 		heap_scanned = pg_atomic_read_u64(&vxpg_shmem->last_heap_buffers_scanned);
 		dirtied = pg_atomic_read_u64(&vxpg_shmem->last_buffers_dirtied);
+		skipped_evicted = pg_atomic_read_u64(&vxpg_shmem->last_buffers_skipped_evicted);
+		skipped_rewrite = pg_atomic_read_u64(&vxpg_shmem->last_buffers_skipped_rewrite);
+		blks_read = pg_atomic_read_u64(&vxpg_shmem->last_shared_blks_read);
 		hinted = pg_atomic_read_u64(&vxpg_shmem->last_tuples_hinted);
 		rels = pg_atomic_read_u64(&vxpg_shmem->last_relations_visited);
 		elapsed_us = pg_atomic_read_u64(&vxpg_shmem->last_elapsed_us);
@@ -575,6 +731,9 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 ",\"lastBuffersScanned\":" UINT64_FORMAT
 					 ",\"lastHeapBuffersScanned\":" UINT64_FORMAT
 					 ",\"lastBuffersDirtied\":" UINT64_FORMAT
+					 ",\"lastBuffersSkippedEvicted\":" UINT64_FORMAT
+					 ",\"lastBuffersSkippedRewrite\":" UINT64_FORMAT
+					 ",\"lastSharedBlksRead\":" UINT64_FORMAT
 					 ",\"lastTuplesHinted\":" UINT64_FORMAT
 					 ",\"lastRelationsVisited\":" UINT64_FORMAT
 					 ",\"lastElapsedMs\":%.3f}",
@@ -585,6 +744,9 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 scanned,
 					 heap_scanned,
 					 dirtied,
+					 skipped_evicted,
+					 skipped_rewrite,
+					 blks_read,
 					 hinted,
 					 rels,
 					 (double) elapsed_us / 1000.0);

@@ -288,13 +288,54 @@ func main() {
 	if tapProbeURL == "" {
 		tapProbeURL = "http://127.0.0.1:9464/tap-stats"
 	}
+	tapPolicyURL := os.Getenv("VXPG_TAP_POLICY_URL")
+	if tapPolicyURL == "" {
+		tapPolicyURL = "http://127.0.0.1:9464/policy"
+	}
 	tapStatsFile := os.Getenv("VXPG_TAP_STATS_FILE")
 	if tapStatsFile == "" {
 		tapStatsFile = "/run/vxpg-tap-stats.json"
 	}
+	virtaxCtrlURL := os.Getenv("VXPG_VIRTAX_CONTROL_URL")
+	if virtaxCtrlURL == "" {
+		virtaxCtrlURL = "http://127.0.0.1:9464/virtax-control"
+	}
+	virtaxCtrlFile := os.Getenv("VXPG_VIRTAX_CONTROL_FILE")
+	if virtaxCtrlFile == "" {
+		virtaxCtrlFile = "/run/vxpg-virtax-control.json"
+	}
+
+	snapshotSeen := func() map[string]string {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		cp := make(map[string]string, len(st.seen))
+		for k, v := range st.seen {
+			cp[k] = v
+		}
+		return cp
+	}
 
 	mux.HandleFunc("GET /cow-telemetry", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, collectCowTelemetryWithTap("/proc", tapProbeURL, tapStatsFile))
+		writeJSON(w, http.StatusOK, collectFullCowTelemetry("/proc", tapProbeURL, tapStatsFile, virtaxCtrlURL, virtaxCtrlFile, snapshotSeen()))
+	})
+
+	mux.HandleFunc("POST /tap-policy", func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		client := &http.Client{Timeout: 2 * time.Second}
+		resp, err := client.Post(tapPolicyURL, "application/json", strings.NewReader(string(body)))
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		defer resp.Body.Close()
+		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(respBytes)
 	})
 
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
@@ -317,7 +358,7 @@ func main() {
 		fmt.Fprintf(&b, "vxpg_machines_seen %d\n", len(st.seen))
 		st.mu.Unlock()
 
-		cow := collectCowTelemetryWithTap("/proc", tapProbeURL, tapStatsFile)
+		cow := collectFullCowTelemetry("/proc", tapProbeURL, tapStatsFile, virtaxCtrlURL, virtaxCtrlFile, snapshotSeen())
 		b.WriteString("# HELP vxpg_worker_mem_used_bytes Worker host memory currently in use (MemTotal - MemAvailable).\n")
 		b.WriteString("# TYPE vxpg_worker_mem_used_bytes gauge\n")
 		fmt.Fprintf(&b, "vxpg_worker_mem_used_bytes %d\n", cow.MemUsedKB*1024)
@@ -354,11 +395,34 @@ func main() {
 			b.WriteString("# HELP vxpg_tap_all_tcp_rst_total Total TCP RST packets across attached Virtax TAPs.\n")
 			b.WriteString("# TYPE vxpg_tap_all_tcp_rst_total counter\n")
 			fmt.Fprintf(&b, "vxpg_tap_all_tcp_rst_total %d\n", cow.EbpfTap.TotalAllTcpRst)
+			b.WriteString("# HELP vxpg_tap_ipv6_tcp_packets_total IPv6 TCP packets counted by eBPF TCX.\n")
+			b.WriteString("# TYPE vxpg_tap_ipv6_tcp_packets_total counter\n")
+			fmt.Fprintf(&b, "vxpg_tap_ipv6_tcp_packets_total %d\n", cow.EbpfTap.TotalIpv6TcpPackets)
+			b.WriteString("# HELP vxpg_tap_policy_dropped_packets_total Outbound TCP packets dropped in-kernel by active TCX_DROP policy.\n")
+			b.WriteString("# TYPE vxpg_tap_policy_dropped_packets_total counter\n")
+			fmt.Fprintf(&b, "vxpg_tap_policy_dropped_packets_total %d\n", cow.EbpfTap.TotalPolicyDroppedPackets)
 			for _, ifc := range cow.EbpfTap.Interfaces {
 				if ifc.IdleSeconds != nil {
-					fmt.Fprintf(&b, "vxpg_tap_idle_seconds{iface=%q} %.3f\n", ifc.IfName, *ifc.IdleSeconds)
+					fmt.Fprintf(&b, "vxpg_tap_idle_seconds{iface=%q,machine=%q,branch=%q} %.3f\n", ifc.IfName, ifc.MachineID, ifc.BranchName, *ifc.IdleSeconds)
 				}
 			}
+		}
+		if cow.VirtaxControl != nil && cow.VirtaxControl.Available && cow.VirtaxControl.Held != nil {
+			b.WriteString("# HELP vxpg_kernel_held_in_memory_bytes Physical CoW memory bytes held by virtax_host.ko (/dev/virtax-control HELD).\n")
+			b.WriteString("# TYPE vxpg_kernel_held_in_memory_bytes gauge\n")
+			fmt.Fprintf(&b, "vxpg_kernel_held_in_memory_bytes %d\n", cow.VirtaxControl.Held.InMemoryBytes)
+			b.WriteString("# HELP vxpg_kernel_layers_total Active CoW memory layers held in virtax_host.ko.\n")
+			b.WriteString("# TYPE vxpg_kernel_layers_total gauge\n")
+			fmt.Fprintf(&b, "vxpg_kernel_layers_total %d\n", cow.VirtaxControl.Held.Layers)
+			b.WriteString("# HELP vxpg_kernel_regions_total Active VM memory regions held in virtax_host.ko.\n")
+			b.WriteString("# TYPE vxpg_kernel_regions_total gauge\n")
+			fmt.Fprintf(&b, "vxpg_kernel_regions_total %d\n", cow.VirtaxControl.Held.Regions)
+			b.WriteString("# HELP vxpg_kernel_most_layers Maximum CoW chain depth enforced by virtax_host.ko (MOST_LAYERS).\n")
+			b.WriteString("# TYPE vxpg_kernel_most_layers gauge\n")
+			fmt.Fprintf(&b, "vxpg_kernel_most_layers %d\n", cow.VirtaxControl.MostLayers)
+			b.WriteString("# HELP vxpg_kernel_dedup_ratio Virtual region bytes divided by physical kernel CoW RAM held.\n")
+			b.WriteString("# TYPE vxpg_kernel_dedup_ratio gauge\n")
+			fmt.Fprintf(&b, "vxpg_kernel_dedup_ratio %.2f\n", cow.VirtaxControl.DedupRatio)
 		}
 
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")

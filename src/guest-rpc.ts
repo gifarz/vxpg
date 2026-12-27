@@ -100,9 +100,13 @@ export async function guestMetrics(
 
 export interface CowScrubResult {
   mode: string;
+  databasesScrubbed?: string[];
   buffersScanned?: number;
   heapBuffersScanned?: number;
   buffersDirtied?: number;
+  buffersSkippedEvicted?: number;
+  buffersSkippedRewrite?: number;
+  sharedBlksRead?: number;
   tuplesHinted?: number;
   relationsVisited?: number;
   elapsedMs?: number;

@@ -249,14 +249,18 @@ func TestParsePrepareCaptureReq(t *testing.T) {
 
 func TestCowScrubResultAndForkEpochJSON(t *testing.T) {
 	in := cowScrubResult{
-		Mode:               "extension",
-		BuffersScanned:     16384,
-		HeapBuffersScanned: 5715,
-		BuffersDirtied:     5715,
-		TuplesHinted:       80000,
-		RelationsVisited:   1,
-		ElapsedMs:          18.42,
-		ShmemActive:        true,
+		Mode:                  "extension",
+		DatabasesScrubbed:     []string{"postgres", "appdb"},
+		BuffersScanned:        16384,
+		HeapBuffersScanned:    5715,
+		BuffersDirtied:        5715,
+		BuffersSkippedEvicted: 3,
+		BuffersSkippedRewrite: 1,
+		SharedBlksRead:        0,
+		TuplesHinted:          80000,
+		RelationsVisited:      2,
+		ElapsedMs:             18.42,
+		ShmemActive:           true,
 	}
 	raw, err := json.Marshal(in)
 	if err != nil {
@@ -268,6 +272,9 @@ func TestCowScrubResultAndForkEpochJSON(t *testing.T) {
 	}
 	if !reflect.DeepEqual(out, in) {
 		t.Fatalf("cowScrubResult mismatch: got %+v want %+v", out, in)
+	}
+	if !strings.Contains(string(raw), `"sharedBlksRead":0`) || !strings.Contains(string(raw), `"appdb"`) {
+		t.Fatalf("missing multi-db or sharedBlksRead fields in cowScrubResult JSON: %s", string(raw))
 	}
 
 	fa := forkAudit{

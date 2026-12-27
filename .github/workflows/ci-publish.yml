@@ -60,12 +60,15 @@ jobs:
           go test -v ./...
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/vxpg-tap-probe .
 
-      - name: Compile & smoke-test vxpg_cow.so PostgreSQL 17 C extension (hint-bit scrub + pg_amcheck + PRNG epoch)
+      - name: Compile & smoke-test vxpg_cow.so PostgreSQL 17 C extension (data_checksums=on, DB > shared_buffers, multi-DB, ProcessUtility PRNG, pg_amcheck)
         run: |
           docker build -f ./extensions/vxpg_cow/Dockerfile.pg17 -t vxpg-pg17-ci ./extensions/vxpg_cow
           docker rm -f vxpg-cow-ci 2>/dev/null || true
-          docker run -d --name vxpg-cow-ci -e POSTGRES_PASSWORD=vxpg vxpg-pg17-ci \
-            -c shared_buffers=128MB -c shared_preload_libraries=vxpg_cow
+          docker run -d --name vxpg-cow-ci \
+            -e POSTGRES_PASSWORD=vxpg \
+            -e POSTGRES_INITDB_ARGS="--data-checksums" \
+            vxpg-pg17-ci \
+            -c shared_buffers=32MB -c shared_preload_libraries=vxpg_cow
           trap 'docker logs vxpg-cow-ci | tail -n 40 || true; docker rm -f vxpg-cow-ci 2>/dev/null || true' EXIT
 
           for i in $(seq 1 40); do
@@ -73,58 +76,95 @@ jobs:
             sleep 0.5
           done
 
-          # Verify shared memory + ExecutorStart_hook active
+          # Confirm data_checksums=on (exercises FPI_FOR_HINT WAL path inside SetHintBits)
+          CSUM=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SHOW data_checksums;")
+          echo "data_checksums: $CSUM"
+          test "$CSUM" = "on"
+
+          # Verify shared memory + hooks active
           STATS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT vxpg_cow_stats()::text;")
           echo "Initial vxpg_cow_stats: $STATS"
           echo "$STATS" | grep -q '"shmemActive":true'
 
-          # Seed 20k rows in one implicit transaction so hint bits stay unset in shared_buffers
+          # Seed 75k rows (~44 MiB > 32MB shared_buffers) in one transaction so table exceeds RAM
+          # and hint bits remain unset until scrubbed.
           docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -v ON_ERROR_STOP=1 -c \
             "CREATE TABLE ci_rows (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-             INSERT INTO ci_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, 20000) g;
-             SELECT count(*), sum(length(payload)) FROM ci_rows;
-             CHECKPOINT;"
+             INSERT INTO ci_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, 75000) g;"
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -v ON_ERROR_STOP=1 -c "CHECKPOINT;"
+          TOTAL_BLKS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc \
+            "SELECT pg_relation_size('ci_rows') / current_setting('block_size')::bigint;")
+          echo "ci_rows total heap blocks (exceeds 32MB shared_buffers=4096 blocks): $TOTAL_BLKS"
 
-          # Run native C in-memory shared_buffers hint-bit scrub
+          # Run native C in-memory shared_buffers hint-bit scrub: must perform 0 disk reads
+          # and scrub ONLY the resident subset of blocks.
           SCRUB=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT vxpg_scrub_shared_buffers()::text;")
-          echo "vxpg_scrub_shared_buffers: $SCRUB"
+          echo "vxpg_scrub_shared_buffers (DB > shared_buffers, checksums=on): $SCRUB"
           node -e '
             const s = JSON.parse(process.argv[1]);
+            const totalBlks = Number(process.argv[2]);
             if (!s.shmemActive) throw new Error("shmemActive false");
-            if (s.tuplesHinted < 20000) throw new Error("expected >=20000 tuplesHinted, got " + s.tuplesHinted);
-            if (s.buffersDirtied <= 0) throw new Error("expected buffersDirtied > 0");
-            console.log("SCRUB_ASSERT_OK", s);
-          ' "$SCRUB"
+            if (s.sharedBlksRead !== 0) throw new Error("expected sharedBlksRead === 0, got " + s.sharedBlksRead);
+            if (s.heapBuffersScanned <= 0 || s.heapBuffersScanned >= totalBlks) {
+              throw new Error(`expected partial residency 0 < ${s.heapBuffersScanned} < ${totalBlks}`);
+            }
+            if (s.tuplesHinted <= 0 || s.buffersDirtied <= 0) throw new Error("expected hinted tuples & dirtied buffers > 0");
+            console.log("PARTIAL_RESIDENCY_ZERO_DISK_READ_OK", { ...s, totalBlks });
+          ' "$SCRUB" "$TOTAL_BLKS"
 
-          # Subsequent read-only SELECT must dirty 0 shared blocks
-          EXP=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc \
-            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM ci_rows;")
+          # Multi-database check: CREATE DATABASE appdb must inherit vxpg_cow + amcheck from template1
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE appdb;"
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c \
+            "CREATE TABLE app_items (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+             INSERT INTO app_items SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, 15000) g;"
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c "CHECKPOINT;"
+          APP_SCRUB=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc "SELECT vxpg_scrub_shared_buffers()::text;")
+          echo "appdb vxpg_scrub_shared_buffers: $APP_SCRUB"
+          node -e '
+            const s = JSON.parse(process.argv[1]);
+            if (s.sharedBlksRead !== 0) throw new Error("appdb sharedBlksRead !== 0: " + s.sharedBlksRead);
+            if (s.tuplesHinted < 15000) throw new Error("appdb expected >=15000 tuplesHinted, got " + s.tuplesHinted);
+            console.log("MULTI_DB_APPDB_SCRUB_OK", s);
+          ' "$APP_SCRUB"
+
+          # Subsequent read-only SELECT on app_items must dirty 0 shared blocks
+          EXP=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM app_items;")
           node -e '
             const j = JSON.parse(process.argv[1])[0].Plan;
             const dirtied = j["Shared Dirtied Blocks"] ?? 0;
-            const reads = j["Shared Read Blocks"] ?? 0;
-            if (dirtied !== 0) throw new Error("expected 0 Shared Dirtied Blocks after scrub, got " + dirtied);
-            console.log("POST_SCRUB_SCAN_OK", { dirtied, reads, hits: j["Shared Hit Blocks"] });
+            if (dirtied !== 0) throw new Error("expected 0 Shared Dirtied Blocks on appdb after scrub, got " + dirtied);
+            console.log("POST_SCRUB_SCAN_OK", { dirtied, hits: j["Shared Hit Blocks"] });
           ' "$EXP"
 
-          # Verify 0 heap corruptions via PostgreSQL amcheck (verify_heapam)
-          CORRUPT=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc \
+          # Verify 0 heap & btree index corruptions via amcheck under data_checksums=on
+          CORRUPT_PG=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc \
             "SELECT count(*)::text FROM verify_heapam('ci_rows', true, false);")
-          echo "verify_heapam corruptions: $CORRUPT"
-          test "$CORRUPT" = "0"
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -v ON_ERROR_STOP=1 -c \
+            "SELECT bt_index_check('ci_rows_pkey', true);"
+          CORRUPT_APP=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SELECT count(*)::text FROM verify_heapam('app_items', true, false);")
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c \
+            "SELECT bt_index_check('app_items_pkey', true);"
+          echo "verify_heapam corruptions: postgres=$CORRUPT_PG appdb=$CORRUPT_APP"
+          test "$CORRUPT_PG" = "0"
+          test "$CORRUPT_APP" = "0"
 
-          # Verify atomic fork_epoch bump + ExecutorStart_hook automatic backend PRNG reseed
+          # Verify atomic fork_epoch bump reseeds via BOTH ExecutorStart_hook AND ProcessUtility_hook (DO $$)
           EPOCH=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT vxpg_bump_fork_epoch();")
           echo "Bumped fork_epoch: $EPOCH"
           test "$EPOCH" = "1"
-          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT random();" >/dev/null
-          STATS_AFTER=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT vxpg_cow_stats()::text;")
-          echo "Post-epoch vxpg_cow_stats: $STATS_AFTER"
+          BEFORE_RESEED=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT (vxpg_cow_stats()->>'backendsReseeded')::int;")
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c \
+            "DO \$\$ BEGIN PERFORM 1; END \$\$;"
+          AFTER_RESEED=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT (vxpg_cow_stats()->>'backendsReseeded')::int;")
+          echo "ProcessUtility_hook reseed count: before=$BEFORE_RESEED after=$AFTER_RESEED"
           node -e '
-            const s = JSON.parse(process.argv[1]);
-            if (s.forkEpoch < 1 || s.backendsReseeded < 2) throw new Error("unexpected PRNG epoch stats: " + JSON.stringify(s));
-            console.log("PRNG_EPOCH_ASSERT_OK", s);
-          ' "$STATS_AFTER"
+            if (Number(process.argv[2]) <= Number(process.argv[1])) {
+              throw new Error("ProcessUtility_hook did not reseed backend in appdb");
+            }
+            console.log("PRNG_UTILITY_AND_EXECUTOR_HOOK_OK");
+          ' "$BEFORE_RESEED" "$AFTER_RESEED"
 
   publish-images:
     name: Publish Permanent GHCR Images

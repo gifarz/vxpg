@@ -26,14 +26,18 @@ type lineageRow struct {
 }
 
 type cowScrubResult struct {
-	Mode               string  `json:"mode"`
-	BuffersScanned     int64   `json:"buffersScanned,omitempty"`
-	HeapBuffersScanned int64   `json:"heapBuffersScanned,omitempty"`
-	BuffersDirtied     int64   `json:"buffersDirtied,omitempty"`
-	TuplesHinted       int64   `json:"tuplesHinted,omitempty"`
-	RelationsVisited   int64   `json:"relationsVisited,omitempty"`
-	ElapsedMs          float64 `json:"elapsedMs,omitempty"`
-	ShmemActive        bool    `json:"shmemActive,omitempty"`
+	Mode                  string   `json:"mode"`
+	DatabasesScrubbed     []string `json:"databasesScrubbed,omitempty"`
+	BuffersScanned        int64    `json:"buffersScanned,omitempty"`
+	HeapBuffersScanned    int64    `json:"heapBuffersScanned,omitempty"`
+	BuffersDirtied        int64    `json:"buffersDirtied,omitempty"`
+	BuffersSkippedEvicted int64    `json:"buffersSkippedEvicted,omitempty"`
+	BuffersSkippedRewrite int64    `json:"buffersSkippedRewrite,omitempty"`
+	SharedBlksRead        int64    `json:"sharedBlksRead"`
+	TuplesHinted          int64    `json:"tuplesHinted,omitempty"`
+	RelationsVisited      int64    `json:"relationsVisited,omitempty"`
+	ElapsedMs             float64  `json:"elapsedMs,omitempty"`
+	ShmemActive           bool     `json:"shmemActive,omitempty"`
 }
 
 type forkAudit struct {
@@ -133,63 +137,183 @@ func rotateRolePassword(ctx context.Context, currentPassword, newPassword string
 	return err
 }
 
-// runCowExtensionScrub invokes the native vxpg_cow.so PostgreSQL 17 C extension
-// (vxpg_scrub_shared_buffers) to settle committed/aborted tuple visibility hint bits
-// directly in resident shared_buffers with zero extra disk reads.
-// Returns (nil, nil) when the vxpg_cow extension is not installed in the database.
-func runCowExtensionScrub(ctx context.Context, password string) (*cowScrubResult, error) {
+// listUserDatabases returns all connectable non-template databases in deterministic order
+// (with "postgres" first) so hint-bit scrubbing and VACUUM FREEZE cover user databases
+// created via CREATE DATABASE, not only the default "postgres" database.
+func listUserDatabases(ctx context.Context, password string) ([]string, error) {
 	conn, err := connectPG(ctx, password, "postgres")
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close(ctx)
 
-	var installed bool
-	if err := conn.QueryRow(ctx, "SELECT to_regproc('vxpg_scrub_shared_buffers') IS NOT NULL").Scan(&installed); err != nil {
+	rows, err := conn.Query(ctx, `
+		SELECT datname
+		FROM pg_database
+		WHERE datallowconn AND NOT datistemplate
+		ORDER BY CASE WHEN datname = 'postgres' THEN 0 ELSE 1 END, datname
+	`)
+	if err != nil {
 		return nil, err
 	}
-	if !installed {
-		return nil, nil
+	defer rows.Close()
+
+	var dbs []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err == nil && name != "" {
+			dbs = append(dbs, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(dbs) == 0 {
+		dbs = []string{"postgres"}
+	}
+	return dbs, nil
+}
+
+// runCowExtensionScrub invokes the native vxpg_cow.so PostgreSQL 17 C extension
+// (vxpg_scrub_shared_buffers) across ALL connectable non-template databases to settle
+// committed/aborted tuple visibility hint bits directly in resident shared_buffers
+// with zero extra disk reads.
+// Returns (nil, nil) when the vxpg_cow extension is not available in the PostgreSQL image.
+func runCowExtensionScrub(ctx context.Context, password string) (*cowScrubResult, error) {
+	dbs, err := listUserDatabases(ctx, password)
+	if err != nil {
+		return nil, err
 	}
 
-	var raw string
-	if err := conn.QueryRow(ctx, "SELECT vxpg_scrub_shared_buffers()::text").Scan(&raw); err != nil {
-		return nil, err
+	agg := &cowScrubResult{Mode: "extension"}
+	anyScrubbed := false
+
+	for _, db := range dbs {
+		conn, err := connectPG(ctx, password, db)
+		if err != nil {
+			return nil, fmt.Errorf("connect db %s for vxpg_cow scrub: %w", db, err)
+		}
+
+		var installed bool
+		checkErr := conn.QueryRow(ctx, "SELECT to_regproc('vxpg_scrub_shared_buffers') IS NOT NULL").Scan(&installed)
+		if checkErr != nil {
+			_ = conn.Close(ctx)
+			return nil, checkErr
+		}
+		if !installed {
+			// If the extension control file exists in this image (e.g. DB created from template0),
+			// install vxpg_cow automatically before scrubbing.
+			var available bool
+			_ = conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vxpg_cow')").Scan(&available)
+			if available {
+				if _, extErr := conn.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vxpg_cow"); extErr == nil {
+					installed = true
+				}
+			}
+		}
+		if !installed {
+			_ = conn.Close(ctx)
+			if db == "postgres" && !anyScrubbed {
+				return nil, nil
+			}
+			continue
+		}
+
+		var raw string
+		scrubErr := conn.QueryRow(ctx, "SELECT vxpg_scrub_shared_buffers()::text").Scan(&raw)
+		_ = conn.Close(ctx)
+		if scrubErr != nil {
+			return nil, fmt.Errorf("vxpg_scrub_shared_buffers in db %s: %w", db, scrubErr)
+		}
+
+		var one cowScrubResult
+		if err := json.Unmarshal([]byte(raw), &one); err != nil {
+			return nil, fmt.Errorf("decode vxpg_scrub_shared_buffers json (%s): %w", db, err)
+		}
+		anyScrubbed = true
+		agg.DatabasesScrubbed = append(agg.DatabasesScrubbed, db)
+		if one.BuffersScanned > agg.BuffersScanned {
+			agg.BuffersScanned = one.BuffersScanned
+		}
+		agg.HeapBuffersScanned += one.HeapBuffersScanned
+		agg.BuffersDirtied += one.BuffersDirtied
+		agg.BuffersSkippedEvicted += one.BuffersSkippedEvicted
+		agg.BuffersSkippedRewrite += one.BuffersSkippedRewrite
+		agg.SharedBlksRead += one.SharedBlksRead
+		agg.TuplesHinted += one.TuplesHinted
+		agg.RelationsVisited += one.RelationsVisited
+		agg.ElapsedMs += one.ElapsedMs
+		if one.ShmemActive {
+			agg.ShmemActive = true
+		}
 	}
-	res := &cowScrubResult{Mode: "extension"}
-	if err := json.Unmarshal([]byte(raw), res); err != nil {
-		return nil, fmt.Errorf("decode vxpg_scrub_shared_buffers json: %w", err)
+
+	if !anyScrubbed {
+		return nil, nil
 	}
-	res.Mode = "extension"
-	return res, nil
+	return agg, nil
 }
 
 // runVacuumFreeze freezes tuple visibility hint bits (HEAP_XMIN_COMMITTED) and builds the
-// visibility map on user tables prior to Virtax CoW memory capture. Without freezing, a
-// read-only SELECT on every forked VM lazily writes hint bits into shared_buffers, triggering
-// 100% CoW page copy-ups across /dev/virtax-memory (measured 20.5x higher Private_Dirty RAM).
+// visibility map on user tables across all connectable non-template databases prior to
+// Virtax CoW memory capture.
 func runVacuumFreeze(ctx context.Context, password string, tables []string) ([]string, error) {
-	conn, err := connectPG(ctx, password, "postgres")
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close(ctx)
-
-	targets := make([][2]string, 0, len(tables))
 	if len(tables) > 0 {
+		// Group explicit table specs: "db.schema.table", "schema.table", or "table"
+		byDB := make(map[string][][2]string)
+		dbOrder := make([]string, 0)
 		for _, raw := range tables {
 			raw = strings.TrimSpace(raw)
 			if raw == "" {
 				continue
 			}
-			parts := strings.SplitN(raw, ".", 2)
-			if len(parts) == 2 {
-				targets = append(targets, [2]string{parts[0], parts[1]})
-			} else {
-				targets = append(targets, [2]string{"public", parts[0]})
+			parts := strings.Split(raw, ".")
+			db, sch, tbl := "postgres", "public", raw
+			if len(parts) == 3 {
+				db, sch, tbl = parts[0], parts[1], parts[2]
+			} else if len(parts) == 2 {
+				sch, tbl = parts[0], parts[1]
 			}
+			if _, seen := byDB[db]; !seen {
+				dbOrder = append(dbOrder, db)
+			}
+			byDB[db] = append(byDB[db], [2]string{sch, tbl})
 		}
-	} else {
+
+		frozen := make([]string, 0, len(tables))
+		for _, db := range dbOrder {
+			conn, err := connectPG(ctx, password, db)
+			if err != nil {
+				return frozen, err
+			}
+			for _, pair := range byDB[db] {
+				ident := pgx.Identifier{pair[0], pair[1]}.Sanitize()
+				if _, err := conn.Exec(ctx, "VACUUM (FREEZE, ANALYZE) "+ident); err != nil {
+					_ = conn.Close(ctx)
+					return frozen, fmt.Errorf("vacuum freeze %s.%s.%s: %w", db, pair[0], pair[1], err)
+				}
+				if db == "postgres" {
+					frozen = append(frozen, pair[0]+"."+pair[1])
+				} else {
+					frozen = append(frozen, db+"."+pair[0]+"."+pair[1])
+				}
+			}
+			_ = conn.Close(ctx)
+		}
+		return frozen, nil
+	}
+
+	dbs, err := listUserDatabases(ctx, password)
+	if err != nil {
+		return nil, err
+	}
+
+	frozen := make([]string, 0)
+	for _, db := range dbs {
+		conn, err := connectPG(ctx, password, db)
+		if err != nil {
+			return frozen, err
+		}
 		rows, err := conn.Query(ctx, `
 			SELECT schemaname, tablename
 			FROM pg_tables
@@ -198,8 +322,10 @@ func runVacuumFreeze(ctx context.Context, password string, tables []string) ([]s
 			ORDER BY schemaname, tablename
 		`)
 		if err != nil {
-			return nil, err
+			_ = conn.Close(ctx)
+			return frozen, err
 		}
+		var targets [][2]string
 		for rows.Next() {
 			var sch, tbl string
 			if err := rows.Scan(&sch, &tbl); err == nil {
@@ -207,15 +333,20 @@ func runVacuumFreeze(ctx context.Context, password string, tables []string) ([]s
 			}
 		}
 		rows.Close()
-	}
 
-	frozen := make([]string, 0, len(targets))
-	for _, pair := range targets {
-		ident := pgx.Identifier{pair[0], pair[1]}.Sanitize()
-		if _, err := conn.Exec(ctx, "VACUUM (FREEZE, ANALYZE) "+ident); err != nil {
-			return frozen, fmt.Errorf("vacuum freeze %s.%s: %w", pair[0], pair[1], err)
+		for _, pair := range targets {
+			ident := pgx.Identifier{pair[0], pair[1]}.Sanitize()
+			if _, err := conn.Exec(ctx, "VACUUM (FREEZE, ANALYZE) "+ident); err != nil {
+				_ = conn.Close(ctx)
+				return frozen, fmt.Errorf("vacuum freeze %s.%s.%s: %w", db, pair[0], pair[1], err)
+			}
+			if db == "postgres" {
+				frozen = append(frozen, pair[0]+"."+pair[1])
+			} else {
+				frozen = append(frozen, db+"."+pair[0]+"."+pair[1])
+			}
 		}
-		frozen = append(frozen, pair[0]+"."+pair[1])
+		_ = conn.Close(ctx)
 	}
 	return frozen, nil
 }

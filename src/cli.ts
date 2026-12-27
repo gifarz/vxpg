@@ -8,11 +8,14 @@ import { diffBranches, formatDiffTable } from "./diff.js";
 import { runDoctor } from "./doctor.js";
 import { runShadowGatedMigration, testMigrationOnBranch } from "./migrate.js";
 import { formatProofMarkdown, runWorkloadProof } from "./prove.js";
+import { runMultiWorkerStressExpL } from "./prove-v7.js";
+import { collectProvenance } from "./provenance.js";
 import { startProxy } from "./proxy.js";
 import { formatReconcileReport, reconcileCluster } from "./reconcile.js";
 import { StateStore } from "./store.js";
 import {
   captureBranchPoint,
+  compactBranch,
   connectVirtax,
   createBranchFromTemplate,
   destroyBranch,
@@ -391,6 +394,49 @@ async function main(): Promise<void> {
       }
 
       case "prove": {
+        if (flags["only-exp-l"]) {
+          const out = typeof flags.out === "string" ? flags.out : "docs/proof-exp-l-2worker-ci.json";
+          const ver = await client.cluster.version();
+          const provenance = await collectProvenance(client);
+          await ensureBaseTemplate(client, store, { cpus: 1, memoryMiB: 384 });
+          const proxy = await startProxy({
+            client,
+            store,
+            pgPort: 0,
+            uiPort: 0,
+            reaperIntervalMs: 600_000,
+          });
+          try {
+            const stamp = Date.now().toString(36).slice(-4);
+            const expL = await runMultiWorkerStressExpL({
+              client,
+              store,
+              proxy,
+              stamp,
+              activeClients: flags.clients ? Number(flags.clients) : 8,
+              movesCount: flags.moves ? Number(flags.moves) : 5,
+              failoversCount: flags.failovers ? Number(flags.failovers) : 3,
+            });
+            const payload = {
+              timestamp: new Date().toISOString(),
+              commit: provenance.commit,
+              serviceImagesTag: provenance.serviceImagesTag,
+              serviceImages: provenance.serviceImages,
+              environment: provenance.environment,
+              clusterBuild: ver.build,
+              clusterRules: ver.rules,
+              multiWorkerMoveAndFailover: expL,
+            };
+            writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", "utf8");
+            console.log(`Saved 2-worker Exp L stress proof JSON to ${out}`);
+            if (!expL.allPassed || expL.workerCount < 2) {
+              process.exitCode = 1;
+            }
+          } finally {
+            await proxy.close();
+          }
+          break;
+        }
         const out = typeof flags.out === "string" ? flags.out : "docs/proof-virtax-0.1.21.json";
         const report = await runWorkloadProof(client, store, {
           rows: flags.rows ? Number(flags.rows) : undefined,
@@ -404,6 +450,7 @@ async function main(): Promise<void> {
           skipSubscription: Boolean(flags["skip-subscription"]),
           pgCowImage: typeof flags["pg-cow-image"] === "string" ? flags["pg-cow-image"] : undefined,
           skipCowExtension: Boolean(flags["skip-cow-extension"]),
+          extTrials: flags["ext-trials"] ? Number(flags["ext-trials"]) : undefined,
         });
         writeFileSync(out, JSON.stringify(report, null, 2) + "\n", "utf8");
         console.log("\n" + formatProofMarkdown(report));
@@ -497,6 +544,19 @@ async function main(): Promise<void> {
         });
         console.log(
           `Failed over "${name}" ${res.fromWorker} -> ${res.toWorker} (${res.oldMachineId} -> ${res.newMachineId}) from ${res.pointId} in ${res.failoverMs} ms (RPO ${res.rpoSeconds}s)`,
+        );
+        break;
+      }
+
+      case "compact": {
+        const name = positional[1];
+        if (!name) throw new Error("Usage: vxpg compact <branch> [--no-safety-point] [--to <worker>]");
+        const res = await compactBranch(client, store, name, {
+          captureSafetyPoint: !Boolean(flags["no-safety-point"]),
+          on: typeof flags.to === "string" ? (flags.to as any) : undefined,
+        });
+        console.log(
+          `Compacted "${name}" CoW depth ${res.previousCowDepth} -> ${res.newCowDepth} (${res.previousMachineId} -> ${res.branch.machineId}) in ${res.compactedMs} ms (dbs=${res.databasesCopied.join(",")}${res.freshPointId ? `, point=${res.freshPointId}` : ""})`,
         );
         break;
       }

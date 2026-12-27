@@ -537,8 +537,8 @@ func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, req *vxpgpb.JsonPa
 		s.st.setPrepared(lsn, time.Now())
 		switch usedMode {
 		case "extension":
-			ev.Detail = fmt.Sprintf("vxpg_cow.so scrubbed %d heap buffers (%d dirtied, %d tuples hinted, %.1fms) + CHECKPOINT (%.1fms)",
-				cowScrub.HeapBuffersScanned, cowScrub.BuffersDirtied, cowScrub.TuplesHinted, freezeMs, ckptMs)
+			ev.Detail = fmt.Sprintf("vxpg_cow.so scrubbed %d db(s), %d heap buffers (%d dirtied, %d evicted-skipped, %d disk-reads, %d tuples hinted, %.1fms) + CHECKPOINT (%.1fms)",
+				len(cowScrub.DatabasesScrubbed), cowScrub.HeapBuffersScanned, cowScrub.BuffersDirtied, cowScrub.BuffersSkippedEvicted, cowScrub.SharedBlksRead, cowScrub.TuplesHinted, freezeMs, ckptMs)
 		case "vacuum":
 			ev.Detail = fmt.Sprintf("CoW-freeze VACUUM FREEZE (%d tables, %.1fms) + CHECKPOINT (%.1fms)", len(frozenTables), freezeMs, ckptMs)
 		default:

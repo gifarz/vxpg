@@ -4,53 +4,94 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// TapStats matches struct tap_stats_t in vxpg_tap.bpf.c (72 bytes, 8-byte aligned).
+const (
+	PolicyModeObserve      uint32 = 0
+	PolicyModePgOnlyEgress uint32 = 1
+)
+
+// TapStats matches struct tap_stats_t in vxpg_tap.bpf.c (96 bytes, 8-byte aligned).
 type TapStats struct {
-	PgRxBytes      uint64
-	PgTxBytes      uint64
-	PgPackets      uint64
-	PgTcpRstCount  uint64
-	AllTcpRxBytes  uint64
-	AllTcpTxBytes  uint64
-	AllTcpPackets  uint64
-	AllTcpRstCount uint64
-	LastPgNs       uint64
+	PgRxBytes            uint64
+	PgTxBytes            uint64
+	PgPackets            uint64
+	PgTcpRstCount        uint64
+	AllTcpRxBytes        uint64
+	AllTcpTxBytes        uint64
+	AllTcpPackets        uint64
+	AllTcpRstCount       uint64
+	LastPgNs             uint64
+	Ipv6TcpPackets       uint64
+	PolicyDroppedPackets uint64
+	PolicyDroppedBytes   uint64
+}
+
+// TapPolicy matches struct tap_policy_t in vxpg_tap.bpf.c (16 bytes).
+type TapPolicy struct {
+	Mode        uint32
+	AllowedPort uint32
+	Reserved0   uint32
+	Reserved1   uint32
+}
+
+type TapAttribution struct {
+	VmmPID    int    `json:"vmmPid,omitempty"`
+	MachineID string `json:"machineId,omitempty"`
 }
 
 type IfaceTapSnapshot struct {
-	IfIndex        uint32   `json:"ifindex"`
-	IfName         string   `json:"ifname"`
-	PgRxBytes      uint64   `json:"pgRxBytes"`
-	PgTxBytes      uint64   `json:"pgTxBytes"`
-	PgPackets      uint64   `json:"pgPackets"`
-	PgTcpRstCount  uint64   `json:"pgTcpRstCount"`
-	AllTcpRxBytes  uint64   `json:"allTcpRxBytes"`
-	AllTcpTxBytes  uint64   `json:"allTcpTxBytes"`
-	AllTcpPackets  uint64   `json:"allTcpPackets"`
-	AllTcpRstCount uint64   `json:"allTcpRstCount"`
-	LastPgNs       uint64   `json:"lastPgNs,omitempty"`
-	IdleSeconds    *float64 `json:"idleSeconds,omitempty"`
+	IfIndex              uint32   `json:"ifindex"`
+	IfName               string   `json:"ifname"`
+	VmmPID               int      `json:"vmmPid,omitempty"`
+	MachineID            string   `json:"machineId,omitempty"`
+	BranchName           string   `json:"branchName,omitempty"`
+	PolicyMode           string   `json:"policyMode,omitempty"`
+	PgRxBytes            uint64   `json:"pgRxBytes"`
+	PgTxBytes            uint64   `json:"pgTxBytes"`
+	PgPackets            uint64   `json:"pgPackets"`
+	PgTcpRstCount        uint64   `json:"pgTcpRstCount"`
+	AllTcpRxBytes        uint64   `json:"allTcpRxBytes"`
+	AllTcpTxBytes        uint64   `json:"allTcpTxBytes"`
+	AllTcpPackets        uint64   `json:"allTcpPackets"`
+	AllTcpRstCount       uint64   `json:"allTcpRstCount"`
+	Ipv6TcpPackets       uint64   `json:"ipv6TcpPackets,omitempty"`
+	PolicyDroppedPackets uint64   `json:"policyDroppedPackets"`
+	PolicyDroppedBytes   uint64   `json:"policyDroppedBytes"`
+	LastPgNs             uint64   `json:"lastPgNs,omitempty"`
+	IdleSeconds          *float64 `json:"idleSeconds,omitempty"`
 }
 
 type TapProbeSnapshot struct {
-	Attached        bool               `json:"attached"`
-	ProbeKind       string             `json:"probeKind"`
-	Timestamp       string             `json:"timestamp"`
-	PinnedMapPath   string             `json:"pinnedMapPath,omitempty"`
-	AttachedIfaces  int                `json:"attachedIfaces"`
-	TotalIfacesSeen int                `json:"totalIfacesSeen"`
-	TotalPgRxBytes  uint64             `json:"totalPgRxBytes"`
-	TotalPgTxBytes  uint64             `json:"totalPgTxBytes"`
-	TotalPgPackets  uint64             `json:"totalPgPackets"`
-	TotalPgTcpRst   uint64             `json:"totalPgTcpRst"`
-	TotalTcpPkts    uint64             `json:"totalAllTcpPackets"`
-	TotalAllTcpRst  uint64             `json:"totalAllTcpRst"`
-	Interfaces      []IfaceTapSnapshot `json:"interfaces"`
+	Attached                  bool               `json:"attached"`
+	ProbeKind                 string             `json:"probeKind"`
+	Timestamp                 string             `json:"timestamp"`
+	PinnedMapPath             string             `json:"pinnedMapPath,omitempty"`
+	AttachedIfaces            int                `json:"attachedIfaces"`
+	TotalIfacesSeen           int                `json:"totalIfacesSeen"`
+	ActivePolicyIfaces        int                `json:"activePolicyIfaces"`
+	TotalPgRxBytes            uint64             `json:"totalPgRxBytes"`
+	TotalPgTxBytes            uint64             `json:"totalPgTxBytes"`
+	TotalPgPackets            uint64             `json:"totalPgPackets"`
+	TotalPgTcpRst             uint64             `json:"totalPgTcpRst"`
+	TotalTcpPkts              uint64             `json:"totalAllTcpPackets"`
+	TotalAllTcpRst            uint64             `json:"totalAllTcpRst"`
+	TotalIpv6TcpPackets       uint64             `json:"totalIpv6TcpPackets"`
+	TotalPolicyDroppedPackets uint64             `json:"totalPolicyDroppedPackets"`
+	TotalPolicyDroppedBytes   uint64             `json:"totalPolicyDroppedBytes"`
+	Interfaces                []IfaceTapSnapshot `json:"interfaces"`
+}
+
+func PolicyModeName(mode uint32) string {
+	if mode == PolicyModePgOnlyEgress {
+		return "pg-only"
+	}
+	return "observe"
 }
 
 // AggregatePerCPU sums per-CPU BPF_MAP_TYPE_PERCPU_HASH entries into a single TapStats
@@ -66,6 +107,9 @@ func AggregatePerCPU(perCPU []TapStats) TapStats {
 		out.AllTcpTxBytes += c.AllTcpTxBytes
 		out.AllTcpPackets += c.AllTcpPackets
 		out.AllTcpRstCount += c.AllTcpRstCount
+		out.Ipv6TcpPackets += c.Ipv6TcpPackets
+		out.PolicyDroppedPackets += c.PolicyDroppedPackets
+		out.PolicyDroppedBytes += c.PolicyDroppedBytes
 		if c.LastPgNs > out.LastPgNs {
 			out.LastPgNs = c.LastPgNs
 		}
@@ -90,19 +134,22 @@ func BuildSnapshotWithRetired(pinnedPath string, nowKtimeNs uint64, entries []If
 		totalIfacesSeen = len(entries)
 	}
 	snap := TapProbeSnapshot{
-		Attached:        true,
-		ProbeKind:       "tcx-ebpf",
-		Timestamp:       time.Now().UTC().Format(time.RFC3339Nano),
-		PinnedMapPath:   pinnedPath,
-		AttachedIfaces:  len(entries),
-		TotalIfacesSeen: totalIfacesSeen,
-		TotalPgRxBytes:  retired.PgRxBytes,
-		TotalPgTxBytes:  retired.PgTxBytes,
-		TotalPgPackets:  retired.PgPackets,
-		TotalPgTcpRst:   retired.PgTcpRstCount,
-		TotalTcpPkts:    retired.AllTcpPackets,
-		TotalAllTcpRst:  retired.AllTcpRstCount,
-		Interfaces:      entries,
+		Attached:                  true,
+		ProbeKind:                 "tcx-ebpf",
+		Timestamp:                 time.Now().UTC().Format(time.RFC3339Nano),
+		PinnedMapPath:             pinnedPath,
+		AttachedIfaces:            len(entries),
+		TotalIfacesSeen:           totalIfacesSeen,
+		TotalPgRxBytes:            retired.PgRxBytes,
+		TotalPgTxBytes:            retired.PgTxBytes,
+		TotalPgPackets:            retired.PgPackets,
+		TotalPgTcpRst:             retired.PgTcpRstCount,
+		TotalTcpPkts:              retired.AllTcpPackets,
+		TotalAllTcpRst:            retired.AllTcpRstCount,
+		TotalIpv6TcpPackets:       retired.Ipv6TcpPackets,
+		TotalPolicyDroppedPackets: retired.PolicyDroppedPackets,
+		TotalPolicyDroppedBytes:   retired.PolicyDroppedBytes,
+		Interfaces:                entries,
 	}
 	for i := range snap.Interfaces {
 		e := &snap.Interfaces[i]
@@ -110,12 +157,18 @@ func BuildSnapshotWithRetired(pinnedPath string, nowKtimeNs uint64, entries []If
 			idle := float64(nowKtimeNs-e.LastPgNs) / 1e9
 			e.IdleSeconds = &idle
 		}
+		if e.PolicyMode == "pg-only" {
+			snap.ActivePolicyIfaces++
+		}
 		snap.TotalPgRxBytes += e.PgRxBytes
 		snap.TotalPgTxBytes += e.PgTxBytes
 		snap.TotalPgPackets += e.PgPackets
 		snap.TotalPgTcpRst += e.PgTcpRstCount
 		snap.TotalTcpPkts += e.AllTcpPackets
 		snap.TotalAllTcpRst += e.AllTcpRstCount
+		snap.TotalIpv6TcpPackets += e.Ipv6TcpPackets
+		snap.TotalPolicyDroppedPackets += e.PolicyDroppedPackets
+		snap.TotalPolicyDroppedBytes += e.PolicyDroppedBytes
 	}
 	return snap
 }
@@ -175,6 +228,78 @@ func DiscoverCandidateTapInterfaces(sysNetRoot string, prefixes []string, explic
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+var machineIDRegex = regexp.MustCompile(`mch_[a-zA-Z0-9]+`)
+
+// DiscoverTapAttribution scans procfs (/proc/<pid>/{comm,cmdline,fdinfo,fd}) to map
+// each VirtaX TAP interface name (from TUNSETIFF fdinfo "iff:") to its owning virtax-vmm
+// PID and VirtaX machineId (mch_...).
+func DiscoverTapAttribution(procRoot string) map[string]TapAttribution {
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	out := make(map[string]TapAttribution)
+	ents, err := os.ReadDir(procRoot)
+	if err != nil {
+		return out
+	}
+	for _, ent := range ents {
+		if !ent.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(ent.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		pdir := filepath.Join(procRoot, ent.Name())
+		commB, err := os.ReadFile(filepath.Join(pdir, "comm"))
+		if err != nil || strings.TrimSpace(string(commB)) != "virtax-vmm" {
+			continue
+		}
+
+		// Extract machineId from cmdline or open fd symlinks (e.g. /var/lib/virtax/.../mch_xxx/...)
+		var machineID string
+		if cmdB, err := os.ReadFile(filepath.Join(pdir, "cmdline")); err == nil {
+			if m := machineIDRegex.FindString(strings.ReplaceAll(string(cmdB), "\x00", " ")); m != "" {
+				machineID = m
+			}
+		}
+		if machineID == "" {
+			if fds, err := os.ReadDir(filepath.Join(pdir, "fd")); err == nil {
+				for _, fd := range fds {
+					if target, err := os.Readlink(filepath.Join(pdir, "fd", fd.Name())); err == nil {
+						if m := machineIDRegex.FindString(target); m != "" {
+							machineID = m
+							break
+						}
+					}
+				}
+			}
+		}
+
+		// Extract TAP interface name(s) from /proc/<pid>/fdinfo/* ("iff:\t<ifname>")
+		if infos, err := os.ReadDir(filepath.Join(pdir, "fdinfo")); err == nil {
+			for _, info := range infos {
+				raw, err := os.ReadFile(filepath.Join(pdir, "fdinfo", info.Name()))
+				if err != nil {
+					continue
+				}
+				for _, line := range strings.Split(string(raw), "\n") {
+					if strings.HasPrefix(line, "iff:") {
+						ifname := strings.TrimSpace(strings.TrimPrefix(line, "iff:"))
+						if ifname != "" {
+							out[ifname] = TapAttribution{
+								VmmPID:    pid,
+								MachineID: machineID,
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	return out
 }
 

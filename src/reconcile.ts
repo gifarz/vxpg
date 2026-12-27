@@ -1,9 +1,17 @@
-import type { Client, DiskId, MachineId, NetworkId, PointId } from "virtax";
+import type { Client, DiskId, MachineId, NetworkId, PointId, StoreId } from "virtax";
 import type { StateStore } from "./store.js";
 import type { PendingOp } from "./types.js";
+import { DEFAULT_SECRET_STORE_NAME } from "./virtax.js";
 
 export interface ReconcileFinding {
-  kind: "orphan-machine" | "orphan-point" | "orphan-disk" | "orphan-network" | "stale-branch" | "pending-op";
+  kind:
+    | "orphan-machine"
+    | "orphan-point"
+    | "orphan-disk"
+    | "orphan-network"
+    | "orphan-secret"
+    | "stale-branch"
+    | "pending-op";
   id: string;
   name?: string;
   detail: string;
@@ -21,6 +29,7 @@ export interface ReconcileReport {
     orphanPoints: number;
     orphanDisks: number;
     orphanNetworks: number;
+    orphanSecrets: number;
     staleBranches: number;
     pendingOps: number;
     cleanedCount: number;
@@ -45,6 +54,7 @@ export async function reconcileCluster(
 
   const knownBranchMachineIds = new Set(store.listBranches().map((b) => b.machineId));
   const knownNetworkIds = new Set(store.listBranches().map((b) => b.networkId).filter(Boolean));
+  const knownSecretNames = new Set(store.listBranches().map((b) => b.secretName).filter((s): s is string => Boolean(s)));
   const knownPointIds = new Set(store.listPoints().map((p) => p.id));
   const knownDiskIds = new Set<string>(store.listPoints().map((p) => p.bootDiskId).filter(Boolean));
   const tpl = store.getTemplate();
@@ -207,6 +217,43 @@ export async function reconcileCluster(
     // non-fatal
   }
 
+  // 3d. Scan VirtaX Secret Store (vxpg-secrets) for orphaned per-branch password secrets
+  try {
+    if (
+      client.secret &&
+      typeof client.secret.listStores === "function" &&
+      typeof client.secret.list === "function"
+    ) {
+      const stores = await client.secret.listStores({ name: DEFAULT_SECRET_STORE_NAME });
+      for (const st of stores) {
+        const secrets = await client.secret.list(st.id);
+        for (const sec of secrets) {
+          const isManaged = sec.name.startsWith("branch_") || sec.name.startsWith("vxpg_pw_");
+          if (isManaged && !knownSecretNames.has(sec.name)) {
+            const finding: ReconcileFinding = {
+              kind: "orphan-secret",
+              id: `${st.id}:${sec.name}`,
+              name: sec.name,
+              detail: `Virtax Secret Store entry "${sec.name}" in "${DEFAULT_SECRET_STORE_NAME}" is untracked in SQLite WAL state`,
+              cleaned: false,
+            };
+            if (apply) {
+              try {
+                await client.secret.remove({ store: st.id as StoreId, name: sec.name });
+                finding.cleaned = true;
+              } catch (err) {
+                finding.error = err instanceof Error ? err.message : String(err);
+              }
+            }
+            findings.push(finding);
+          }
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+
   // 4. Inspect interrupted pending operations from the local crash-safe journal
   for (const op of pendingOps) {
     const finding: ReconcileFinding = {
@@ -245,6 +292,15 @@ export async function reconcileCluster(
           }
         }
       }
+      for (const sref of op.createdSecretRefs ?? []) {
+        if (!knownSecretNames.has(sref.name) && client.secret?.remove) {
+          try {
+            await client.secret.remove({ store: sref.storeId as StoreId, name: sref.name });
+          } catch {
+            // already removed above or missing
+          }
+        }
+      }
       const shouldPurgeOpPoints =
         (op.kind === "fork" && !store.getBranch(op.branch)) ||
         ((op.kind === "promote" || op.kind === "rollback") && op.step !== "route-swapped");
@@ -269,6 +325,7 @@ export async function reconcileCluster(
     orphanPoints: findings.filter((f) => f.kind === "orphan-point").length,
     orphanDisks: findings.filter((f) => f.kind === "orphan-disk").length,
     orphanNetworks: findings.filter((f) => f.kind === "orphan-network").length,
+    orphanSecrets: findings.filter((f) => f.kind === "orphan-secret").length,
     staleBranches: findings.filter((f) => f.kind === "stale-branch").length,
     pendingOps: findings.filter((f) => f.kind === "pending-op").length,
     cleanedCount: findings.filter((f) => f.cleaned).length,
@@ -285,11 +342,11 @@ export async function reconcileCluster(
 
 export function formatReconcileReport(r: ReconcileReport): string {
   if (r.findings.length === 0) {
-    return `[OK] Cluster state is clean (0 orphan machines, 0 orphan points, 0 orphan disks, 0 orphan networks, 0 stale branches, 0 pending ops).`;
+    return `[OK] Cluster state is clean (0 orphan machines, 0 orphan points, 0 orphan disks, 0 orphan networks, 0 orphan secrets, 0 stale branches, 0 pending ops).`;
   }
   const lines: string[] = [];
   lines.push(
-    `Reconcile (${r.applied ? "APPLY" : "DRY-RUN"}): ${r.summary.orphanMachines} orphan machine(s), ${r.summary.orphanPoints} orphan point(s), ${r.summary.orphanDisks} orphan disk(s), ${r.summary.orphanNetworks} orphan network(s), ${r.summary.staleBranches} stale branch(es), ${r.summary.pendingOps} pending op(s)`,
+    `Reconcile (${r.applied ? "APPLY" : "DRY-RUN"}): ${r.summary.orphanMachines} orphan machine(s), ${r.summary.orphanPoints} orphan point(s), ${r.summary.orphanDisks} orphan disk(s), ${r.summary.orphanNetworks} orphan network(s), ${r.summary.orphanSecrets} orphan secret(s), ${r.summary.staleBranches} stale branch(es), ${r.summary.pendingOps} pending op(s)`,
   );
   for (const f of r.findings) {
     const tag = f.cleaned ? "[CLEANED]" : f.error ? "[ERROR]  " : "[FOUND]  ";

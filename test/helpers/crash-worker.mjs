@@ -91,6 +91,23 @@ function makeHttpClient() {
         return rpc("/network/remove", { id });
       },
     },
+    secret: {
+      async listStores(opts) {
+        return rpc("/secret/listStores", { name: opts?.name });
+      },
+      async createStore(opts) {
+        return rpc("/secret/createStore", { name: opts?.name });
+      },
+      async set(store, name, value) {
+        return rpc("/secret/set", { store, name, value });
+      },
+      async list(store) {
+        return rpc("/secret/list", { store });
+      },
+      async remove(ref) {
+        return rpc("/secret/remove", ref);
+      },
+    },
   };
 }
 
@@ -193,10 +210,34 @@ async function main() {
         return baseClient.network.remove(...args);
       },
     },
+    secret: {
+      async listStores(...args) {
+        await gate();
+        return baseClient.secret.listStores(...args);
+      },
+      async createStore(...args) {
+        await gate();
+        return baseClient.secret.createStore(...args);
+      },
+      async set(...args) {
+        await gate();
+        return baseClient.secret.set(...args);
+      },
+      async list(...args) {
+        await gate();
+        return baseClient.secret.list(...args);
+      },
+      async remove(...args) {
+        await gate();
+        return baseClient.secret.remove(...args);
+      },
+    },
   };
 
   if (opKind === "fork") {
     await forkBranch(gatedClient, store, "main", "dev");
+  } else if (opKind === "fork-rotate") {
+    await forkBranch(gatedClient, store, "main", "dev", { rotatePassword: true });
   } else if (opKind === "promote") {
     await promoteBranch(gatedClient, store, "release", "main");
   } else if (opKind === "rollback") {

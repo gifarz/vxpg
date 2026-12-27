@@ -8,6 +8,7 @@ import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type Nod
 import { bisectPoints, type BisectReport, type BisectStep } from "./bisect.js";
 import { GUEST_SERVICE_NAME } from "./guest-rpc.js";
 import {
+  runMultiWorkerStressExpL,
   runProofV7Extensions,
   type CowExtensionAndPrngResult,
   type CowHintBitABResult,
@@ -50,6 +51,7 @@ export interface ProofOptions {
   skipSubscription?: boolean;
   pgCowImage?: string;
   skipCowExtension?: boolean;
+  extTrials?: number;
 }
 
 export interface InvariantCheck {
@@ -1675,7 +1677,7 @@ export async function runWorkloadProof(
 
       const runLiveSigkillScenario = async (
         scenario: string,
-        crashAtStep: "creating-machine" | "waiting-ready",
+        crashAtStep: "creating-machine" | "waiting-ready" | "rotating-secret",
         childName: string,
       ): Promise<LiveSigkillScenarioResult> => {
         const seedStore = new StateStore(sigkillDbPath);
@@ -1783,6 +1785,9 @@ export async function runWorkloadProof(
         );
         scenarios.push(
           await runLiveSigkillScenario("sigkill-after-machine-create", "waiting-ready", `sigkill-mch-${stamp}`),
+        );
+        scenarios.push(
+          await runLiveSigkillScenario("sigkill-after-secret-rotation", "rotating-secret", `sigkill-sec-${stamp}`),
         );
         liveSigkillRecovery = {
           scenarios,
@@ -2290,6 +2295,7 @@ export async function runWorkloadProof(
       workerMemCmd: opts.workerMemCmd,
       pgCowImage: opts.pgCowImage,
       skipCowExtension: opts.skipCowExtension,
+      extTrials: opts.extTrials,
     });
 
     const passedChecks = loadTrials.reduce((acc, t) => acc + t.invariantsPassed, 0);

@@ -13,6 +13,7 @@ interface MockClusterState {
   points: Map<string, { id: string; name: string; phase: string; bootDiskId: string; disks: { boot: string } }>;
   disks: Map<string, { id: string; name: string; frozen: boolean; attachedTo?: string }>;
   networks: Map<string, { id: string; name: string }>;
+  secretStores: Map<string, { id: string; name: string; secrets: Map<string, string> }>;
 }
 
 async function startStatefulMockCluster(): Promise<{
@@ -26,6 +27,7 @@ async function startStatefulMockCluster(): Promise<{
     points: new Map(),
     disks: new Map(),
     networks: new Map(),
+    secretStores: new Map(),
   };
   let seq = 1;
 
@@ -122,6 +124,39 @@ async function startStatefulMockCluster(): Promise<{
         state.networks.delete(String(body.id));
         return ok({ removed: true });
       }
+      case "/secret/listStores": {
+        const want = body.name ? String(body.name) : "";
+        const stores = Array.from(state.secretStores.values())
+          .filter((s) => !want || s.name === want)
+          .map((s) => ({ id: s.id, name: s.name }));
+        return ok(stores);
+      }
+      case "/secret/createStore": {
+        const id = `sst_sigkill_${seq++}`;
+        const name = String(body.name ?? "vxpg-secrets");
+        state.secretStores.set(id, { id, name, secrets: new Map() });
+        return ok({ id, name });
+      }
+      case "/secret/set": {
+        const st = state.secretStores.get(String(body.store));
+        if (!st) {
+          res.writeHead(404);
+          res.end("store not found");
+          return;
+        }
+        st.secrets.set(String(body.name), String(body.value ?? ""));
+        return ok({ id: st.id, name: st.name });
+      }
+      case "/secret/list": {
+        const st = state.secretStores.get(String(body.store));
+        if (!st) return ok([]);
+        return ok(Array.from(st.secrets.keys()).map((name) => ({ store: st.id, name })));
+      }
+      case "/secret/remove": {
+        const st = state.secretStores.get(String(body.store));
+        if (st) st.secrets.delete(String(body.name));
+        return ok({ removed: true });
+      }
       default:
         res.writeHead(404);
         res.end("unknown");
@@ -170,6 +205,21 @@ async function startStatefulMockCluster(): Promise<{
         state.networks.delete(id);
       },
     },
+    secret: {
+      async listStores(opts?: { name?: string }) {
+        return Array.from(state.secretStores.values())
+          .filter((s) => !opts?.name || s.name === opts.name)
+          .map((s) => ({ id: s.id, name: s.name }));
+      },
+      async list(storeId: string) {
+        const st = state.secretStores.get(storeId);
+        if (!st) return [];
+        return Array.from(st.secrets.keys()).map((name) => ({ store: storeId, name }));
+      },
+      async remove(ref: { store: string; name: string }) {
+        state.secretStores.get(ref.store)?.secrets.delete(ref.name);
+      },
+    },
   } as unknown as Client;
 
   return {
@@ -180,7 +230,12 @@ async function startStatefulMockCluster(): Promise<{
   };
 }
 
-function runWorkerAndSigkillAt(dbPath: string, apiUrl: string, opKind: "fork" | "promote" | "rollback", crashAtStep: string): Promise<void> {
+function runWorkerAndSigkillAt(
+  dbPath: string,
+  apiUrl: string,
+  opKind: "fork" | "fork-rotate" | "promote" | "rollback",
+  crashAtStep: string,
+): Promise<void> {
   const workerPath = resolve("test/helpers/crash-worker.mjs");
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, [workerPath, dbPath, apiUrl, opKind, crashAtStep], {
@@ -421,4 +476,100 @@ describe("SQLite WAL Crash-Atomic Recovery under real OS SIGKILL", () => {
     expect(store.listPendingOps()).toHaveLength(0);
     expect(store.getBranch("main")?.machineId).toBe("mch_main");
   });
+
+  it("cleans orphaned VirtaX Secret Store entries (branch_* and vxpg_pw_*) after SIGKILL mid-fork with password rotation", async () => {
+    const { dbPath, cluster } = await setupClusterAndDb();
+
+    await runWorkerAndSigkillAt(dbPath, cluster.url, "fork-rotate", "rotating-secret");
+
+    // Secret store was created and populated with the rotated branch password before SIGKILL.
+    const totalSecretsBefore = Array.from(cluster.state.secretStores.values()).reduce(
+      (acc, st) => acc + st.secrets.size,
+      0,
+    );
+    expect(totalSecretsBefore).toBe(1);
+    expect(cluster.state.machines.size).toBe(3);
+
+    const store = new StateStore(dbPath);
+    expect(store.checkIntegrity()).toEqual({ ok: true, integrity: "ok", journalMode: "wal" });
+    expect(store.listPendingOps()[0]?.createdSecretRefs).toHaveLength(1);
+
+    const report = await reconcileCluster(cluster.client, store, { apply: true });
+    expect(report.summary.orphanSecrets).toBe(1);
+    expect(report.summary.orphanMachines).toBe(1);
+    expect(report.summary.pendingOps).toBe(1);
+
+    const totalSecretsAfter = Array.from(cluster.state.secretStores.values()).reduce(
+      (acc, st) => acc + st.secrets.size,
+      0,
+    );
+    expect(totalSecretsAfter).toBe(0);
+    expect(cluster.state.machines.size).toBe(2);
+    expect(cluster.state.disks.size).toBe(0);
+    expect(cluster.state.points.size).toBe(0);
+    expect(cluster.state.networks.size).toBe(0);
+    expect(store.listPendingOps()).toHaveLength(0);
+  });
+
+  it("survives an adversarial 10-kill OS SIGKILL chaos matrix across fork, promote, and rollback with zero leaked resources", async () => {
+    const scenarios: Array<{
+      label: string;
+      opKind: "fork" | "fork-rotate" | "promote" | "rollback";
+      step: string;
+      expectMainSwapped: boolean;
+    }> = [
+      { label: "fork@copying-disk", opKind: "fork", step: "copying-disk", expectMainSwapped: false },
+      { label: "fork@creating-machine", opKind: "fork", step: "creating-machine", expectMainSwapped: false },
+      { label: "fork@waiting-ready", opKind: "fork", step: "waiting-ready", expectMainSwapped: false },
+      { label: "fork-rotate@rotating-secret", opKind: "fork-rotate", step: "rotating-secret", expectMainSwapped: false },
+      { label: "promote@safety-point-captured", opKind: "promote", step: "safety-point-captured", expectMainSwapped: false },
+      { label: "promote@route-swapped", opKind: "promote", step: "route-swapped", expectMainSwapped: true },
+      { label: "rollback@safety-point-captured", opKind: "rollback", step: "safety-point-captured", expectMainSwapped: false },
+      { label: "rollback@creating-machine", opKind: "rollback", step: "creating-machine", expectMainSwapped: false },
+      { label: "rollback@configuring-replacement", opKind: "rollback", step: "configuring-replacement", expectMainSwapped: false },
+      { label: "rollback@route-swapped", opKind: "rollback", step: "route-swapped", expectMainSwapped: true },
+    ];
+
+    await Promise.all(
+      scenarios.map(async (sc) => {
+        const { dbPath, cluster } = await setupClusterAndDb();
+        if (sc.opKind === "rollback") {
+          const targetPt = {
+            id: "pnt_target",
+            name: "vxpg-main-target",
+            phase: "ready",
+            bootDiskId: "dsk_target_boot",
+            disks: { boot: "dsk_target_boot" },
+          };
+          cluster.state.points.set(targetPt.id, targetPt);
+          const s0 = new StateStore(dbPath);
+          s0.addPoint({
+            id: targetPt.id,
+            name: targetPt.name,
+            branchName: "main",
+            parentMachineId: "mch_main",
+            bootDiskId: targetPt.bootDiskId,
+            createdAt: new Date().toISOString(),
+          });
+        }
+
+        await runWorkerAndSigkillAt(dbPath, cluster.url, sc.opKind, sc.step);
+
+        const store = new StateStore(dbPath);
+        expect(store.checkIntegrity(), sc.label).toEqual({ ok: true, integrity: "ok", journalMode: "wal" });
+        if (!sc.expectMainSwapped) {
+          expect(store.getBranch("main")?.machineId, sc.label).toBe("mch_main");
+        } else {
+          expect(store.getBranch("main")?.machineId, sc.label).not.toBe("mch_main");
+        }
+
+        await reconcileCluster(cluster.client, store, { apply: true });
+        const verify = await reconcileCluster(cluster.client, store, { apply: false });
+        expect(verify.findings, `${sc.label} residual findings`).toHaveLength(0);
+        expect(store.listPendingOps(), sc.label).toHaveLength(0);
+        const leakedSecrets = Array.from(cluster.state.secretStores.values()).reduce((n, st) => n + st.secrets.size, 0);
+        expect(leakedSecrets, sc.label).toBe(0);
+      }),
+    );
+  }, 60_000);
 });

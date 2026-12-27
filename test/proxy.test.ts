@@ -1113,4 +1113,193 @@ describe("Multiplexed TLS PostgreSQL v3 Proxy", () => {
       pg.close();
     }
   });
+
+  it("keeps backend pinned during pipelined Extended Query Parse/Bind when prior Sync's ReadyForQuery arrives", async () => {
+    const store = setupStore();
+    const now = new Date().toISOString();
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: "pnt_tpl",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+
+    const mock = makeMockClient({ mch_main: "running" });
+    const proxy = await startProxy({
+      client: mock.client,
+      store,
+      pgPort: 0,
+      uiPort: 0,
+      reaperIntervalMs: 60_000,
+    });
+    proxies.push(proxy);
+
+    const encodeParse = (stmt: string, sql: string) =>
+      encodePgFrame("P", Buffer.concat([Buffer.from(stmt + "\0" + sql + "\0", "utf8"), Buffer.from([0, 0])]));
+    const encodeBind = (stmt: string) =>
+      encodePgFrame("B", Buffer.concat([Buffer.from("\0" + stmt + "\0", "utf8"), Buffer.from([0, 0, 0, 0, 0, 0])]));
+    const encodeExecute = () => encodePgFrame("E", Buffer.concat([Buffer.from([0]), Buffer.from([0, 0, 0, 0])]));
+    const encodeSync = () => encodePgFrame("S", Buffer.alloc(0));
+
+    const { client: pg, tlsSock } = await openTlsPgClient(proxy.pgPort);
+    try {
+      expect((await pg.startupAndAuth({ user: "postgres", database: "main" }, "vxpg")).ok).toBe(true);
+
+      // Pipeline [Parse1, Bind1, Execute1, Sync1] IMMEDIATELY followed by [Parse2, Bind2] (no Sync2 yet!)
+      // Regression test for hasUnsyncedExtended: Z1 arriving MUST NOT unpin the backend before Execute2+Sync2!
+      tlsSock.write(
+        Buffer.concat([
+          encodeParse("pipe1", "SELECT 111"),
+          encodeBind("pipe1"),
+          encodeExecute(),
+          encodeSync(),
+          encodeParse("pipe2", "SELECT 222"),
+          encodeBind("pipe2"),
+        ]),
+      );
+
+      // Drain until first ReadyForQuery ('Z') from Sync1
+      const batch1: PgFrame[] = [];
+      while (true) {
+        const f = await pg.nextFrame();
+        expect(f).not.toBeNull();
+        batch1.push(f!);
+        if (f!.type === "Z") break;
+      }
+      expect(decodeFirstDataRow(batch1)).toBe("mch_main@worker-0:exec:SELECT 111");
+
+      // Backend MUST STILL be pinned (activeTransactions === 1, idleBackends === 0) while Parse2/Bind2 await Execute2+Sync2!
+      expect(proxy.getMetrics().activeTransactions.main).toBe(1);
+      expect(proxy.getMetrics().idleBackends).toBe(0);
+
+      // Now finish the second pipelined turn with Execute2 + Sync2
+      tlsSock.write(Buffer.concat([encodeExecute(), encodeSync()]));
+      const batch2: PgFrame[] = [];
+      while (true) {
+        const f = await pg.nextFrame();
+        expect(f).not.toBeNull();
+        batch2.push(f!);
+        if (f!.type === "Z") break;
+      }
+      expect(batch2.some((f) => f.type === "E")).toBe(false);
+      expect(decodeFirstDataRow(batch2)).toBe("mch_main@worker-0:exec:SELECT 222");
+      expect(proxy.getMetrics().activeTransactions.main).toBeUndefined();
+      expect(proxy.getMetrics().idleBackends).toBe(1);
+    } finally {
+      pg.close();
+    }
+  });
+
+  it("auto-pins sessions on CREATE TEMP / LISTEN / advisory locks while preserving CancelRequest and unpins on DISCARD ALL", async () => {
+    const store = setupStore();
+    const now = new Date().toISOString();
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: "pnt_tpl",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0.15,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+
+    const mock = makeMockClient({ mch_main: "running" });
+    const proxy = await startProxy({
+      client: mock.client,
+      store,
+      pgPort: 0,
+      uiPort: 0,
+      reaperIntervalMs: 50,
+    });
+    proxies.push(proxy);
+
+    const { client: pg } = await openTlsPgClient(proxy.pgPort);
+    try {
+      expect((await pg.startupAndAuth({ user: "postgres", database: "main" }, "vxpg")).ok).toBe(true);
+
+      // Session creates a TEMP TABLE -> proxy MUST auto-pin this session without global --passthrough
+      await pg.query("CREATE TEMP TABLE scratch_ids (id int)");
+      expect(proxy.getMetrics().pinnedSessions).toBe(1);
+      expect(proxy.getMetrics().totalAutoPinnedSessions).toBe(1);
+      expect(proxy.getMetrics().activeTransactions.main).toBe(1);
+
+      // Auto-hibernate reaper MUST NOT hibernate while this session holds a TEMP TABLE!
+      await new Promise((r) => setTimeout(r, 260));
+      expect(mock.getHibernateCalls()).toBe(0);
+
+      // CancelRequest STILL works for an auto-pinned session!
+      const cancelSock = await openTcp(proxy.pgPort);
+      cancelSock.write(encodeCancelRequest(pg.backendPid, pg.backendSecret));
+      await new Promise<void>((r) => cancelSock.once("close", () => r()));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(mock.receivedCancels).toHaveLength(1);
+
+      // DISCARD ALL releases the session pin so the backend returns to pool & branch can auto-hibernate!
+      await pg.query("DISCARD ALL");
+      expect(proxy.getMetrics().pinnedSessions).toBe(0);
+      expect(proxy.getMetrics().activeTransactions.main).toBeUndefined();
+
+      await new Promise((r) => setTimeout(r, 260));
+      expect(mock.getHibernateCalls()).toBe(1);
+    } finally {
+      pg.close();
+    }
+  });
+
+  it("defers auto-hibernate when kernel eBPF TCX reports active port-5432 traffic (idleSeconds < autoHibernateSec)", async () => {
+    const store = setupStore();
+    const now = new Date().toISOString();
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: "pnt_tpl",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0.15,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: new Date(Date.now() - 5000).toISOString(),
+      password: "vxpg",
+      guestServiceEnabled: true,
+    });
+
+    let simulatedKernelIdleSec = 0.02; // Active direct/replication PG traffic on TAP
+    const mock = makeMockClient({ mch_main: "running" });
+    const proxy = await startProxy({
+      client: mock.client,
+      store,
+      pgPort: 0,
+      uiPort: 0,
+      reaperIntervalMs: 50,
+      ebpfIdleLookup: async () => simulatedKernelIdleSec,
+    });
+    proxies.push(proxy);
+
+    // Wait > autoHibernateSec while kernel eBPF reports 0.02s idle -> MUST NOT hibernate!
+    await new Promise((r) => setTimeout(r, 260));
+    expect(mock.getHibernateCalls()).toBe(0);
+    expect(proxy.getMetrics().totalReaperDeferralsFromEbpf).toBeGreaterThanOrEqual(1);
+
+    // Once kernel eBPF reports idle >= autoHibernateSec, reaper hibernates cleanly!
+    simulatedKernelIdleSec = 10.0;
+    await new Promise((r) => setTimeout(r, 320));
+    expect(mock.getHibernateCalls()).toBe(1);
+  });
 });

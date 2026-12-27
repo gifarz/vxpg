@@ -45,9 +45,14 @@ async function main(): Promise<void> {
     disk: wrapNs(client.disk),
     image: wrapNs(client.image),
     point: wrapNs(client.point),
+    network: wrapNs(client.network),
+    secret: wrapNs(client.secret),
   } as typeof client;
 
-  await forkBranch(gatedClient, store, parentBranch, childBranch, { autoHibernateSec: 0 });
+  await forkBranch(gatedClient, store, parentBranch, childBranch, {
+    autoHibernateSec: 0,
+    rotatePassword: crashAtStep === "rotating-secret",
+  });
   if (hitCrash) {
     await new Promise(() => {});
   }

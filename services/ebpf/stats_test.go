@@ -11,12 +11,23 @@ import (
 
 func TestAggregatePerCPUAndBuildSnapshot(t *testing.T) {
 	perCPU := []TapStats{
-		{PgRxBytes: 1200, PgTxBytes: 800, PgPackets: 10, PgTcpRstCount: 0, AllTcpPackets: 14, LastPgNs: 5_000_000_000},
-		{PgRxBytes: 3400, PgTxBytes: 2200, PgPackets: 25, PgTcpRstCount: 0, AllTcpPackets: 30, LastPgNs: 9_500_000_000},
+		{
+			PgRxBytes: 1200, PgTxBytes: 800, PgPackets: 10, PgTcpRstCount: 0,
+			AllTcpPackets: 14, Ipv6TcpPackets: 2, PolicyDroppedPackets: 1, PolicyDroppedBytes: 74,
+			LastPgNs: 5_000_000_000,
+		},
+		{
+			PgRxBytes: 3400, PgTxBytes: 2200, PgPackets: 25, PgTcpRstCount: 0,
+			AllTcpPackets: 30, Ipv6TcpPackets: 5, PolicyDroppedPackets: 2, PolicyDroppedBytes: 148,
+			LastPgNs: 9_500_000_000,
+		},
 	}
 	agg := AggregatePerCPU(perCPU)
 	if agg.PgRxBytes != 4600 || agg.PgTxBytes != 3000 || agg.PgPackets != 35 || agg.PgTcpRstCount != 0 {
 		t.Fatalf("unexpected aggregate: %+v", agg)
+	}
+	if agg.Ipv6TcpPackets != 7 || agg.PolicyDroppedPackets != 3 || agg.PolicyDroppedBytes != 222 {
+		t.Fatalf("unexpected ipv6/policy aggregate: %+v", agg)
 	}
 	if agg.LastPgNs != 9_500_000_000 {
 		t.Fatalf("expected max LastPgNs=9500000000, got %d", agg.LastPgNs)
@@ -24,28 +35,79 @@ func TestAggregatePerCPUAndBuildSnapshot(t *testing.T) {
 
 	snap := BuildSnapshot("/sys/fs/bpf/vxpg_tap_stats", 12_000_000_000, []IfaceTapSnapshot{
 		{
-			IfIndex:       7,
-			IfName:        "virtax-tap0",
-			PgRxBytes:     agg.PgRxBytes,
-			PgTxBytes:     agg.PgTxBytes,
-			PgPackets:     agg.PgPackets,
-			PgTcpRstCount: agg.PgTcpRstCount,
-			AllTcpPackets: agg.AllTcpPackets,
-			LastPgNs:      agg.LastPgNs,
+			IfIndex:              7,
+			IfName:               "virtax-tap0",
+			VmmPID:               4123,
+			MachineID:            "mch_abc999",
+			PolicyMode:           "pg-only",
+			PgRxBytes:            agg.PgRxBytes,
+			PgTxBytes:            agg.PgTxBytes,
+			PgPackets:            agg.PgPackets,
+			PgTcpRstCount:        agg.PgTcpRstCount,
+			AllTcpPackets:        agg.AllTcpPackets,
+			Ipv6TcpPackets:       agg.Ipv6TcpPackets,
+			PolicyDroppedPackets: agg.PolicyDroppedPackets,
+			PolicyDroppedBytes:   agg.PolicyDroppedBytes,
+			LastPgNs:             agg.LastPgNs,
 		},
 	})
-	if !snap.Attached || snap.ProbeKind != "tcx-ebpf" || snap.AttachedIfaces != 1 || snap.TotalPgTcpRst != 0 {
+	if !snap.Attached || snap.ProbeKind != "tcx-ebpf" || snap.AttachedIfaces != 1 || snap.ActivePolicyIfaces != 1 || snap.TotalPgTcpRst != 0 {
 		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	if snap.TotalIpv6TcpPackets != 7 || snap.TotalPolicyDroppedPackets != 3 || snap.TotalPolicyDroppedBytes != 222 {
+		t.Fatalf("unexpected policy/ipv6 snapshot totals: %+v", snap)
 	}
 	if snap.Interfaces[0].IdleSeconds == nil || *snap.Interfaces[0].IdleSeconds != 2.5 {
 		t.Fatalf("expected IdleSeconds=2.5, got %v", snap.Interfaces[0].IdleSeconds)
 	}
 
-	// Verify retired TAP counters accumulate with active interfaces
-	retired := TapStats{PgRxBytes: 1000, PgTxBytes: 500, PgPackets: 8, PgTcpRstCount: 0, AllTcpPackets: 20}
+	retired := TapStats{PgRxBytes: 1000, PgTxBytes: 500, PgPackets: 8, PgTcpRstCount: 0, AllTcpPackets: 20, PolicyDroppedPackets: 4}
 	cum := BuildSnapshotWithRetired("/sys/fs/bpf/vxpg_tap_stats", 12_000_000_000, snap.Interfaces, retired, 12)
-	if cum.TotalIfacesSeen != 12 || cum.TotalPgPackets != 43 || cum.TotalPgRxBytes != 5600 || cum.TotalPgTcpRst != 0 {
+	if cum.TotalIfacesSeen != 12 || cum.TotalPgPackets != 43 || cum.TotalPgRxBytes != 5600 || cum.TotalPolicyDroppedPackets != 7 {
 		t.Fatalf("unexpected retired-merged snapshot: %+v", cum)
+	}
+}
+
+func TestVirtaxControlABIStructSizesAndIoctlCodes(t *testing.T) {
+	// Exact assertions matching boxd-sh/virtax worker/kernel/src/lib.rs ABI v2 tests.
+	if sizeOfVirtaxHeldABI != 40 {
+		t.Fatalf("virtaxHeldABI size = %d, want 40", sizeOfVirtaxHeldABI)
+	}
+	if sizeOfVirtaxListedABI != 224 {
+		t.Fatalf("virtaxListedABI size = %d, want 224", sizeOfVirtaxListedABI)
+	}
+	if sizeOfVirtaxRegionsABI != 40 {
+		t.Fatalf("virtaxRegionsABI size = %d, want 40", sizeOfVirtaxRegionsABI)
+	}
+	if sizeOfVirtaxPagesABI != 16 {
+		t.Fatalf("virtaxPagesABI size = %d, want 16", sizeOfVirtaxPagesABI)
+	}
+	if sizeOfVirtaxHoldsABI != 96 {
+		t.Fatalf("virtaxHoldsABI size = %d, want 96", sizeOfVirtaxHoldsABI)
+	}
+	if ioctlVirtaxHeld != 0xc028780c {
+		t.Fatalf("ioctlVirtaxHeld = %#x, want 0xc028780c", ioctlVirtaxHeld)
+	}
+	if ioctlVirtaxRegions != 0xc0287810 {
+		t.Fatalf("ioctlVirtaxRegions = %#x, want 0xc0287810", ioctlVirtaxRegions)
+	}
+	if ioctlVirtaxHolds != 0xc0607808 {
+		t.Fatalf("ioctlVirtaxHolds = %#x, want 0xc0607808", ioctlVirtaxHolds)
+	}
+}
+
+func TestDiscoverTapAttributionFromSyntheticProc(t *testing.T) {
+	proc := t.TempDir()
+	p := filepath.Join(proc, "5150")
+	_ = os.MkdirAll(filepath.Join(p, "fdinfo"), 0o755)
+	_ = os.WriteFile(filepath.Join(p, "comm"), []byte("virtax-vmm\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(p, "cmdline"), []byte("virtax-vmm\x00--machine\x00mch_attr42\x00"), 0o644)
+	_ = os.WriteFile(filepath.Join(p, "fdinfo", "11"), []byte("pos:\t0\nflags:\t02000002\niff:\tvirtax-x7a\n"), 0o644)
+
+	attr := DiscoverTapAttribution(proc)
+	got, ok := attr["virtax-x7a"]
+	if !ok || got.VmmPID != 5150 || got.MachineID != "mch_attr42" {
+		t.Fatalf("unexpected tap attribution: %+v", attr)
 	}
 }
 
@@ -54,7 +116,6 @@ func TestDiscoverCandidateTapInterfaces(t *testing.T) {
 	for _, d := range []string{"lo", "ens3", "docker0", "br-123", "vx-abc1", "tap99", "customtap0"} {
 		_ = os.MkdirAll(filepath.Join(root, d), 0o755)
 	}
-	// Mark customtap0 with tun_flags to prove sysfs TAP discovery works regardless of name prefix.
 	_ = os.WriteFile(filepath.Join(root, "customtap0", "tun_flags"), []byte("0x1002\n"), 0o644)
 
 	got := DiscoverCandidateTapInterfaces(root, []string{"virtax", "vx", "tap"}, nil)
@@ -72,7 +133,7 @@ func TestDiscoverCandidateTapInterfaces(t *testing.T) {
 func TestWriteSnapshotAtomicRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "stats.json")
 	in := BuildSnapshot("/sys/fs/bpf/vxpg_tap_stats", 1000, []IfaceTapSnapshot{
-		{IfIndex: 4, IfName: "tap0", PgPackets: 42, PgRxBytes: 4096},
+		{IfIndex: 4, IfName: "tap0", MachineID: "mch_1", PolicyMode: "pg-only", PgPackets: 42, PgRxBytes: 4096, PolicyDroppedPackets: 2},
 	})
 	if err := WriteSnapshotAtomic(path, in); err != nil {
 		t.Fatalf("WriteSnapshotAtomic: %v", err)
@@ -85,7 +146,7 @@ func TestWriteSnapshotAtomicRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if !out.Attached || out.TotalPgPackets != 42 || out.TotalPgRxBytes != 4096 {
+	if !out.Attached || out.TotalPgPackets != 42 || out.TotalPolicyDroppedPackets != 2 {
 		t.Fatalf("round-trip mismatch: %+v", out)
 	}
 }
@@ -102,7 +163,11 @@ func TestCompiledBpfObjectSpecWhenPresent(t *testing.T) {
 		t.Fatalf("expected vxpg_tcx_ingress and vxpg_tcx_egress programs, got %v", spec.Programs)
 	}
 	m := spec.Maps["tap_stats"]
-	if m == nil || m.Type != ebpf.PerCPUHash || m.KeySize != 4 || m.ValueSize != 72 {
+	if m == nil || m.Type != ebpf.PerCPUHash || m.KeySize != 4 || m.ValueSize != 96 {
 		t.Fatalf("unexpected tap_stats map spec: %+v", m)
+	}
+	pm := spec.Maps["tap_policy"]
+	if pm == nil || pm.Type != ebpf.Hash || pm.KeySize != 4 || pm.ValueSize != 16 {
+		t.Fatalf("unexpected tap_policy map spec: %+v", pm)
 	}
 }

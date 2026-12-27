@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   live-kvm-proof:
-    name: Live VirtaX 0.1.21 KVM Proof (Exp A-K, M + eBPF TCX)
+    name: Live VirtaX L1 KVM Proof (Exp A-K, M v2 + eBPF TCX_DROP + /dev/virtax-control + Compaction)
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -38,7 +38,7 @@ jobs:
           cache-dependency-path: |
             services/ebpf/go.sum
 
-      - name: Build vxpg control plane and CO-RE eBPF TCX probe
+      - name: Build vxpg control plane and CO-RE eBPF TCX + /dev/virtax-control probe
         run: |
           npm ci
           npm run build
@@ -54,21 +54,24 @@ jobs:
           chmod +x scripts/ci-bootstrap-virtax.sh
           ./scripts/ci-bootstrap-virtax.sh "$IMAGE_TAG" "$HOME/virtax-ci"
 
-      - name: Start CO-RE eBPF TCX probe on live VirtaX worker TAPs
+      - name: Start CO-RE eBPF TCX + /dev/virtax-control probe on live VirtaX worker
         run: |
           sudo ./services/ebpf/vxpg-tap-probe \
             --bpf-obj "$PWD/services/ebpf/vxpg_tap.bpf.o" \
             --listen 127.0.0.1:9464 \
             --pin /sys/fs/bpf/vxpg_tap_stats \
             --stats-file /run/vxpg-tap-stats.json \
+            --virtax-control-file /run/vxpg-virtax-control.json \
             >/tmp/vxpg-tap-probe.log 2>&1 &
           sleep 1
           curl -fsS http://127.0.0.1:9464/health
           echo ""
+          curl -fsS http://127.0.0.1:9464/virtax-control
+          echo ""
           curl -fsS http://127.0.0.1:9464/tap-stats
           echo ""
 
-      - name: Run live vxpg doctor and live KVM proof suite (Exp A-K + Exp M + eBPF TCX)
+      - name: Run live vxpg doctor, L1 bench, and full KVM proof suite (Exp A-K + Exp M v2 n=5)
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
         run: |
@@ -76,7 +79,7 @@ jobs:
           source "$HOME/virtax-ci/env.sh"
           set +a
           export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
-          export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 KVM ($(uname -r), $(nproc) vCPU, $(free -g | awk '/Mem:/{print $2}') GiB RAM)"
+          export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 L1 KVM ($(uname -r), $(nproc) vCPU, $(free -g | awk '/Mem:/{print $2}') GiB RAM)"
           REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
 
           node dist/cli.js init --force --memory 384
@@ -90,16 +93,19 @@ jobs:
             --trials 2 \
             --cache-pairs 2 \
             --density-count 4 \
+            --ext-trials 5 \
             --memory 512 \
             --shared-buffers 128MB \
             --pg-cow-image "ghcr.io/${REPO_LC}/pg17:${IMAGE_TAG}" \
             --worker-mem-cmd "cat /proc/meminfo" \
             --out /tmp/ci-live-proof.json | tee /tmp/ci-live-proof.log
 
+          echo "=== Live /dev/virtax-control ABI v2 snapshot ==="
+          curl -fsS http://127.0.0.1:9464/virtax-control | jq .
           echo "=== Live eBPF TCX tap stats after full proof ==="
           curl -fsS http://127.0.0.1:9464/tap-stats | jq .
 
-          echo "## Live VirtaX KVM Proof & Benchmark Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Live VirtaX L1 KVM Proof & Benchmark Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Runner:** \`${VXPG_ENVIRONMENT}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Images Tag:** \`${IMAGE_TAG}\`" >> "$GITHUB_STEP_SUMMARY"
@@ -108,7 +114,7 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           awk '/^### Workload Proof Summary/,0' /tmp/ci-live-proof.log >> "$GITHUB_STEP_SUMMARY" || true
 
-      - name: Upload live KVM proof receipts
+      - name: Upload live L1 KVM proof receipts
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -119,4 +125,79 @@ jobs:
             /tmp/ci-live-proof.json
             /tmp/ci-live-proof.log
             /tmp/vxpg-tap-probe.log
+          if-no-files-found: ignore
+
+  live-2worker-exp-l:
+    name: Live 2-Worker NVMe-oF TCP Proof (Exp L: 5x Move + 3x Failover under 8 Active TLS Writers)
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: |
+            services/ebpf/go.sum
+
+      - name: Build vxpg control plane and eBPF + /dev/virtax-control worker probe
+        run: |
+          npm ci
+          npm run build
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
+          make -C services/ebpf all
+
+      - name: Bootstrap nested 2-worker NVMe-oF TCP VirtaX cluster
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
+        run: |
+          chmod +x scripts/ci-bootstrap-2worker-nvmeof.sh
+          ./scripts/ci-bootstrap-2worker-nvmeof.sh \
+            "$IMAGE_TAG" \
+            "$HOME/virtax-2w-ci" \
+            "$PWD/services/ebpf/vxpg-tap-probe" \
+            "$PWD/services/ebpf/vxpg_tap.bpf.o"
+
+      - name: Run active-load 2-worker Exp L (5x machine.move + 3x failover, 8 active TLS Extended Query writers)
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
+        run: |
+          set -a
+          source "$HOME/virtax-2w-ci/env.sh"
+          set +a
+          export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
+          export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 2-Worker Nested KVM NVMe-oF TCP (2x 2vCPU/6GiB)"
+
+          node dist/cli.js init --force --memory 384
+          node dist/cli.js doctor
+          node dist/cli.js prove \
+            --only-exp-l \
+            --clients 8 \
+            --moves 5 \
+            --failovers 3 \
+            --out /tmp/ci-2worker-exp-l.json | tee /tmp/ci-2worker-exp-l.log
+
+          echo "## Live 2-Worker NVMe-oF TCP Exp L Stress Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/ci-2worker-exp-l.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload 2-worker Exp L receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-virtax-2worker-exp-l-${{ github.run_id }}
+          path: |
+            /tmp/ci-2worker-exp-l.json
+            /tmp/ci-2worker-exp-l.log
           if-no-files-found: ignore

@@ -12,34 +12,81 @@ import (
 )
 
 type ebpfTapIface struct {
-	IfIndex        uint32   `json:"ifindex"`
-	IfName         string   `json:"ifname"`
-	PgRxBytes      uint64   `json:"pgRxBytes"`
-	PgTxBytes      uint64   `json:"pgTxBytes"`
-	PgPackets      uint64   `json:"pgPackets"`
-	PgTcpRstCount  uint64   `json:"pgTcpRstCount"`
-	AllTcpRxBytes  uint64   `json:"allTcpRxBytes"`
-	AllTcpTxBytes  uint64   `json:"allTcpTxBytes"`
-	AllTcpPackets  uint64   `json:"allTcpPackets"`
-	AllTcpRstCount uint64   `json:"allTcpRstCount"`
-	LastPgNs       uint64   `json:"lastPgNs,omitempty"`
-	IdleSeconds    *float64 `json:"idleSeconds,omitempty"`
+	IfIndex              uint32   `json:"ifindex"`
+	IfName               string   `json:"ifname"`
+	VmmPID               int      `json:"vmmPid,omitempty"`
+	MachineID            string   `json:"machineId,omitempty"`
+	BranchName           string   `json:"branchName,omitempty"`
+	PolicyMode           string   `json:"policyMode,omitempty"`
+	PgRxBytes            uint64   `json:"pgRxBytes"`
+	PgTxBytes            uint64   `json:"pgTxBytes"`
+	PgPackets            uint64   `json:"pgPackets"`
+	PgTcpRstCount        uint64   `json:"pgTcpRstCount"`
+	AllTcpRxBytes        uint64   `json:"allTcpRxBytes"`
+	AllTcpTxBytes        uint64   `json:"allTcpTxBytes"`
+	AllTcpPackets        uint64   `json:"allTcpPackets"`
+	AllTcpRstCount       uint64   `json:"allTcpRstCount"`
+	Ipv6TcpPackets       uint64   `json:"ipv6TcpPackets,omitempty"`
+	PolicyDroppedPackets uint64   `json:"policyDroppedPackets"`
+	PolicyDroppedBytes   uint64   `json:"policyDroppedBytes"`
+	LastPgNs             uint64   `json:"lastPgNs,omitempty"`
+	IdleSeconds          *float64 `json:"idleSeconds,omitempty"`
 }
 
 type ebpfTapTelemetry struct {
-	Attached        bool           `json:"attached"`
-	ProbeKind       string         `json:"probeKind,omitempty"`
-	Timestamp       string         `json:"timestamp,omitempty"`
-	PinnedMapPath   string         `json:"pinnedMapPath,omitempty"`
-	AttachedIfaces  int            `json:"attachedIfaces"`
-	TotalIfacesSeen int            `json:"totalIfacesSeen,omitempty"`
-	TotalPgRxBytes  uint64         `json:"totalPgRxBytes"`
-	TotalPgTxBytes  uint64         `json:"totalPgTxBytes"`
-	TotalPgPackets  uint64         `json:"totalPgPackets"`
-	TotalPgTcpRst   uint64         `json:"totalPgTcpRst"`
-	TotalTcpPkts    uint64         `json:"totalAllTcpPackets"`
-	TotalAllTcpRst  uint64         `json:"totalAllTcpRst"`
-	Interfaces      []ebpfTapIface `json:"interfaces,omitempty"`
+	Attached                  bool           `json:"attached"`
+	ProbeKind                 string         `json:"probeKind,omitempty"`
+	Timestamp                 string         `json:"timestamp,omitempty"`
+	PinnedMapPath             string         `json:"pinnedMapPath,omitempty"`
+	AttachedIfaces            int            `json:"attachedIfaces"`
+	TotalIfacesSeen           int            `json:"totalIfacesSeen,omitempty"`
+	ActivePolicyIfaces        int            `json:"activePolicyIfaces,omitempty"`
+	TotalPgRxBytes            uint64         `json:"totalPgRxBytes"`
+	TotalPgTxBytes            uint64         `json:"totalPgTxBytes"`
+	TotalPgPackets            uint64         `json:"totalPgPackets"`
+	TotalPgTcpRst             uint64         `json:"totalPgTcpRst"`
+	TotalTcpPkts              uint64         `json:"totalAllTcpPackets"`
+	TotalAllTcpRst            uint64         `json:"totalAllTcpRst"`
+	TotalIpv6TcpPackets       uint64         `json:"totalIpv6TcpPackets,omitempty"`
+	TotalPolicyDroppedPackets uint64         `json:"totalPolicyDroppedPackets"`
+	TotalPolicyDroppedBytes   uint64         `json:"totalPolicyDroppedBytes"`
+	Interfaces                []ebpfTapIface `json:"interfaces,omitempty"`
+}
+
+type virtaxKernelHeld struct {
+	InMemoryBytes uint64 `json:"inMemoryBytes"`
+	PutAwayBytes  uint64 `json:"putAwayBytes"`
+	RoomBytes     uint64 `json:"roomBytes"`
+	Layers        uint64 `json:"layers"`
+	Regions       uint64 `json:"regions"`
+}
+
+type virtaxKernelRegion struct {
+	Region           string `json:"region"`
+	OwnLayer         string `json:"ownLayer"`
+	Memory           string `json:"memory,omitempty"`
+	SizeBytes        uint64 `json:"sizeBytes"`
+	HeldBytes        uint64 `json:"heldBytes"`
+	AwayBytes        uint64 `json:"awayBytes"`
+	Taken            bool   `json:"taken"`
+	Mapped           bool   `json:"mapped"`
+	OwnLayerPageRuns uint64 `json:"ownLayerPageRuns,omitempty"`
+	OwnLayerPages    uint64 `json:"ownLayerPages,omitempty"`
+}
+
+type virtaxControlTelemetry struct {
+	Available         bool                 `json:"available"`
+	Device            string               `json:"device,omitempty"`
+	ABIVersion        uint32               `json:"abiVersion,omitempty"`
+	MostLayers        int                  `json:"mostLayers"`
+	Timestamp         string               `json:"timestamp,omitempty"`
+	Held              *virtaxKernelHeld    `json:"held,omitempty"`
+	RegionCount       int                  `json:"regionCount"`
+	TotalVirtualBytes uint64               `json:"totalVirtualBytes"`
+	TotalOwnHeldBytes uint64               `json:"totalOwnHeldBytes"`
+	DedupRatio        float64              `json:"dedupRatio,omitempty"`
+	Regions           []virtaxKernelRegion `json:"regions,omitempty"`
+	Error             string               `json:"error,omitempty"`
 }
 
 type vmmCowStat struct {
@@ -60,19 +107,20 @@ type vmmCowStat struct {
 }
 
 type workerCowTelemetry struct {
-	Timestamp      string       `json:"timestamp"`
-	ProcRoot       string       `json:"procRoot"`
-	MemTotalKB     uint64       `json:"memTotalKb"`
-	MemAvailableKB uint64       `json:"memAvailableKb"`
-	MemUsedKB      uint64       `json:"memUsedKb"`
-	HostPgfault    uint64       `json:"hostPgfault"`
-	HostPgmajfault uint64       `json:"hostPgmajfault"`
-	VmmCount       int          `json:"vmmCount"`
-	TotalMinflt    uint64            `json:"totalMinflt"`
-	TotalMajflt    uint64            `json:"totalMajflt"`
-	TotalVmmRssKB  uint64            `json:"totalVmmRssKb"`
-	Vmms           []vmmCowStat      `json:"vmms"`
-	EbpfTap        *ebpfTapTelemetry `json:"ebpfTap,omitempty"`
+	Timestamp      string                  `json:"timestamp"`
+	ProcRoot       string                  `json:"procRoot"`
+	MemTotalKB     uint64                  `json:"memTotalKb"`
+	MemAvailableKB uint64                  `json:"memAvailableKb"`
+	MemUsedKB      uint64                  `json:"memUsedKb"`
+	HostPgfault    uint64                  `json:"hostPgfault"`
+	HostPgmajfault uint64                  `json:"hostPgmajfault"`
+	VmmCount       int                     `json:"vmmCount"`
+	TotalMinflt    uint64                  `json:"totalMinflt"`
+	TotalMajflt    uint64                  `json:"totalMajflt"`
+	TotalVmmRssKB  uint64                  `json:"totalVmmRssKb"`
+	Vmms           []vmmCowStat            `json:"vmms"`
+	EbpfTap        *ebpfTapTelemetry       `json:"ebpfTap,omitempty"`
+	VirtaxControl  *virtaxControlTelemetry `json:"virtaxControl,omitempty"`
 }
 
 func collectEbpfTapTelemetry(probeURL, statsFile string) *ebpfTapTelemetry {
@@ -98,9 +146,55 @@ func collectEbpfTapTelemetry(probeURL, statsFile string) *ebpfTapTelemetry {
 	return &ebpfTapTelemetry{Attached: false}
 }
 
+func collectVirtaxControlTelemetry(ctrlURL, ctrlFile string) *virtaxControlTelemetry {
+	if ctrlURL != "" {
+		client := &http.Client{Timeout: 300 * time.Millisecond}
+		if resp, err := client.Get(ctrlURL); err == nil {
+			var snap virtaxControlTelemetry
+			decErr := json.NewDecoder(resp.Body).Decode(&snap)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && decErr == nil && snap.Available {
+				return &snap
+			}
+		}
+	}
+	if ctrlFile != "" {
+		if raw, err := os.ReadFile(ctrlFile); err == nil && len(raw) > 0 {
+			var snap virtaxControlTelemetry
+			if json.Unmarshal(raw, &snap) == nil && snap.Available {
+				return &snap
+			}
+		}
+	}
+	return &virtaxControlTelemetry{Available: false, Device: "/dev/virtax-control", MostLayers: 64}
+}
+
+func enrichTapWithBranches(tap *ebpfTapTelemetry, seen map[string]string) {
+	if tap == nil || len(seen) == 0 {
+		return
+	}
+	for i := range tap.Interfaces {
+		mid := tap.Interfaces[i].MachineID
+		if mid == "" {
+			continue
+		}
+		if name, ok := seen[mid]; ok && name != "" {
+			tap.Interfaces[i].BranchName = strings.TrimPrefix(name, "vxpg-")
+		}
+	}
+}
+
 func collectCowTelemetryWithTap(procRoot, probeURL, statsFile string) workerCowTelemetry {
 	tel := collectCowTelemetry(procRoot)
 	tel.EbpfTap = collectEbpfTapTelemetry(probeURL, statsFile)
+	return tel
+}
+
+func collectFullCowTelemetry(procRoot, probeURL, statsFile, ctrlURL, ctrlFile string, seen map[string]string) workerCowTelemetry {
+	tel := collectCowTelemetry(procRoot)
+	tel.EbpfTap = collectEbpfTapTelemetry(probeURL, statsFile)
+	enrichTapWithBranches(tel.EbpfTap, seen)
+	tel.VirtaxControl = collectVirtaxControlTelemetry(ctrlURL, ctrlFile)
 	return tel
 }
 

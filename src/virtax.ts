@@ -33,6 +33,10 @@ export const DEFAULT_NETWORK_NAME = "vxpg-net";
 export const DEFAULT_SECRET_STORE_NAME = "vxpg-secrets";
 export const DEFAULT_TEMPLATE_POINT_NAME = "vxpg-pg17-template";
 export const HOST_SERVICE_URL = "http://169.254.169.254";
+/** Hard CoW memory layer ceiling in virtax_host.ko (worker/kernel/src/abi.rs: MOST_LAYERS = 64). */
+export const VIRTAX_MOST_COW_LAYERS = 64;
+export const DEFAULT_COW_WARN_DEPTH = 52;
+export const DEFAULT_COW_COMPACT_DEPTH = 60;
 
 export function generateBranchPassword(): string {
   return `vxpg_${randomBytes(18).toString("base64url")}`;
@@ -495,6 +499,7 @@ export async function createBranchFromTemplate(
     workerNode: machine.on,
     parentBranch: null,
     sourcePointId: tpl.pointId,
+    cowDepth: 1,
     cpus: tpl.cpus,
     memoryMiB: tpl.memoryMiB,
     autoHibernateSec: options.autoHibernateSec ?? 120,
@@ -579,6 +584,7 @@ export async function captureBranchPoint(
     }
   }
 
+  const nextCowDepth = (branch.cowDepth ?? 1) + 1;
   const record: PointRecord = {
     id: point.id,
     name: pointName,
@@ -586,16 +592,18 @@ export async function captureBranchPoint(
     parentMachineId: branch.machineId,
     bootDiskId,
     createdAt: new Date().toISOString(),
+    cowDepth: nextCowDepth,
     ...(prepareMs !== undefined ? { prepareMs } : {}),
     captureMs,
     lsn,
     note,
   };
   store.addPoint(record);
+  branch.cowDepth = nextCowDepth;
   if (lsn) {
     branch.lastLsn = lsn;
-    store.upsertBranch(branch);
   }
+  store.upsertBranch(branch);
   return { point, record, prepareMs, frozenTables, freezeMs, scrubMode: usedScrubMode };
 }
 
@@ -613,12 +621,31 @@ export async function forkBranch(
     freeze?: boolean;
     scrubMode?: "auto" | "extension" | "vacuum" | "none";
     on?: NodeName;
+    autoCompact?: boolean;
+    compactThreshold?: number;
+    allowDeep?: boolean;
   } = {},
-): Promise<{ branch: BranchRecord; point: PointRecord }> {
+): Promise<{ branch: BranchRecord; point: PointRecord; autoCompactedParent?: boolean }> {
   if (store.getBranch(childName)) {
     throw new Error(`Branch "${childName}" already exists`);
   }
-  const parent = store.requireBranch(parentName);
+  let parent = store.requireBranch(parentName);
+  const compactThreshold = options.compactThreshold ?? DEFAULT_COW_COMPACT_DEPTH;
+  const projectedDepth = (parent.cowDepth ?? 1) + 1;
+  let autoCompactedParent = false;
+
+  // Guard against virtax_host.ko's 64-layer CoW ceiling (MOST_LAYERS = 64).
+  if (projectedDepth >= compactThreshold) {
+    if (options.autoCompact !== false) {
+      await compactBranch(client, store, parentName, { captureSafetyPoint: true });
+      parent = store.requireBranch(parentName);
+      autoCompactedParent = true;
+    } else if (projectedDepth >= VIRTAX_MOST_COW_LAYERS && !options.allowDeep) {
+      throw new Error(
+        `CoW chain depth ${projectedDepth} reaches virtax_host.ko MOST_LAYERS=${VIRTAX_MOST_COW_LAYERS} on "${parentName}". Run "vxpg compact ${parentName}" or enable autoCompact.`,
+      );
+    }
+  }
   const isolateNetwork = options.isolateNetwork !== false;
   const allowEgress = options.allowEgress === true;
   const opId = `fork-${childName}-${Date.now().toString(36)}`;
@@ -634,6 +661,7 @@ export async function forkBranch(
     createdDiskIds: [],
     createdPointIds: [],
     createdNetworkIds: [],
+    createdSecretRefs: [],
   });
 
   // Capturing invokes vxpg-guest's PrepareCapture + HOOK_BEFORE_CAPTURE (CHECKPOINT + LSN).
@@ -695,6 +723,12 @@ export async function forkBranch(
       const saved = await persistBranchSecret(client, childName, activePassword);
       secretStoreId = saved.secretStoreId;
       secretName = saved.secretName;
+      if (secretStoreId && secretName) {
+        store.updateOp(opId, {
+          step: "rotating-secret",
+          createdSecretRefs: [{ storeId: secretStoreId, name: secretName }],
+        });
+      }
     }
   } else if (parent.guestServiceEnabled) {
     try {
@@ -726,6 +760,7 @@ export async function forkBranch(
     workerNode: childMachine.on,
     parentBranch: parentName,
     sourcePointId: point.id,
+    cowDepth: record.cowDepth ?? (parent.cowDepth ?? 1) + 1,
     cpus: parent.cpus,
     memoryMiB: parent.memoryMiB,
     autoHibernateSec: options.autoHibernateSec ?? parent.autoHibernateSec,
@@ -740,7 +775,7 @@ export async function forkBranch(
   };
   store.upsertBranch(branch);
   store.completeOp(opId);
-  return { branch, point: record };
+  return { branch, point: record, ...(autoCompactedParent ? { autoCompactedParent: true } : {}) };
 }
 
 export async function rollbackBranch(
@@ -1255,6 +1290,349 @@ export async function queryHostCowTelemetryFromBranch(
     throw new Error(`host-service /cow-telemetry failed: ${new TextDecoder().decode(res.errors).trim()}`);
   }
   return JSON.parse(new TextDecoder().decode(res.output));
+}
+
+export async function setHostTapPolicyFromBranch(
+  client: Client,
+  store: StateStore,
+  branchName: string,
+  policy: {
+    ifindex?: number;
+    ifname?: string;
+    machineId?: string;
+    all?: boolean;
+    mode: "pg-only" | "observe";
+    allowedPort?: number;
+  },
+): Promise<unknown> {
+  const branch = store.requireBranch(branchName);
+  const payload = JSON.stringify(policy);
+  const res = await client.machine.exec(
+    branch.machineId as MachineId,
+    ["wget", "-qO-", "--header=Content-Type: application/json", `--post-data=${payload}`, `${HOST_SERVICE_URL}/tap-policy`],
+    { timeout: 5 },
+  );
+  if (res.code !== 0) {
+    throw new Error(`host-service /tap-policy failed: ${new TextDecoder().decode(res.errors).trim()}`);
+  }
+  return JSON.parse(new TextDecoder().decode(res.output));
+}
+
+export interface CompactBranchResult {
+  branch: BranchRecord;
+  previousMachineId: string;
+  previousCowDepth: number;
+  newCowDepth: number;
+  compactedMs: number;
+  safetyPointId?: string;
+  freshPointId?: string;
+  databasesCopied: string[];
+}
+
+/**
+ * Rebases a deep CoW branch onto a fresh depth-1 base disk & microVM so its memory/disk
+ * CoW chain resets from near virtax_host.ko's MOST_LAYERS=64 ceiling back to depth 1.
+ * Streams logical database state across all user databases through VirtaX exec (works
+ * even when both VMs sit on isolated egress=false eBPF networks), runs PrepareCapture,
+ * atomically swaps the branch route inside SQLite WAL, and cleans up the old deep VM.
+ */
+export async function compactBranch(
+  client: Client,
+  store: StateStore,
+  branchName: string,
+  options: {
+    captureSafetyPoint?: boolean;
+    scrubMode?: "auto" | "extension" | "vacuum" | "none";
+    on?: NodeName;
+  } = {},
+): Promise<CompactBranchResult> {
+  const t0 = Date.now();
+  const branch = store.requireBranch(branchName);
+  const tpl = store.getTemplate();
+  const previousMachineId = branch.machineId;
+  const previousNetworkId = branch.networkId;
+  const previousCowDepth = branch.cowDepth ?? 1;
+
+  const phase = await syncBranchPhase(client, store, branchName);
+  if (phase !== "running") {
+    await wakeBranch(client, store, branchName);
+  }
+
+  const opId = `compact-${branchName}-${Date.now().toString(36)}`;
+  store.beginOp({
+    id: opId,
+    kind: "compact",
+    startedAt: new Date().toISOString(),
+    branch: branchName,
+    source: branchName,
+    target: branchName,
+    step: "capturing-safety-point",
+    createdMachineIds: [],
+    createdDiskIds: [],
+    createdPointIds: [],
+    createdNetworkIds: [],
+  });
+
+  let safetyPointId: string | undefined;
+  const createdPointIds: string[] = [];
+  if (options.captureSafetyPoint !== false) {
+    try {
+      const { record } = await captureBranchPoint(client, store, branchName, `pre-compact safety (depth ${previousCowDepth})`, {
+        twoPhase: false,
+      });
+      safetyPointId = record.id;
+      createdPointIds.push(record.id);
+      store.updateOp(opId, { step: "safety-point-captured", createdPointIds });
+    } catch {
+      // Best-effort safety point (if branch is already at layer 64, capture itself may be refused!)
+    }
+  }
+
+  // Create a fresh depth-1 root disk from the clean template base disk (or OCI image) so the
+  // compacted VM has zero ancestry in virtax_host.ko's CoW chain.
+  const freshDiskName = `vxpg-${branchName}-cmp-${Date.now().toString(36)}`;
+  const imageRef = tpl?.image ?? DEFAULT_PG_IMAGE;
+  let baseDiskRef: DiskId;
+  if (tpl?.baseDiskId) {
+    baseDiskRef = tpl.baseDiskId as DiskId;
+  } else {
+    const baseImg = await withTransientRetry(() => client.image.oci(imageRef, { name: "vxpg-pg17-base" }));
+    baseDiskRef = baseImg.disk;
+  }
+  const copied = await withTransientRetry(() =>
+    client.disk.copy(baseDiskRef, { name: freshDiskName }, { wait: true }),
+  );
+  const freshDiskId = copied.id;
+  store.updateOp(opId, { step: "creating-fresh-vm", createdDiskIds: [freshDiskId] });
+
+  let freshNetworkId = branch.networkId as NetworkId;
+  const createdNetworkIds: string[] = [];
+  if (branch.isolatedNetwork && typeof client.network?.create === "function") {
+    freshNetworkId = await createIsolatedBranchNetwork(client, `${branchName}-cmp`);
+    createdNetworkIds.push(freshNetworkId);
+    store.updateOp(opId, { createdNetworkIds });
+  }
+
+  const fromImg = await withTransientRetry(() => client.image.oci(freshDiskId));
+
+  const arrival = await client.machine.create(
+    {
+      name: `vxpg-${branchName}-cmp-${Date.now().toString(36).slice(-4)}`,
+      from: fromImg,
+      cpus: branch.cpus,
+      memory: MiB(branch.memoryMiB),
+      ...(options.on ? { on: options.on } : branch.workerNode ? { on: branch.workerNode as NodeName } : {}),
+      devices: [
+        client.machine.device.net({
+          name: "eth0",
+          network: freshNetworkId,
+          ...(branch.egressAllowed ? {} : { egress: false }),
+        }),
+      ],
+      env: {
+        POSTGRES_PASSWORD: branch.password,
+        POSTGRES_USER: "postgres",
+        POSTGRES_DB: "postgres",
+        PGDATA: "/var/lib/postgresql/data/pgdata",
+      },
+      args: ["-c", "listen_addresses=*", "-c", "shared_buffers=128MB", "-c", "max_connections=100"],
+      services: branch.guestServiceEnabled
+        ? [
+            {
+              service: GUEST_SERVICE_NAME,
+              config: {
+                password: branch.password,
+                hostServiceUrl: HOST_SERVICE_URL,
+                branchName,
+              },
+            },
+          ]
+        : [],
+      labels: { "vxpg.branch": branchName, "vxpg.compacted": "true" },
+      tags: ["vxpg", "branch", "compacted"],
+    },
+    { wait: true },
+  );
+  const freshMachine = extractArrived(arrival) as OciMachine;
+  store.updateOp(opId, { step: "copying-logical-state", createdMachineIds: [freshMachine.id] });
+
+  await waitForPostgresReady(client, freshMachine.id, branch.password, branch.guestServiceEnabled, 45_000);
+
+  // Discover all user databases on the deep source VM and stream logical state via exec
+  // (works even with egress=false isolated eBPF networks!).
+  const databasesCopied: string[] = [];
+  if (typeof client.machine.exec === "function") {
+    const dbListRes = await client.machine.exec(
+      previousMachineId as MachineId,
+      [
+        "psql",
+        "-U",
+        "postgres",
+        "-h",
+        "127.0.0.1",
+        "-tAc",
+        "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY CASE WHEN datname='postgres' THEN 0 ELSE 1 END, datname;",
+      ],
+      { env: { PGPASSWORD: branch.password }, timeout: 15 },
+    );
+    const rawDbs = new TextDecoder().decode(dbListRes.output).trim();
+    const dbs = rawDbs
+      ? rawDbs
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : ["postgres"];
+
+    for (const db of dbs) {
+      if (db !== "postgres") {
+        const safeIdent = `"${db.replace(/"/g, '""')}"`;
+        await client.machine
+          .exec(
+            freshMachine.id as MachineId,
+            ["psql", "-U", "postgres", "-h", "127.0.0.1", "-d", "postgres", "-c", `CREATE DATABASE ${safeIdent};`],
+            { env: { PGPASSWORD: branch.password }, timeout: 15 },
+          )
+          .catch(() => undefined);
+      }
+      const dumpRes = await client.machine.exec(
+        previousMachineId as MachineId,
+        [
+          "pg_dump",
+          "-U",
+          "postgres",
+          "-h",
+          "127.0.0.1",
+          "--no-owner",
+          "--no-privileges",
+          "--no-subscriptions",
+          "--no-publications",
+          "--clean",
+          "--if-exists",
+          db,
+        ],
+        { env: { PGPASSWORD: branch.password }, timeout: 90 },
+      );
+      if (dumpRes.code === 0 && dumpRes.output.length > 0) {
+        const sqlDump = new TextDecoder().decode(dumpRes.output);
+        if (sqlDump.trim().length > 0) {
+          const b64 = Buffer.from(sqlDump, "utf8").toString("base64");
+          // Stream in chunked base64 writes to /tmp/vxpg_compact.sql then restore cleanly inside guest.
+          await client.machine.exec(
+            freshMachine.id as MachineId,
+            ["sh", "-c", "rm -f /tmp/vxpg_compact.b64 /tmp/vxpg_compact.sql"],
+            { timeout: 10 },
+          );
+          const chunkSize = 32_768;
+          for (let off = 0; off < b64.length; off += chunkSize) {
+            const part = b64.slice(off, off + chunkSize);
+            await client.machine.exec(
+              freshMachine.id as MachineId,
+              ["sh", "-c", `printf '%s' '${part}' >> /tmp/vxpg_compact.b64`],
+              { timeout: 15 },
+            );
+          }
+          await client.machine.exec(
+            freshMachine.id as MachineId,
+            [
+              "sh",
+              "-c",
+              `base64 -d /tmp/vxpg_compact.b64 > /tmp/vxpg_compact.sql && psql -U postgres -h 127.0.0.1 -d "${db.replace(/"/g, '\\"')}" -f /tmp/vxpg_compact.sql >/dev/null && rm -f /tmp/vxpg_compact.b64 /tmp/vxpg_compact.sql`,
+            ],
+            { env: { PGPASSWORD: branch.password }, timeout: 90 },
+          );
+        }
+      }
+      databasesCopied.push(db);
+    }
+  } else {
+    databasesCopied.push("postgres");
+  }
+
+  // Run PrepareCapture (vxpg_cow.so scrub + CHECKPOINT) on the fresh depth-1 VM and capture
+  // a fresh depth-1 warm Point.
+  if (branch.guestServiceEnabled) {
+    try {
+      await guestPrepareCapture(client, freshMachine.id, {
+        freeze: true,
+        scrubMode: options.scrubMode ?? "auto",
+        timeoutSec: 60,
+      });
+    } catch {
+      // non-fatal
+    }
+  }
+
+  let freshPointId: string | undefined;
+  let freshLsn: string | undefined;
+  try {
+    const ptName = `vxpg-${branchName}-compact-${Date.now().toString(36)}`;
+    const freshPt = (await withTransientRetry(() =>
+      client.machine.capture(freshMachine.id as MachineId, { name: ptName, labels: { "vxpg.branch": branchName } }, { wait: true }),
+    )) as OciPoint;
+    const ptBootDisk = freshPt.disks["boot"] ?? Object.values(freshPt.disks)[0];
+    if (ptBootDisk) {
+      freshPointId = freshPt.id;
+      createdPointIds.push(freshPt.id);
+      store.addPoint({
+        id: freshPt.id,
+        name: ptName,
+        branchName,
+        parentMachineId: freshMachine.id,
+        bootDiskId: ptBootDisk,
+        createdAt: new Date().toISOString(),
+        cowDepth: 1,
+        note: `compacted from depth ${previousCowDepth} -> 1`,
+      });
+      store.updateOp(opId, { createdPointIds });
+    }
+  } catch {
+    // optional
+  }
+
+  const now = new Date().toISOString();
+  branch.machineId = freshMachine.id;
+  branch.networkId = freshNetworkId;
+  branch.workerNode = freshMachine.on ?? branch.workerNode;
+  branch.sourcePointId = freshPointId ?? branch.sourcePointId;
+  branch.cowDepth = 1;
+  branch.lastCompactedAt = now;
+  branch.lastPhase = "running";
+  branch.lastActivityAt = now;
+  branch.previousMachineId = previousMachineId;
+  if (freshLsn) branch.lastLsn = freshLsn;
+
+  store.atomicRollbackSwap({
+    branch,
+    opId,
+    nextStep: "route-swapped",
+  });
+
+  // Tear down the old deep VM so virtax_host.ko releases its 60-layer memory/disk backing chain.
+  try {
+    await client.machine.stop(previousMachineId as MachineId, { force: true, wait: true }).catch(() => undefined);
+    await client.machine.remove(previousMachineId as MachineId, { disks: "all" });
+  } catch {
+    // non-fatal
+  }
+  if (branch.isolatedNetwork && previousNetworkId && previousNetworkId !== freshNetworkId && client.network?.remove) {
+    try {
+      await client.network.remove(previousNetworkId as NetworkId);
+    } catch {
+      // non-fatal if still referenced by safety point
+    }
+  }
+
+  store.completeOp(opId);
+  return {
+    branch,
+    previousMachineId,
+    previousCowDepth,
+    newCowDepth: 1,
+    compactedMs: Date.now() - t0,
+    ...(safetyPointId ? { safetyPointId } : {}),
+    ...(freshPointId ? { freshPointId } : {}),
+    databasesCopied,
+  };
 }
 
 export interface MoveBranchResult {

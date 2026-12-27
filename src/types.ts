@@ -7,6 +7,7 @@ export interface PointRecord {
   parentMachineId: string;
   bootDiskId: string;
   createdAt: string;
+  cowDepth?: number;
   prepareMs?: number;
   captureMs?: number;
   lsn?: string;
@@ -24,6 +25,8 @@ export interface BranchRecord {
   workerNode?: string;
   parentBranch: string | null;
   sourcePointId: string | null;
+  cowDepth?: number;
+  lastCompactedAt?: string;
   cpus: number;
   memoryMiB: number;
   autoHibernateSec: number;
@@ -60,7 +63,7 @@ export interface TemplateRecord {
 
 export interface PendingOp {
   id: string;
-  kind: "fork" | "promote" | "rollback" | "move" | "failover";
+  kind: "fork" | "promote" | "rollback" | "move" | "failover" | "compact";
   startedAt: string;
   branch: string;
   source?: string;
@@ -70,6 +73,7 @@ export interface PendingOp {
   createdDiskIds: string[];
   createdPointIds: string[];
   createdNetworkIds?: string[];
+  createdSecretRefs?: Array<{ storeId: string; name: string }>;
 }
 
 export interface ClusterState {
@@ -159,6 +163,7 @@ export interface ProxyEvent {
     | "connect"
     | "disconnect"
     | "cancel"
+    | "session-pin"
     | "wake-start"
     | "wake-done"
     | "wake-error"
@@ -168,6 +173,7 @@ export interface ProxyEvent {
     | "promote"
     | "move"
     | "failover"
+    | "compact"
     | "shadow-start"
     | "shadow-stop"
     | "shadow-divergence"
