@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,6 +11,10 @@ import (
 )
 
 func TestAggregatePerCPUAndBuildSnapshot(t *testing.T) {
+	ipRaw := binary.NativeEndian.Uint32([]byte{10, 64, 0, 17})
+	if got := FormatIPv4FromBPF(ipRaw); got != "10.64.0.17" {
+		t.Fatalf("FormatIPv4FromBPF = %q, want 10.64.0.17", got)
+	}
 	perCPU := []TapStats{
 		{
 			PgRxBytes: 1200, PgTxBytes: 800, PgPackets: 10, PgTcpRstCount: 0,
@@ -19,7 +24,7 @@ func TestAggregatePerCPUAndBuildSnapshot(t *testing.T) {
 		{
 			PgRxBytes: 3400, PgTxBytes: 2200, PgPackets: 25, PgTcpRstCount: 0,
 			AllTcpPackets: 30, Ipv6TcpPackets: 5, PolicyDroppedPackets: 2, PolicyDroppedBytes: 148,
-			LastPgNs: 9_500_000_000,
+			LastPgNs: 9_500_000_000, LastGuestIPv4: ipRaw,
 		},
 	}
 	agg := AggregatePerCPU(perCPU)
@@ -29,8 +34,8 @@ func TestAggregatePerCPUAndBuildSnapshot(t *testing.T) {
 	if agg.Ipv6TcpPackets != 7 || agg.PolicyDroppedPackets != 3 || agg.PolicyDroppedBytes != 222 {
 		t.Fatalf("unexpected ipv6/policy aggregate: %+v", agg)
 	}
-	if agg.LastPgNs != 9_500_000_000 {
-		t.Fatalf("expected max LastPgNs=9500000000, got %d", agg.LastPgNs)
+	if agg.LastPgNs != 9_500_000_000 || agg.LastGuestIPv4 != ipRaw {
+		t.Fatalf("expected max LastPgNs=9500000000 and LastGuestIPv4=%#x, got %d / %#x", ipRaw, agg.LastPgNs, agg.LastGuestIPv4)
 	}
 
 	snap := BuildSnapshot("/sys/fs/bpf/vxpg_tap_stats", 12_000_000_000, []IfaceTapSnapshot{
@@ -170,7 +175,7 @@ func TestCompiledBpfObjectSpecWhenPresent(t *testing.T) {
 		t.Fatalf("expected vxpg_tcx_ingress and vxpg_tcx_egress programs, got %v", spec.Programs)
 	}
 	m := spec.Maps["tap_stats"]
-	if m == nil || m.Type != ebpf.PerCPUHash || m.KeySize != 4 || m.ValueSize != 96 {
+	if m == nil || m.Type != ebpf.PerCPUHash || m.KeySize != 4 || m.ValueSize != 104 {
 		t.Fatalf("unexpected tap_stats map spec: %+v", m)
 	}
 	pm := spec.Maps["tap_policy"]

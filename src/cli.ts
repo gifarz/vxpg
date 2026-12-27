@@ -72,6 +72,7 @@ Usage:
   vxpg sql <name> "<SQL>" [--db postgres]
   vxpg diff <branchA> <branchB>
   vxpg rollback <name> [pointId] [--no-safety-point]
+  vxpg compact <branch> [--idle 120] [--db postgres] [--json]
   vxpg promote <source> [target] [--no-safety-point] [--destroy-old] [--shadow-gate] [--ui-port 7543] [--max-p95-ratio 2.5] [--min-queries 1]
   vxpg move <branch> [--to <worker>] [--held-still-ms 50]
   vxpg failover <branch> [--to <worker>] [--from-point <pointId>]

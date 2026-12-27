@@ -116,11 +116,11 @@ qemu-img create -f qcow2 -F qcow2 -b "$BASE_IMG" virtax-node0.qcow2 32G
 qemu-img create -f qcow2 -F qcow2 -b "$BASE_IMG" virtax-node1.qcow2 32G
 sudo chmod 666 /dev/kvm
 
-echo "=== 4. Boot virtax-node0 (2 vCPU / 5 GiB) and virtax-node1 (2 vCPU / 5 GiB) ==="
+echo "=== 4. Boot virtax-node0 (4 vCPU / 5 GiB) and virtax-node1 (4 vCPU / 5 GiB) ==="
 sudo qemu-system-x86_64 \
   -enable-kvm -cpu host \
-  -smp 2 -m 5120 \
-  -drive file="$WORK_DIR/virtax-node0.qcow2",if=virtio,cache=unsafe \
+  -smp 4 -m 5120 \
+  -drive file="$WORK_DIR/virtax-node0.qcow2",if=virtio,cache=unsafe,aio=threads \
   -drive file="$WORK_DIR/seed-virtax-node0.iso",media=cdrom,if=virtio \
   -netdev tap,id=net0,ifname=tap0,script=no,downscript=no \
   -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:10 \
@@ -128,8 +128,8 @@ sudo qemu-system-x86_64 \
 
 sudo qemu-system-x86_64 \
   -enable-kvm -cpu host \
-  -smp 2 -m 5120 \
-  -drive file="$WORK_DIR/virtax-node1.qcow2",if=virtio,cache=unsafe \
+  -smp 4 -m 5120 \
+  -drive file="$WORK_DIR/virtax-node1.qcow2",if=virtio,cache=unsafe,aio=threads \
   -drive file="$WORK_DIR/seed-virtax-node1.iso",media=cdrom,if=virtio \
   -netdev tap,id=net0,ifname=tap1,script=no,downscript=no \
   -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:11 \
@@ -182,7 +182,7 @@ for h in virtax-node0 virtax-node1; do
   fi
 done
 
-echo "=== 6. Setup NVMe-oF TCP target on virtax-node0:4420 & verify initiator on virtax-node1 ==="
+echo "=== 6. Setup NVMe-oF TCP target (prefer L1 host 192.168.100.1:4420 to avoid double-qcow2 I/O; fallback to virtax-node0) ==="
 for h in virtax-node0 virtax-node1; do
   ssh "$h" 'sudo bash -s' <<'MODS'
 set -euo pipefail
@@ -194,7 +194,41 @@ modprobe nvme_tcp
 MODS
 done
 
-ssh virtax-node0 'sudo bash -s' <<'NVMET'
+NVMET_HOST_IP="192.168.100.10"
+if sudo modprobe nvmet 2>/dev/null && sudo modprobe nvmet_tcp 2>/dev/null; then
+  echo "Using L1 host kernel nvmet_tcp at 192.168.100.1:4420 (zero double-qcow2 overhead!)"
+  NVMET_HOST_IP="192.168.100.1"
+  sudo bash -s <<'NVMET_HOST'
+set -euo pipefail
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+truncate -s 256G /var/lib/nvmet-pool-l1.img
+LOOP="$(losetup -f --show /var/lib/nvmet-pool-l1.img)"
+echo "Attached L1 sparse 256G backing loop device: $LOOP"
+
+SUB=/sys/kernel/config/nvmet/subsystems/nqn.2026-12.vxpg:virtax-pool
+mkdir -p "$SUB"
+echo 1 > "$SUB/attr_allow_any_host"
+
+mkdir -p "$SUB/namespaces/1"
+echo -n "$LOOP" > "$SUB/namespaces/1/device_path"
+echo 1 > "$SUB/namespaces/1/buffered_io" 2>/dev/null || true
+echo "11223344-5566-4777-8888-99aabbccddee" > "$SUB/namespaces/1/device_nguid"
+echo 1 > "$SUB/namespaces/1/enable"
+
+PORT=/sys/kernel/config/nvmet/ports/1
+mkdir -p "$PORT"
+echo "192.168.100.1" > "$PORT/addr_traddr"
+echo "tcp" > "$PORT/addr_trtype"
+echo "4420" > "$PORT/addr_trsvcid"
+echo "ipv4" > "$PORT/addr_adrfam"
+ln -s "$SUB" "$PORT/subsystems/nqn.2026-12.vxpg:virtax-pool"
+
+ss -tlnp | grep 4420
+echo "L1_NVMET_TARGET_LISTENING_OK"
+NVMET_HOST
+else
+  echo "L1 host nvmet_tcp unavailable; hosting nvmet_tcp on virtax-node0 (192.168.100.10:4420)"
+  ssh virtax-node0 'sudo bash -s' <<'NVMET'
 set -euo pipefail
 modprobe nvmet
 modprobe nvmet_tcp
@@ -225,8 +259,10 @@ ln -s "$SUB" "$PORT/subsystems/nqn.2026-12.vxpg:virtax-pool"
 ss -tlnp | grep 4420
 echo "NVMET_TARGET_LISTENING_OK"
 NVMET
+fi
 
-ssh -n virtax-node1 'nc -zv -w 3 192.168.100.10 4420 && echo "NODE1_REACHES_NVMET_4420"'
+ssh -n virtax-node0 "nc -zv -w 3 ${NVMET_HOST_IP} 4420 && echo 'NODE0_REACHES_NVMET_4420'"
+ssh -n virtax-node1 "nc -zv -w 3 ${NVMET_HOST_IP} 4420 && echo 'NODE1_REACHES_NVMET_4420'"
 
 echo "=== 7. Install virtax-install & provision 2-worker VirtaX cluster ==="
 cd "$WORK_DIR"
@@ -268,7 +304,7 @@ outside = "${NODE0_IF}"
 local = "/var/lib/virtax/storage"
 
 [cluster.worker.storage.target]
-paths = ["192.168.100.10:4420"]
+paths = ["${NVMET_HOST_IP}:4420"]
 subsystem = "nqn.2026-12.vxpg:virtax-pool"
 
 [cluster.worker.storage.pools.storage-1]

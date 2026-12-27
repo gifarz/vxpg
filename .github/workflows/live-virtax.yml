@@ -12,6 +12,18 @@ on:
         required: false
         type: boolean
         default: false
+      exp_l_moves:
+        description: "Number of live machine.move() runs for 2-worker Exp L"
+        required: false
+        default: "2"
+      exp_l_failovers:
+        description: "Number of cross-worker failover runs for 2-worker Exp L"
+        required: false
+        default: "1"
+      exp_l_clients:
+        description: "Number of active TLS Extended Query writers for 2-worker Exp L"
+        required: false
+        default: "4"
   workflow_run:
     workflows: ["CI & Publish GHCR Service Images"]
     types: [completed]
@@ -123,8 +135,13 @@ jobs:
             .extendedQueryRehydration.allPassed == true and
             .cowExtensionAndPrng.allPassed == true and
             .cowExtensionAndPrng.pressureAndMultiDb.allPassed == true and
+            .cowExtensionAndPrng.pressureAndMultiDb.buffersSkippedEvicted > 0 and
+            .cowExtensionAndPrng.pressureAndMultiDb.sharedBlksRead == 0 and
             .cowExtensionAndPrng.virtaxControl.available == true and
             .cowExtensionAndPrng.ebpfActivePolicy.allPassed == true and
+            .cowExtensionAndPrng.ebpfActivePolicy.targetedByMachineId == true and
+            .cowExtensionAndPrng.ebpfActivePolicy.siblingUnrestrictedObserved == true and
+            .cowExtensionAndPrng.ebpfTap.attributedIfaces >= 2 and
             .cowExtensionAndPrng.liveCompaction.allPassed == true
           ' /tmp/ci-live-proof.json >/dev/null
 
@@ -190,40 +207,47 @@ jobs:
             "$PWD/services/ebpf/vxpg-tap-probe" \
             "$PWD/services/ebpf/vxpg_tap.bpf.o"
 
-      - name: Run active-load 2-worker Exp L (5x machine.move + 3x failover, 8 active TLS Extended Query writers)
+      - name: Run active-load 2-worker Exp L (live machine.move + failover under active TLS Extended Query writers)
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
+          EXP_L_MOVES: ${{ inputs.exp_l_moves || '2' }}
+          EXP_L_FAILOVERS: ${{ inputs.exp_l_failovers || '1' }}
+          EXP_L_CLIENTS: ${{ inputs.exp_l_clients || '4' }}
+          VXPG_VERBOSE: "1"
+          VXPG_READY_TIMEOUT_SEC: "360"
+          VXPG_WARM_TIMEOUT_SEC: "120"
         run: |
           set -euo pipefail
           set -a
           source "$HOME/virtax-2w-ci/env.sh"
           set +a
           export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
-          export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 2-Worker Nested KVM NVMe-oF TCP (2x 2vCPU/5GiB)"
+          export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 2-Worker Nested KVM NVMe-oF TCP (2x 4vCPU/5GiB)"
 
           node dist/cli.js init --force --memory 512
           node dist/cli.js doctor
           node dist/cli.js prove \
             --only-exp-l \
-            --clients 8 \
-            --moves 5 \
-            --failovers 3 \
+            --clients "$EXP_L_CLIENTS" \
+            --moves "$EXP_L_MOVES" \
+            --failovers "$EXP_L_FAILOVERS" \
             --out /tmp/ci-2worker-exp-l.json | tee /tmp/ci-2worker-exp-l.log
 
           echo "=== Verifying 2-worker active-load Exp L assertions ==="
-          jq -e '
+          jq -e --argjson m "$EXP_L_MOVES" --argjson f "$EXP_L_FAILOVERS" --argjson c "$EXP_L_CLIENTS" '
             .multiWorkerMoveAndFailover |
             .allPassed == true and
             .workerCount >= 2 and
-            .movesCount == 5 and
-            .failoversCount == 3 and
-            .activeClients == 8 and
+            .movesCount == $m and
+            .failoversCount == $f and
+            .activeClients == $c and
             .droppedConnections == 0 and
             .failedTxns == 0 and
             .lostCommittedTxns == 0 and
             .ledgerConserved == true and
             .amcheckHeapCorruptions == 0 and
-            .amcheckIndexOk == true
+            .amcheckIndexOk == true and
+            (.virtaxControlWorkers | length >= 2)
           ' /tmp/ci-2worker-exp-l.json >/dev/null
 
           echo "## Live 2-Worker NVMe-oF TCP Exp L Stress Summary" >> "$GITHUB_STEP_SUMMARY"

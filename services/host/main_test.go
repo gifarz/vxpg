@@ -228,7 +228,7 @@ func TestCollectVirtaxControlAndBranchEnrichment(t *testing.T) {
 			_, _ = w.Write([]byte(`{"available":true,"device":"/dev/virtax-control","abiVersion":2,"mostLayers":64,"held":{"inMemoryBytes":268435456,"putAwayBytes":0,"roomBytes":1073741824,"layers":9,"regions":4},"regionCount":4,"totalVirtualBytes":2147483648,"totalOwnHeldBytes":67108864,"dedupRatio":8.0}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"attached":true,"probeKind":"tcx-ebpf","attachedIfaces":1,"activePolicyIfaces":1,"totalPgPackets":12,"totalPgTcpRst":0,"totalPolicyDroppedPackets":3,"interfaces":[{"ifindex":9,"ifname":"virtax-x1","machineId":"mch_main_1","policyMode":"pg-only","pgPackets":12,"policyDroppedPackets":3}]}`))
+		_, _ = w.Write([]byte(`{"attached":true,"probeKind":"tcx-ebpf","attachedIfaces":2,"activePolicyIfaces":1,"totalPgPackets":12,"totalPgTcpRst":0,"totalPolicyDroppedPackets":3,"interfaces":[{"ifindex":9,"ifname":"virtax-x1","machineId":"mch_main_1","policyMode":"pg-only","pgPackets":12,"policyDroppedPackets":3},{"ifindex":10,"ifname":"virtax-x2","guestIp":"10.64.0.12","policyMode":"observe","pgPackets":4,"policyDroppedPackets":0}]}`))
 	}))
 	defer srv.Close()
 
@@ -238,12 +238,16 @@ func TestCollectVirtaxControlAndBranchEnrichment(t *testing.T) {
 		"",
 		srv.URL+"/virtax-control",
 		"",
-		map[string]string{"mch_main_1": "vxpg-main"},
+		map[string]string{"mch_main_1": "vxpg-main", "mch_dev_2": "vxpg-dev"},
+		map[string]string{"10.64.0.12": "mch_dev_2"},
 	)
 	if full.VirtaxControl == nil || !full.VirtaxControl.Available || full.VirtaxControl.ABIVersion != 2 || full.VirtaxControl.MostLayers != 64 || full.VirtaxControl.DedupRatio != 8.0 {
 		t.Fatalf("unexpected virtaxControl telemetry: %+v", full.VirtaxControl)
 	}
-	if full.EbpfTap == nil || !full.EbpfTap.Attached || full.EbpfTap.TotalPolicyDroppedPackets != 3 || len(full.EbpfTap.Interfaces) != 1 || full.EbpfTap.Interfaces[0].BranchName != "main" {
+	if full.EbpfTap == nil || !full.EbpfTap.Attached || full.EbpfTap.TotalPolicyDroppedPackets != 3 || len(full.EbpfTap.Interfaces) != 2 || full.EbpfTap.Interfaces[0].BranchName != "main" {
 		t.Fatalf("unexpected enriched ebpfTap telemetry: %+v", full.EbpfTap)
+	}
+	if full.EbpfTap.Interfaces[1].MachineID != "mch_dev_2" || full.EbpfTap.Interfaces[1].BranchName != "dev" {
+		t.Fatalf("expected guestIp WhoIs fallback attribution, got %+v", full.EbpfTap.Interfaces[1])
 	}
 }

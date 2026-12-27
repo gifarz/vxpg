@@ -47,13 +47,55 @@ type verifiedEvent struct {
 }
 
 type hostState struct {
-	mu      sync.Mutex
-	seq     uint64
-	events  []verifiedEvent
-	counts  map[string]uint64
-	seen    map[string]string
-	hosted  hostedpb.HostedClient
-	cfgJSON json.RawMessage
+	mu          sync.Mutex
+	seq         uint64
+	events      []verifiedEvent
+	counts      map[string]uint64
+	seen        map[string]string
+	ipToMachine map[string]string
+	machineToIP map[string]string
+	tapAttrURL  string
+	hosted      hostedpb.HostedClient
+	cfgJSON     json.RawMessage
+}
+
+func (s *hostState) recordWhoIsBinding(ip string, who placedIdentity, syncPush bool) {
+	if ip == "" || who.ID == "" {
+		return
+	}
+	s.mu.Lock()
+	s.seen[who.ID] = who.Name
+	if prevIP, ok := s.machineToIP[who.ID]; ok && prevIP != ip && s.ipToMachine[prevIP] == who.ID {
+		delete(s.ipToMachine, prevIP)
+	}
+	s.ipToMachine[ip] = who.ID
+	s.machineToIP[who.ID] = ip
+	attrURL := s.tapAttrURL
+	s.mu.Unlock()
+
+	if attrURL == "" {
+		return
+	}
+	push := func() {
+		payload, err := json.Marshal(map[string]string{
+			"ip":          ip,
+			"machineId":   who.ID,
+			"machineName": who.Name,
+		})
+		if err != nil {
+			return
+		}
+		client := &http.Client{Timeout: 300 * time.Millisecond}
+		resp, err := client.Post(attrURL, "application/json", strings.NewReader(string(payload)))
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}
+	if syncPush {
+		push()
+	} else {
+		go push()
+	}
 }
 
 func (s *hostState) whoIs(ctx context.Context, ip string) (placedIdentity, error) {
@@ -156,11 +198,19 @@ func main() {
 	}
 	defer conn.Close()
 
+	tapAttrURL := os.Getenv("VXPG_TAP_ATTR_URL")
+	if tapAttrURL == "" {
+		tapAttrURL = "http://127.0.0.1:9464/attribute"
+	}
+
 	st := &hostState{
-		counts:  make(map[string]uint64),
-		seen:    make(map[string]string),
-		hosted:  hostedpb.NewHostedClient(conn),
-		cfgJSON: cfgRaw,
+		counts:      make(map[string]uint64),
+		seen:        make(map[string]string),
+		ipToMachine: make(map[string]string),
+		machineToIP: make(map[string]string),
+		tapAttrURL:  tapAttrURL,
+		hosted:      hostedpb.NewHostedClient(conn),
+		cfgJSON:     cfgRaw,
 	}
 
 	mux := http.NewServeMux()
@@ -181,9 +231,7 @@ func main() {
 			})
 			return
 		}
-		st.mu.Lock()
-		st.seen[who.ID] = who.Name
-		st.mu.Unlock()
+		st.recordWhoIsBinding(ip, who, false)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"callerIp":    ip,
 			"machineId":   who.ID,
@@ -241,6 +289,7 @@ func main() {
 		key := fmt.Sprintf("%s|%s", who.ID, body.Moment)
 		st.counts[key]++
 		st.mu.Unlock()
+		st.recordWhoIsBinding(ip, who, false)
 
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "seq": ev.Seq, "verifiedMachineId": who.ID})
 	})
@@ -305,18 +354,31 @@ func main() {
 		virtaxCtrlFile = "/run/vxpg-virtax-control.json"
 	}
 
-	snapshotSeen := func() map[string]string {
+	snapshotSeen := func() (map[string]string, map[string]string) {
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		cp := make(map[string]string, len(st.seen))
 		for k, v := range st.seen {
 			cp[k] = v
 		}
-		return cp
+		ipCp := make(map[string]string, len(st.ipToMachine))
+		for k, v := range st.ipToMachine {
+			ipCp[k] = v
+		}
+		return cp, ipCp
 	}
 
-	mux.HandleFunc("GET /cow-telemetry", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, collectFullCowTelemetry("/proc", tapProbeURL, tapStatsFile, virtaxCtrlURL, virtaxCtrlFile, snapshotSeen()))
+	mux.HandleFunc("GET /cow-telemetry", func(w http.ResponseWriter, r *http.Request) {
+		ip := callerIP(r)
+		if ip != "" {
+			ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+			if who, err := st.whoIs(ctx, ip); err == nil {
+				st.recordWhoIsBinding(ip, who, true)
+			}
+			cancel()
+		}
+		seen, ipMap := snapshotSeen()
+		writeJSON(w, http.StatusOK, collectFullCowTelemetry("/proc", tapProbeURL, tapStatsFile, virtaxCtrlURL, virtaxCtrlFile, seen, ipMap))
 	})
 
 	mux.HandleFunc("POST /tap-policy", func(w http.ResponseWriter, r *http.Request) {
@@ -324,6 +386,31 @@ func main() {
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
+		}
+		// Refresh caller WhoIs binding synchronously and enrich payload with known guestIp if targeting machineId.
+		ip := callerIP(r)
+		if ip != "" {
+			ctx, cancel := context.WithTimeout(r.Context(), 800*time.Millisecond)
+			if who, err := st.whoIs(ctx, ip); err == nil {
+				st.recordWhoIsBinding(ip, who, true)
+			}
+			cancel()
+		}
+		var payloadMap map[string]any
+		if json.Unmarshal(body, &payloadMap) == nil {
+			if mid, ok := payloadMap["machineId"].(string); ok && mid != "" {
+				if _, hasIP := payloadMap["guestIp"]; !hasIP {
+					st.mu.Lock()
+					knownIP := st.machineToIP[mid]
+					st.mu.Unlock()
+					if knownIP != "" {
+						payloadMap["guestIp"] = knownIP
+						if enriched, mErr := json.Marshal(payloadMap); mErr == nil {
+							body = enriched
+						}
+					}
+				}
+			}
 		}
 		client := &http.Client{Timeout: 2 * time.Second}
 		resp, err := client.Post(tapPolicyURL, "application/json", strings.NewReader(string(body)))
@@ -358,7 +445,8 @@ func main() {
 		fmt.Fprintf(&b, "vxpg_machines_seen %d\n", len(st.seen))
 		st.mu.Unlock()
 
-		cow := collectFullCowTelemetry("/proc", tapProbeURL, tapStatsFile, virtaxCtrlURL, virtaxCtrlFile, snapshotSeen())
+		seen, ipMap := snapshotSeen()
+		cow := collectFullCowTelemetry("/proc", tapProbeURL, tapStatsFile, virtaxCtrlURL, virtaxCtrlFile, seen, ipMap)
 		b.WriteString("# HELP vxpg_worker_mem_used_bytes Worker host memory currently in use (MemTotal - MemAvailable).\n")
 		b.WriteString("# TYPE vxpg_worker_mem_used_bytes gauge\n")
 		fmt.Fprintf(&b, "vxpg_worker_mem_used_bytes %d\n", cow.MemUsedKB*1024)

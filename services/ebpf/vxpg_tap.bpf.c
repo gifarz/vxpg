@@ -61,7 +61,7 @@ struct vxpg_vlan_hdr {
 	__be16 h_vlan_encapsulated_proto;
 };
 
-/* 96 bytes, 8-byte aligned (must match TapStats in services/ebpf/stats.go). */
+/* 104 bytes, 8-byte aligned (must match TapStats in services/ebpf/stats.go). */
 struct tap_stats_t {
 	__u64 pg_rx_bytes;
 	__u64 pg_tx_bytes;
@@ -75,6 +75,8 @@ struct tap_stats_t {
 	__u64 ipv6_tcp_packets;
 	__u64 policy_dropped_packets;
 	__u64 policy_dropped_bytes;
+	__u32 last_guest_ipv4;
+	__u32 reserved_pad;
 };
 
 /* 16 bytes (must match TapPolicy in services/ebpf/stats.go). */
@@ -123,12 +125,14 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 
 	struct tcphdr *tcp = 0;
 	int is_ipv6 = 0;
+	__u32 ipv4_saddr_be = 0;
 	__u32 ipv4_daddr_be = 0;
 
 	if (h_proto == ETH_P_IP) {
 		struct iphdr *ip = nh;
 		if ((void *)(ip + 1) > data_end)
 			return TCX_NEXT;
+		ipv4_saddr_be = ip->saddr;
 		if (ip->protocol != IPPROTO_TCP)
 			return TCX_NEXT;
 		__u32 ihl = (__u32)ip->ihl * 4;
@@ -167,17 +171,23 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 
 	__u64 pkt_len = (__u64)skb->len;
 
+	/* Record guest IPv4 address from outbound (VM -> host) packets so userspace can
+	 * correlate TAP ifindex <-> VirtaX Hosted/WhoIs machineId deterministically. */
+	if (!is_egress && !is_ipv6 && ipv4_saddr_be != 0)
+		st->last_guest_ipv4 = ipv4_saddr_be;
+
 	/*
 	 * Active egress policy enforcement on TCX ingress (VM -> host outbound).
-	 * When mode == VXPG_POLICY_PG_ONLY_EGRESS, permit PostgreSQL wire port and
-	 * VirtaX host service (169.254.169.254:80), and drop unauthorized TCP ports
-	 * directly in kernel via TCX_DROP.
+	 * When mode == VXPG_POLICY_PG_ONLY_EGRESS, permit outbound PostgreSQL client
+	 * traffic (dport == allowed), PostgreSQL server replies (sport == allowed and
+	 * NOT an outbound SYN initiation), and VirtaX host service (169.254.169.254:80),
+	 * dropping unauthorized outbound TCP ports directly in kernel via TCX_DROP.
 	 */
 	if (!is_egress) {
 		struct tap_policy_t *pol = bpf_map_lookup_elem(&tap_policy, &key);
 		if (pol && pol->mode == VXPG_POLICY_PG_ONLY_EGRESS) {
 			__u16 allowed = pol->allowed_port ? (__u16)pol->allowed_port : VXPG_PG_PORT;
-			int ok_pg = (sport == allowed || dport == allowed);
+			int ok_pg = (dport == allowed) || (sport == allowed && !(tcp->syn && !tcp->ack));
 			int ok_host_svc = (!is_ipv6 &&
 					   ipv4_daddr_be == bpf_htonl(VXPG_HOST_SVC_IPV4_HOSTORDER) &&
 					   dport == VXPG_HOST_SVC_PORT);

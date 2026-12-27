@@ -211,17 +211,31 @@ export async function waitForPostgresReady(
 ): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   let lastErr = "";
+  const withTimeout = <T>(p: Promise<T>, ms: number, label: string): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+      p.then(
+        (v) => {
+          clearTimeout(t);
+          resolve(v);
+        },
+        (e) => {
+          clearTimeout(t);
+          reject(e);
+        },
+      );
+    });
   while (Date.now() < deadline) {
     try {
       if (useGuestService) {
-        const st = await guestStatus(client, machineId);
+        const st = await withTimeout(guestStatus(client, machineId), 12_000, "guestStatus");
         if (st.pgReady) return st.lsn;
         lastErr = "guest reports pgReady=false";
       } else {
         const res = await client.machine.exec(
           machineId,
           ["psql", "-U", "postgres", "-h", "127.0.0.1", "-tAc", "SELECT pg_current_wal_lsn()::text"],
-          { env: { PGPASSWORD: password }, timeout: 5 },
+          { env: { PGPASSWORD: password }, timeout: 8 },
         );
         if (res.code === 0) {
           return new TextDecoder().decode(res.output).trim();
@@ -268,10 +282,17 @@ export async function ensureBaseTemplate(
   const networkId = await ensureNetwork(client);
   const guestEnabled = await hasGuestService(client);
 
+  const verbose = process.env.VXPG_VERBOSE === "1";
+  const vlog = (msg: string) => {
+    if (verbose) console.error(`[vxpg:init +${((Date.now() - t0) / 1000).toFixed(1)}s] ${msg}`);
+  };
   const t0 = Date.now();
+  vlog(`fetching OCI image ${imageRef}...`);
   const baseImg = await client.image.oci(imageRef, { name: "vxpg-pg17-base" });
+  vlog(`OCI ready (disk=${baseImg.disk}); copying seed disk...`);
   const seedName = `vxpg-seed-${Date.now().toString(36)}`;
   const seedDisk = await client.disk.copy(baseImg.disk, { name: `${seedName}-boot` }, { wait: true });
+  vlog(`seed disk ${seedDisk.id} ready; booting seed machine...`);
 
   const seedArrival = await client.machine.create(
     {
@@ -308,9 +329,13 @@ export async function ensureBaseTemplate(
     { wait: true },
   );
   const seedMachine = extractArrived(seedArrival) as OciMachine;
+  vlog(`seed machine ${seedMachine.id} booted on ${seedMachine.on}; waiting for Postgres...`);
+
+  const readyTimeoutMs = Math.max(60_000, Number(process.env.VXPG_READY_TIMEOUT_SEC || 300) * 1000);
 
   try {
-    await waitForPostgresReady(client, seedMachine.id, password, guestEnabled, 300_000);
+    await waitForPostgresReady(client, seedMachine.id, password, guestEnabled, readyTimeoutMs);
+    vlog(`Postgres ready; initializing _vxpg_lineage...`);
     // Ensure lineage table exists inside the warm template (single statements for prepared-mode compatibility).
     if (guestEnabled) {
       await guestQuery(
@@ -348,20 +373,26 @@ export async function ensureBaseTemplate(
     const coldBootMs = Date.now() - t0;
 
     const c0 = Date.now();
+    vlog(`capturing template Point...`);
     const point = await client.machine.capture(
       seedMachine,
       { name: DEFAULT_TEMPLATE_POINT_NAME, tags: ["vxpg", "template"] },
       { wait: true },
     );
     const captureMs = Date.now() - c0;
+    vlog(`captured ${point.id} in ${captureMs}ms; pinning...`);
 
     let pinned = false;
     try {
-      await client.point.pin(point.id);
+      await Promise.race([
+        client.point.pin(point.id),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("point.pin timed out after 60s")), 60_000)),
+      ]);
       pinned = true;
     } catch {
       pinned = false;
     }
+    vlog(`template pin=${pinned}; cleaning up seed machine...`);
 
     const pointDiskId = point.disks["boot"] ?? Object.values(point.disks)[0];
     if (!pointDiskId) {
@@ -481,9 +512,10 @@ export async function createBranchFromTemplate(
     }
   }
 
+  const warmTimeoutMs = Math.max(30_000, Number(process.env.VXPG_WARM_TIMEOUT_SEC || 30) * 1000);
   let lsn: string | undefined;
   try {
-    lsn = await waitForPostgresReady(client, machine.id, activePassword, tpl.guestServiceEnabled, 30_000);
+    lsn = await waitForPostgresReady(client, machine.id, activePassword, tpl.guestServiceEnabled, warmTimeoutMs);
   } catch {
     // will surface via status
   }
@@ -1864,9 +1896,10 @@ export async function failoverBranch(
     }
   }
 
+  const warmTimeoutMs = Math.max(30_000, Number(process.env.VXPG_WARM_TIMEOUT_SEC || 30) * 1000);
   let lsn = pointRec?.lsn;
   try {
-    lsn = await waitForPostgresReady(client, replacement.id, branch.password, branch.guestServiceEnabled, 30_000);
+    lsn = await waitForPostgresReady(client, replacement.id, branch.password, branch.guestServiceEnabled, warmTimeoutMs);
   } catch {
     // non-fatal
   }

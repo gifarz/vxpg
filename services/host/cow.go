@@ -15,6 +15,7 @@ type ebpfTapIface struct {
 	IfIndex              uint32   `json:"ifindex"`
 	IfName               string   `json:"ifname"`
 	VmmPID               int      `json:"vmmPid,omitempty"`
+	GuestIP              string   `json:"guestIp,omitempty"`
 	MachineID            string   `json:"machineId,omitempty"`
 	BranchName           string   `json:"branchName,omitempty"`
 	PolicyMode           string   `json:"policyMode,omitempty"`
@@ -169,13 +170,18 @@ func collectVirtaxControlTelemetry(ctrlURL, ctrlFile string) *virtaxControlTelem
 	return &virtaxControlTelemetry{Available: false, Device: "/dev/virtax-control", MostLayers: 64}
 }
 
-func enrichTapWithBranches(tap *ebpfTapTelemetry, seen map[string]string) {
-	if tap == nil || len(seen) == 0 {
+func enrichTapWithBranches(tap *ebpfTapTelemetry, seen map[string]string, ipToMachine map[string]string) {
+	if tap == nil {
 		return
 	}
 	for i := range tap.Interfaces {
+		if tap.Interfaces[i].MachineID == "" && tap.Interfaces[i].GuestIP != "" && len(ipToMachine) > 0 {
+			if mid, ok := ipToMachine[tap.Interfaces[i].GuestIP]; ok && mid != "" {
+				tap.Interfaces[i].MachineID = mid
+			}
+		}
 		mid := tap.Interfaces[i].MachineID
-		if mid == "" {
+		if mid == "" || len(seen) == 0 {
 			continue
 		}
 		if name, ok := seen[mid]; ok && name != "" {
@@ -190,10 +196,10 @@ func collectCowTelemetryWithTap(procRoot, probeURL, statsFile string) workerCowT
 	return tel
 }
 
-func collectFullCowTelemetry(procRoot, probeURL, statsFile, ctrlURL, ctrlFile string, seen map[string]string) workerCowTelemetry {
+func collectFullCowTelemetry(procRoot, probeURL, statsFile, ctrlURL, ctrlFile string, seen map[string]string, ipToMachine map[string]string) workerCowTelemetry {
 	tel := collectCowTelemetry(procRoot)
 	tel.EbpfTap = collectEbpfTapTelemetry(probeURL, statsFile)
-	enrichTapWithBranches(tel.EbpfTap, seen)
+	enrichTapWithBranches(tel.EbpfTap, seen, ipToMachine)
 	tel.VirtaxControl = collectVirtaxControlTelemetry(ctrlURL, ctrlFile)
 	return tel
 }

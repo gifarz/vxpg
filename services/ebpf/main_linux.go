@@ -32,6 +32,12 @@ type attachedIface struct {
 	egress  link.Link
 }
 
+type whoIsBinding struct {
+	MachineID   string
+	MachineName string
+	UpdatedAt   time.Time
+}
+
 type probeDaemon struct {
 	mu              sync.Mutex
 	coll            *ebpf.Collection
@@ -41,6 +47,8 @@ type probeDaemon struct {
 	egressProg      *ebpf.Program
 	attached        map[uint32]*attachedIface
 	policies        map[uint32]TapPolicy
+	ipBindings      map[string]whoIsBinding
+	machineToIP     map[string]string
 	defaultPolicy   uint32
 	retired         TapStats
 	totalIfacesSeen int
@@ -170,6 +178,28 @@ func (d *probeDaemon) syncAttachments() {
 	}
 }
 
+func (d *probeDaemon) registerIPBinding(ip, machineID, machineName string) {
+	ip = strings.TrimSpace(strings.TrimPrefix(ip, "::ffff:"))
+	machineID = strings.TrimSpace(machineID)
+	machineName = strings.TrimSpace(machineName)
+	if ip == "" || machineID == "" {
+		return
+	}
+	d.mu.Lock()
+	if prevIP, ok := d.machineToIP[machineID]; ok && prevIP != ip {
+		if prev, ok2 := d.ipBindings[prevIP]; ok2 && prev.MachineID == machineID {
+			delete(d.ipBindings, prevIP)
+		}
+	}
+	d.ipBindings[ip] = whoIsBinding{
+		MachineID:   machineID,
+		MachineName: machineName,
+		UpdatedAt:   time.Now().UTC(),
+	}
+	d.machineToIP[machineID] = ip
+	d.mu.Unlock()
+}
+
 func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 	attr := DiscoverTapAttribution("/proc")
 
@@ -181,6 +211,10 @@ func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 	policiesCopy := make(map[uint32]TapPolicy, len(d.policies))
 	for k, v := range d.policies {
 		policiesCopy[k] = v
+	}
+	ipBindingsCopy := make(map[string]whoIsBinding, len(d.ipBindings))
+	for k, v := range d.ipBindings {
+		ipBindingsCopy[k] = v
 	}
 	retired := d.retired
 	totalSeen := d.totalIfacesSeen
@@ -201,12 +235,27 @@ func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 			log.Printf("vxpg-tap-probe: map lookup ifindex=%d: %v", att.ifindex, err)
 		}
 		a := attr[att.ifname]
+		guestIP := FormatIPv4FromBPF(agg.LastGuestIPv4)
+		machineID := a.MachineID
+		branchName := ""
+		if guestIP != "" {
+			if bind, ok := ipBindingsCopy[guestIP]; ok {
+				if machineID == "" {
+					machineID = bind.MachineID
+				}
+				if bind.MachineName != "" {
+					branchName = strings.TrimPrefix(bind.MachineName, "vxpg-")
+				}
+			}
+		}
 		pol := policiesCopy[att.ifindex]
 		entries = append(entries, IfaceTapSnapshot{
 			IfIndex:              att.ifindex,
 			IfName:               att.ifname,
 			VmmPID:               a.VmmPID,
-			MachineID:            a.MachineID,
+			GuestIP:              guestIP,
+			MachineID:            machineID,
+			BranchName:           branchName,
 			PolicyMode:           PolicyModeName(pol.Mode),
 			PgRxBytes:            agg.PgRxBytes,
 			PgTxBytes:            agg.PgTxBytes,
@@ -328,6 +377,8 @@ func main() {
 		egressProg:    egProg,
 		attached:      make(map[uint32]*attachedIface),
 		policies:      make(map[uint32]TapPolicy),
+		ipBindings:    make(map[string]whoIsBinding),
+		machineToIP:   make(map[string]string),
 		defaultPolicy: defMode,
 		pinnedPath:    pinned,
 		statsFile:     *statsFile,
@@ -357,11 +408,27 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(snap)
 	})
+	mux.HandleFunc("POST /attribute", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			IP          string `json:"ip"`
+			MachineID   string `json:"machineId"`
+			MachineName string `json:"machineName"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		daemon.registerIPBinding(req.IP, req.MachineID, req.MachineName)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "ip": req.IP, "machineId": req.MachineID})
+	})
 	mux.HandleFunc("POST /policy", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			IfIndex     uint32 `json:"ifindex"`
 			IfName      string `json:"ifname"`
 			MachineID   string `json:"machineId"`
+			GuestIP     string `json:"guestIp"`
 			All         bool   `json:"all"`
 			Mode        string `json:"mode"` // "pg-only" | "observe"
 			AllowedPort uint32 `json:"allowedPort"`
@@ -371,6 +438,9 @@ func main() {
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		if req.GuestIP != "" && req.MachineID != "" {
+			daemon.registerIPBinding(req.GuestIP, req.MachineID, "")
+		}
 		mode := PolicyModeObserve
 		if strings.EqualFold(strings.TrimSpace(req.Mode), "pg-only") {
 			mode = PolicyModePgOnlyEgress
@@ -378,34 +448,58 @@ func main() {
 		pol := TapPolicy{Mode: mode, AllowedPort: req.AllowedPort}
 
 		daemon.syncAttachments()
-		attr := DiscoverTapAttribution("/proc")
+		snap := daemon.collectSnapshot()
 
 		daemon.mu.Lock()
 		var targets []uint32
+		var targetNames []string
+		matchedBy := ""
 		if req.All {
+			matchedBy = "all"
 			for idx, att := range daemon.attached {
 				if mode == PolicyModeObserve || IsVmTapInterface(att.ifname) {
 					targets = append(targets, idx)
+					targetNames = append(targetNames, att.ifname)
 				}
 			}
 		} else if req.IfIndex > 0 {
+			matchedBy = "ifindex"
 			targets = append(targets, req.IfIndex)
+			if att, ok := daemon.attached[req.IfIndex]; ok {
+				targetNames = append(targetNames, att.ifname)
+			}
 		} else {
-			for idx, att := range daemon.attached {
-				if req.IfName != "" && att.ifname == req.IfName {
-					targets = append(targets, idx)
-				} else if req.MachineID != "" && attr[att.ifname].MachineID == req.MachineID {
-					targets = append(targets, idx)
+			wantIP := strings.TrimSpace(req.GuestIP)
+			if wantIP == "" && req.MachineID != "" {
+				wantIP = daemon.machineToIP[req.MachineID]
+			}
+			for _, ifc := range snap.Interfaces {
+				if req.IfName != "" && ifc.IfName == req.IfName {
+					matchedBy = "ifname"
+					targets = append(targets, ifc.IfIndex)
+					targetNames = append(targetNames, ifc.IfName)
+				} else if req.MachineID != "" && ifc.MachineID == req.MachineID && IsVmTapInterface(ifc.IfName) {
+					matchedBy = "machineId"
+					targets = append(targets, ifc.IfIndex)
+					targetNames = append(targetNames, ifc.IfName)
+				} else if wantIP != "" && ifc.GuestIP == wantIP && IsVmTapInterface(ifc.IfName) {
+					matchedBy = "guestIp"
+					targets = append(targets, ifc.IfIndex)
+					targetNames = append(targetNames, ifc.IfName)
 				}
 			}
 		}
 		applied := make([]uint32, 0, len(targets))
+		appliedNames := make([]string, 0, len(targets))
 		var lastErr error
-		for _, idx := range targets {
+		for i, idx := range targets {
 			if err := daemon.applyPolicyLocked(idx, pol); err != nil {
 				lastErr = err
 			} else {
 				applied = append(applied, idx)
+				if i < len(targetNames) {
+					appliedNames = append(appliedNames, targetNames[i])
+				}
 			}
 		}
 		daemon.mu.Unlock()
@@ -413,13 +507,15 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		if lastErr != nil {
 			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": lastErr.Error(), "appliedIfindexes": applied})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": lastErr.Error(), "appliedIfindexes": applied, "appliedIfnames": appliedNames})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":               true,
 			"mode":             PolicyModeName(mode),
+			"matchedBy":        matchedBy,
 			"appliedIfindexes": applied,
+			"appliedIfnames":   appliedNames,
 		})
 	})
 

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,7 +18,7 @@ const (
 	PolicyModePgOnlyEgress uint32 = 1
 )
 
-// TapStats matches struct tap_stats_t in vxpg_tap.bpf.c (96 bytes, 8-byte aligned).
+// TapStats matches struct tap_stats_t in vxpg_tap.bpf.c (104 bytes, 8-byte aligned).
 type TapStats struct {
 	PgRxBytes            uint64
 	PgTxBytes            uint64
@@ -30,6 +32,8 @@ type TapStats struct {
 	Ipv6TcpPackets       uint64
 	PolicyDroppedPackets uint64
 	PolicyDroppedBytes   uint64
+	LastGuestIPv4        uint32
+	ReservedPad          uint32
 }
 
 // TapPolicy matches struct tap_policy_t in vxpg_tap.bpf.c (16 bytes).
@@ -41,14 +45,17 @@ type TapPolicy struct {
 }
 
 type TapAttribution struct {
-	VmmPID    int    `json:"vmmPid,omitempty"`
-	MachineID string `json:"machineId,omitempty"`
+	VmmPID      int    `json:"vmmPid,omitempty"`
+	MachineID   string `json:"machineId,omitempty"`
+	MachineName string `json:"machineName,omitempty"`
+	GuestIP     string `json:"guestIp,omitempty"`
 }
 
 type IfaceTapSnapshot struct {
 	IfIndex              uint32   `json:"ifindex"`
 	IfName               string   `json:"ifname"`
 	VmmPID               int      `json:"vmmPid,omitempty"`
+	GuestIP              string   `json:"guestIp,omitempty"`
 	MachineID            string   `json:"machineId,omitempty"`
 	BranchName           string   `json:"branchName,omitempty"`
 	PolicyMode           string   `json:"policyMode,omitempty"`
@@ -108,10 +115,22 @@ func IsVmTapInterface(name string) bool {
 	return true
 }
 
+// FormatIPv4FromBPF converts a raw network-byte-order IPv4 address stored in a BPF
+// map (__u32 ip->saddr read into host endianness) into dotted-quad notation.
+func FormatIPv4FromBPF(raw uint32) string {
+	if raw == 0 {
+		return ""
+	}
+	var b [4]byte
+	binary.NativeEndian.PutUint32(b[:], raw)
+	return net.IPv4(b[0], b[1], b[2], b[3]).String()
+}
+
 // AggregatePerCPU sums per-CPU BPF_MAP_TYPE_PERCPU_HASH entries into a single TapStats
-// while preserving the latest non-zero monotonic ktime_ns timestamp across CPUs.
+// while preserving the latest non-zero monotonic ktime_ns timestamp and observed guest IPv4.
 func AggregatePerCPU(perCPU []TapStats) TapStats {
 	var out TapStats
+	var bestIPPackets uint64
 	for _, c := range perCPU {
 		out.PgRxBytes += c.PgRxBytes
 		out.PgTxBytes += c.PgTxBytes
@@ -126,6 +145,10 @@ func AggregatePerCPU(perCPU []TapStats) TapStats {
 		out.PolicyDroppedBytes += c.PolicyDroppedBytes
 		if c.LastPgNs > out.LastPgNs {
 			out.LastPgNs = c.LastPgNs
+		}
+		if c.LastGuestIPv4 != 0 && (out.LastGuestIPv4 == 0 || c.AllTcpPackets >= bestIPPackets) {
+			out.LastGuestIPv4 = c.LastGuestIPv4
+			bestIPPackets = c.AllTcpPackets
 		}
 	}
 	return out
@@ -247,9 +270,9 @@ func DiscoverCandidateTapInterfaces(sysNetRoot string, prefixes []string, explic
 
 var machineIDRegex = regexp.MustCompile(`mch_[a-zA-Z0-9]+`)
 
-// DiscoverTapAttribution scans procfs (/proc/<pid>/{comm,cmdline,fdinfo,fd}) to map
-// each VirtaX TAP interface name (from TUNSETIFF fdinfo "iff:") to its owning virtax-vmm
-// PID and VirtaX machineId (mch_...).
+// DiscoverTapAttribution scans procfs (/proc/<pid>/{comm,cmdline,fdinfo,fd,maps}) to map
+// each VirtaX TAP interface name (from TUNSETIFF fdinfo "iff:") to its owning VMM/worker
+// PID and VirtaX machineId (mch_...) whenever exposed in procfs.
 func DiscoverTapAttribution(procRoot string) map[string]TapAttribution {
 	if procRoot == "" {
 		procRoot = "/proc"
@@ -269,13 +292,40 @@ func DiscoverTapAttribution(procRoot string) map[string]TapAttribution {
 		}
 		pdir := filepath.Join(procRoot, ent.Name())
 		commB, err := os.ReadFile(filepath.Join(pdir, "comm"))
-		if err != nil || strings.TrimSpace(string(commB)) != "virtax-vmm" {
+		if err != nil {
+			continue
+		}
+		comm := strings.TrimSpace(string(commB))
+		isVmm := comm == "virtax-vmm" || strings.HasPrefix(comm, "virtax-")
+		if !isVmm {
 			continue
 		}
 
-		// Extract machineId from cmdline, environ, cgroup, cwd, or open fd symlinks
+		// Extract TAP interface name(s) from /proc/<pid>/fdinfo/* ("iff:\t<ifname>")
+		var ifnames []string
+		if infos, err := os.ReadDir(filepath.Join(pdir, "fdinfo")); err == nil {
+			for _, info := range infos {
+				raw, err := os.ReadFile(filepath.Join(pdir, "fdinfo", info.Name()))
+				if err != nil {
+					continue
+				}
+				for _, line := range strings.Split(string(raw), "\n") {
+					if strings.HasPrefix(line, "iff:") {
+						ifname := strings.TrimSpace(strings.TrimPrefix(line, "iff:"))
+						if ifname != "" {
+							ifnames = append(ifnames, ifname)
+						}
+					}
+				}
+			}
+		}
+		if len(ifnames) == 0 {
+			continue
+		}
+
+		// Extract machineId from cmdline, environ, cgroup, cwd, fd symlinks, or maps
 		var machineID string
-		for _, fname := range []string{"cmdline", "environ", "cgroup"} {
+		for _, fname := range []string{"cmdline", "environ", "cgroup", "maps"} {
 			if raw, err := os.ReadFile(filepath.Join(pdir, fname)); err == nil {
 				if m := machineIDRegex.FindString(strings.ReplaceAll(string(raw), "\x00", " ")); m != "" {
 					machineID = m
@@ -303,23 +353,12 @@ func DiscoverTapAttribution(procRoot string) map[string]TapAttribution {
 			}
 		}
 
-		// Extract TAP interface name(s) from /proc/<pid>/fdinfo/* ("iff:\t<ifname>")
-		if infos, err := os.ReadDir(filepath.Join(pdir, "fdinfo")); err == nil {
-			for _, info := range infos {
-				raw, err := os.ReadFile(filepath.Join(pdir, "fdinfo", info.Name()))
-				if err != nil {
-					continue
-				}
-				for _, line := range strings.Split(string(raw), "\n") {
-					if strings.HasPrefix(line, "iff:") {
-						ifname := strings.TrimSpace(strings.TrimPrefix(line, "iff:"))
-						if ifname != "" {
-							out[ifname] = TapAttribution{
-								VmmPID:    pid,
-								MachineID: machineID,
-							}
-						}
-					}
+		for _, ifname := range ifnames {
+			prev, exists := out[ifname]
+			if !exists || (comm == "virtax-vmm" && prev.MachineID == "") || (prev.MachineID == "" && machineID != "") {
+				out[ifname] = TapAttribution{
+					VmmPID:    pid,
+					MachineID: machineID,
 				}
 			}
 		}

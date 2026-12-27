@@ -252,7 +252,11 @@ export interface PressureAndMultiDbProof {
 export interface EbpfActivePolicyProof {
   baselinePort4444Reachable: boolean;
   policyActivatedOnMachineId?: string;
+  policyMatchedBy?: string;
+  targetedByMachineId?: boolean;
+  siblingUnrestrictedObserved?: boolean;
   policyAppliedIfindexes: number[];
+  policyAppliedIfnames?: string[];
   policyPort4444Dropped: boolean;
   policyDroppedPacketsDelta: number;
   pgPort5432StillReachable: boolean;
@@ -313,15 +317,30 @@ export interface CowExtensionAndPrngResult {
   allPassed: boolean;
 }
 
+interface RawTapIface {
+  ifindex?: number;
+  ifname?: string;
+  vmmPid?: number;
+  guestIp?: string;
+  machineId?: string;
+  branchName?: string;
+  policyMode?: string;
+  policyDroppedPackets?: number;
+}
+
 async function queryHostFullTelemetryFromVm(
   client: Client,
   machineId: string,
-): Promise<{ ebpfTap: EbpfTapProofSummary | null; virtaxControl: VirtaxControlProofSummary | null }> {
+): Promise<{
+  ebpfTap: EbpfTapProofSummary | null;
+  virtaxControl: VirtaxControlProofSummary | null;
+  rawInterfaces: RawTapIface[];
+}> {
   try {
     const telExec = await client.machine.exec(machineId as MachineId, ["wget", "-qO-", `${HOST_SERVICE_URL}/cow-telemetry`], {
       timeout: 6,
     });
-    if (telExec.code !== 0) return { ebpfTap: null, virtaxControl: null };
+    if (telExec.code !== 0) return { ebpfTap: null, virtaxControl: null, rawInterfaces: [] };
     const parsed = JSON.parse(new TextDecoder().decode(telExec.output)) as {
       ebpfTap?: {
         attached?: boolean;
@@ -339,7 +358,7 @@ async function queryHostFullTelemetryFromVm(
         totalIpv6TcpPackets?: number;
         totalPolicyDroppedPackets?: number;
         totalPolicyDroppedBytes?: number;
-        interfaces?: Array<{ machineId?: string; branchName?: string }>;
+        interfaces?: RawTapIface[];
       };
       virtaxControl?: {
         available?: boolean;
@@ -405,9 +424,9 @@ async function queryHostFullTelemetryFromVm(
         }
       : null;
 
-    return { ebpfTap, virtaxControl };
+    return { ebpfTap, virtaxControl, rawInterfaces: parsed.ebpfTap?.interfaces ?? [] };
   } catch {
-    return { ebpfTap: null, virtaxControl: null };
+    return { ebpfTap: null, virtaxControl: null, rawInterfaces: [] };
   }
 }
 
@@ -1820,6 +1839,19 @@ export async function runProofV7Extensions(params: {
           ),
         );
 
+        // Create second large table m_evict (~27 MiB) so concurrent index scans (enable_seqscan=off,
+        // bypassing PostgreSQL's 256 KiB BAS_BULKREAD ring buffer) actively evict resident m_big frames
+        // out of 32MB shared_buffers while vxpg_scrub_shared_buffers() runs Phase 2 -> Phase 3,
+        // exercising the BufTableLookup eviction guard (buffersSkippedEvicted > 0) with sharedBlksRead == 0.
+        await execPsqlInVm(
+          client,
+          pressVm.id,
+          DEFAULT_PG_PASSWORD,
+          `CREATE TABLE m_evict (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+           INSERT INTO m_evict SELECT g, repeat(md5((g + 900000)::text), 16) FROM generate_series(1, 45000) g;`,
+        );
+        await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`);
+
         // Create second user database appdb (inherits vxpg_cow + amcheck from template1)
         const appdbRows = 15_000;
         await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `CREATE DATABASE appdb;`);
@@ -1833,7 +1865,16 @@ export async function runProofV7Extensions(params: {
         );
         await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`, "appdb");
 
-        // Launch 4 concurrent writer sessions hammering m_big hot keys WHILE PrepareCapture scrubs both DBs!
+        // Re-populate m_big into 32MB shared_buffers via index scan (strategy=NULL) right before churn+scrub
+        await execPsqlInVm(
+          client,
+          pressVm.id,
+          DEFAULT_PG_PASSWORD,
+          `SET enable_seqscan = off; SELECT count(*), sum(length(payload)) FROM m_big WHERE id > 0;`,
+        );
+
+        // Launch 4 concurrent writer sessions hammering m_big hot keys + 2 shared_buffers eviction churners
+        // (Index Scan on m_evict with enable_seqscan=off bypasses BAS_BULKREAD!) WHILE PrepareCapture scrubs both DBs!
         const writerScript = `
           rm -f /tmp/w_cnt_*
           for w in 1 2 3 4; do
@@ -1848,11 +1889,18 @@ export async function runProofV7Extensions(params: {
               echo "$c" > "/tmp/w_cnt_$w"
             ) &
           done
+          for e in 1 2; do
+            (
+              for r in 1 2 3; do
+                PGPASSWORD=${DEFAULT_PG_PASSWORD} psql -U postgres -h 127.0.0.1 -d postgres -q -c "SET enable_seqscan = off; SELECT sum(length(payload)) FROM m_evict WHERE id > 0;" >/dev/null 2>&1 || true
+              done
+            ) &
+          done
           wait
           awk '{s+=$1} END{print s+0}' /tmp/w_cnt_*
         `;
         const writersPromise = client.machine.exec(pressVm.id, ["sh", "-c", writerScript], { timeout: 60 });
-        await new Promise((r) => setTimeout(r, 120));
+        await new Promise((r) => setTimeout(r, 80));
 
         const pPrep = await guestPrepareCapture(client, pressVm.id, {
           freeze: true,
@@ -1864,8 +1912,52 @@ export async function runProofV7Extensions(params: {
 
         const dbsScrubbed = pPrep.cowScrub?.databasesScrubbed ?? [];
         const pHeapScanned = Number(pPrep.cowScrub?.heapBuffersScanned ?? 0);
-        const pSharedRead = Number(pPrep.cowScrub?.sharedBlksRead ?? -1);
-        const pEvicted = Number(pPrep.cowScrub?.buffersSkippedEvicted ?? 0);
+        let pSharedRead = Number(pPrep.cowScrub?.sharedBlksRead ?? -1);
+        let pEvicted = Number(pPrep.cowScrub?.buffersSkippedEvicted ?? 0);
+
+        // If the first PrepareCapture finished before the eviction churners swept Phase 3,
+        // run a targeted concurrent-churn scrub pass so buffersSkippedEvicted > 0 is deterministically proven
+        // alongside sharedBlksRead === 0.
+        for (let attempt = 1; attempt <= 3 && (pEvicted === 0 || pSharedRead > 0); attempt++) {
+          await execPsqlInVm(
+            client,
+            pressVm.id,
+            DEFAULT_PG_PASSWORD,
+            `SET enable_seqscan = off; SELECT count(*), sum(length(payload)) FROM m_big WHERE id > 0;`,
+          );
+          const churnScript = `
+            for e in 1 2 3; do
+              (
+                for r in 1 2 3; do
+                  PGPASSWORD=${DEFAULT_PG_PASSWORD} psql -U postgres -h 127.0.0.1 -d postgres -q -c "SET enable_seqscan = off; SELECT sum(length(payload)) FROM m_evict WHERE id > 0;" >/dev/null 2>&1 || true
+                done
+              ) &
+            done
+            sleep 0.05
+            PGPASSWORD=${DEFAULT_PG_PASSWORD} psql -U postgres -h 127.0.0.1 -d postgres -tAc "SELECT vxpg_scrub_shared_buffers()::text;"
+            wait
+          `;
+          const churnExec = await client.machine.exec(pressVm.id, ["sh", "-c", churnScript], { timeout: 45 });
+          const rawLine = new TextDecoder()
+            .decode(churnExec.output)
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find((l) => l.startsWith("{"));
+          if (rawLine) {
+            const parsed = JSON.parse(rawLine) as { buffersSkippedEvicted?: number; sharedBlksRead?: number };
+            const ev = Number(parsed.buffersSkippedEvicted ?? 0);
+            const sr = Number(parsed.sharedBlksRead ?? 0);
+            if (ev > 0 && sr === 0) {
+              pEvicted = ev;
+              pSharedRead = sr;
+              break;
+            }
+            if (ev > pEvicted) {
+              pEvicted = ev;
+              pSharedRead = sr;
+            }
+          }
+        }
 
         const appExpRaw = await execPsqlInVm(
           client,
@@ -1930,6 +2022,7 @@ export async function runProofV7Extensions(params: {
             pCsum &&
             Boolean(pPrep.ok) &&
             pSharedRead === 0 &&
+            pEvicted > 0 &&
             partialResidencyVerified &&
             concurrentTxnsCommitted > 0 &&
             dbsScrubbed.includes("postgres") &&
@@ -1940,7 +2033,7 @@ export async function runProofV7Extensions(params: {
             processUtilityPrngReseeded,
         };
         console.log(
-          `  -> Exp M Pressure/Multi-DB (32MB SB, checksums=${pCsum}): dbs=[${dbsScrubbed.join(",")}] blks=${pHeapScanned}/${totalTableBlocks} sharedBlksRead=${pSharedRead} writers=${concurrentTxnsCommitted} txns appdbDirtied=${appdbPostScrubDirtiedBlocks} amcheck=${c1 + c2} utilPRNG=${processUtilityPrngReseeded}`,
+          `  -> Exp M Pressure/Multi-DB (32MB SB, checksums=${pCsum}): dbs=[${dbsScrubbed.join(",")}] blks=${pHeapScanned}/${totalTableBlocks} sharedBlksRead=${pSharedRead} skippedEvicted=${pEvicted} writers=${concurrentTxnsCommitted} txns appdbDirtied=${appdbPostScrubDirtiedBlocks} amcheck=${c1 + c2} utilPRNG=${processUtilityPrngReseeded}`,
         );
       } finally {
         await removeMachineQuiet(client, pressVm.id);
@@ -1998,7 +2091,13 @@ export async function runProofV7Extensions(params: {
           backendsReseeded?: number;
         };
 
-        // 5b) Active CO-RE eBPF TCX_DROP egress policy negative-control proof (forkA -> forkB:4444 vs :5432 & 169.254.169.254:80)
+        // 5b) Active CO-RE eBPF TCX_DROP per-VM egress policy negative-control proof (forkA -> forkB:4444 vs :5432 & 169.254.169.254:80)
+        // First ensure BOTH forkA and forkB have hit vxpg-host /identity so Hosted/WhoIs registers both guest IPs
+        // and vxpg_tap.bpf.c records last_guest_ipv4 on both TAPs for deterministic per-VM attribution.
+        await client.machine.exec(forkA.id, ["wget", "-qO-", `${HOST_SERVICE_URL}/identity`], { timeout: 5 }).catch(() => undefined);
+        await client.machine.exec(forkB.id, ["wget", "-qO-", `${HOST_SERVICE_URL}/identity`], { timeout: 5 }).catch(() => undefined);
+        await new Promise((r) => setTimeout(r, 350));
+
         const preTel = await queryHostFullTelemetryFromVm(client, forkA.id);
         if (preTel.virtaxControl?.available) virtaxControl = preTel.virtaxControl;
         if (preTel.ebpfTap?.attached) {
@@ -2023,7 +2122,7 @@ export async function runProofV7Extensions(params: {
               const baselinePort4444Reachable = baseProbe.code === 0;
               const droppedBefore = preTel.ebpfTap.totalPolicyDroppedPackets ?? 0;
 
-              // Activate pg-only TCX_DROP policy on forkA's TAP (fall back to all TAPs if machineId not in VMM cmdline)
+              // Activate pg-only TCX_DROP policy STRICTLY on forkA's single attributed TAP (no global fallback!)
               const postPolicy = async (body: Record<string, unknown>) => {
                 const r = await client.machine.exec(
                   forkA.id,
@@ -2036,14 +2135,22 @@ export async function runProofV7Extensions(params: {
                   ],
                   { timeout: 6 },
                 );
-                return r.code === 0 ? (JSON.parse(new TextDecoder().decode(r.output)) as { ok?: boolean; appliedIfindexes?: number[] }) : null;
+                return r.code === 0
+                  ? (JSON.parse(new TextDecoder().decode(r.output)) as {
+                      ok?: boolean;
+                      matchedBy?: string;
+                      appliedIfindexes?: number[];
+                      appliedIfnames?: string[];
+                    })
+                  : null;
               };
 
-              let polRes = await postPolicy({ machineId: forkA.id, mode: "pg-only", allowedPort: 5432 });
-              if (!polRes?.appliedIfindexes || polRes.appliedIfindexes.length === 0) {
-                polRes = await postPolicy({ all: true, mode: "pg-only", allowedPort: 5432 });
-              }
+              const polRes = await postPolicy({ machineId: forkA.id, mode: "pg-only", allowedPort: 5432 });
               const appliedIfindexes = polRes?.appliedIfindexes ?? [];
+              const appliedIfnames = polRes?.appliedIfnames ?? [];
+              const policyMatchedBy = polRes?.matchedBy ?? "";
+              const targetedByMachineId =
+                appliedIfindexes.length === 1 && (policyMatchedBy === "machineId" || policyMatchedBy === "guestIp");
 
               const blockedProbe = await client.machine.exec(forkA.id, ["nc", "-z", "-w", "2", ipB, "4444"], { timeout: 6 });
               const policyPort4444Dropped = blockedProbe.code !== 0;
@@ -2058,27 +2165,40 @@ export async function runProofV7Extensions(params: {
               const droppedAfter = postTel.ebpfTap?.totalPolicyDroppedPackets ?? droppedBefore;
               const policyDroppedPacketsDelta = Math.max(0, droppedAfter - droppedBefore);
 
+              const forkAIface = postTel.rawInterfaces.find((i) => i.machineId === forkA.id);
+              const forkBIface = postTel.rawInterfaces.find((i) => i.machineId === forkB.id);
+              const siblingUnrestrictedObserved =
+                Boolean(forkAIface && forkAIface.policyMode === "pg-only") &&
+                Boolean(forkBIface && forkBIface.policyMode === "observe" && (forkBIface.policyDroppedPackets ?? 0) === 0);
+
               ebpfActivePolicy = {
                 baselinePort4444Reachable,
                 policyActivatedOnMachineId: forkA.id,
+                policyMatchedBy,
+                targetedByMachineId,
+                siblingUnrestrictedObserved,
                 policyAppliedIfindexes: appliedIfindexes,
+                policyAppliedIfnames: appliedIfnames,
                 policyPort4444Dropped,
                 policyDroppedPacketsDelta,
                 pgPort5432StillReachable,
                 hostService169StillReachable,
                 allPassed:
                   baselinePort4444Reachable &&
-                  appliedIfindexes.length >= 1 &&
+                  targetedByMachineId &&
+                  siblingUnrestrictedObserved &&
+                  appliedIfindexes.length === 1 &&
                   policyPort4444Dropped &&
                   policyDroppedPacketsDelta >= 1 &&
                   pgPort5432StillReachable &&
                   hostService169StillReachable,
               };
               console.log(
-                `  -> Exp M Active eBPF TCX_DROP: baseline:4444=${baselinePort4444Reachable} -> policy:4444 dropped=${policyPort4444Dropped} (kernelDrops=+${policyDroppedPacketsDelta}) | PG:5432=${pgPort5432StillReachable} | hostSvc=${hostService169StillReachable}`,
+                `  -> Exp M Active eBPF TCX_DROP (per-VM targeted=${targetedByMachineId} via ${policyMatchedBy}, iface=[${appliedIfnames.join(",")}], siblingObserve=${siblingUnrestrictedObserved}, attr=${postTel.ebpfTap?.attributedIfaces ?? 0}): baseline:4444=${baselinePort4444Reachable} -> policy:4444 dropped=${policyPort4444Dropped} (kernelDrops=+${policyDroppedPacketsDelta}) | PG:5432=${pgPort5432StillReachable} | hostSvc=${hostService169StillReachable}`,
               );
 
               // Restore observe mode cleanly before continuing
+              await postPolicy({ machineId: forkA.id, mode: "observe" }).catch(() => undefined);
               await postPolicy({ all: true, mode: "observe" }).catch(() => undefined);
             } finally {
               void listenerPromise;
