@@ -422,6 +422,7 @@ function verifyProof(path, { requireMultiWorker = true, requireV2Features = fals
           p.dataChecksumsOn === true &&
           p.partialResidencyVerified === true &&
           p.sharedBlksRead === 0 &&
+          p.buffersSkippedEvicted > 0 &&
           p.concurrentTxnsCommitted > 0 &&
           p.databasesScrubbed?.includes("postgres") &&
           p.databasesScrubbed?.includes("appdb") &&
@@ -442,10 +443,15 @@ function verifyProof(path, { requireMultiWorker = true, requireV2Features = fals
       assert(
         Boolean(ap?.allPassed) &&
           ap.baselinePort4444Reachable === true &&
+          ap.targetedByMachineId === true &&
+          ap.siblingUnrestrictedObserved === true &&
+          Array.isArray(ap.policyAppliedIfindexes) &&
+          ap.policyAppliedIfindexes.length === 1 &&
           ap.policyPort4444Dropped === true &&
           ap.policyDroppedPacketsDelta >= 1 &&
           ap.pgPort5432StillReachable === true &&
           ap.hostService169StillReachable === true &&
+          m.ebpfTap.attributedIfaces >= 2 &&
           m.ebpfTap.totalPgRxBytes > 0 &&
           m.ebpfTap.totalPgTxBytes > 0 &&
           m.ebpfTap.totalPolicyDroppedPackets >= 1,
@@ -471,7 +477,7 @@ function verifyProof(path, { requireMultiWorker = true, requireV2Features = fals
   const m = data.cowExtensionAndPrng;
   const l = data.multiWorkerMoveAndFailover;
   const v2Tag = requireV2Features
-    ? `, n=${m.trialsCount} checksums=on, 32MB/appdb 0-read, /dev/virtax-control ABI v${m.virtaxControl.abiVersion} (${m.virtaxControl.dedupRatio}x), TCX_DROP=+${m.ebpfActivePolicy.policyDroppedPacketsDelta}, compact ${m.liveCompaction.previousCowDepth}->${m.liveCompaction.newCowDepth}`
+    ? `, n=${m.trialsCount} checksums=on, 32MB/appdb 0-read + ${m.pressureAndMultiDb.buffersSkippedEvicted} evicted-skipped, /dev/virtax-control ABI v${m.virtaxControl.abiVersion} (${m.virtaxControl.dedupRatio}x), per-VM TCX_DROP=+${m.ebpfActivePolicy.policyDroppedPacketsDelta} (attr=${m.ebpfTap.attributedIfaces}), compact ${m.liveCompaction.previousCowDepth}->${m.liveCompaction.newCowDepth}`
     : "";
   console.log(
     `[OK]   ${path} (${totalPassed}/${totalChecks} inv, ${cwf.medianSpeedupVsDumpRestore}x vs pg_dump, ${wsb.medianFirstQuerySpeedup}x warm, ${data.cowMemoryDensity.memorySavingsPct}% post-scan RAM, PrepareCapture ${data.twoPhaseCaptureAB.medianTwoPhaseHookMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseHookMs}ms, TLS ${data.multiplexedTlsContinuity.clientCount}/${data.multiplexedTlsContinuity.clientCount} + ${data.multiplexedTlsContinuity.cancelLatencyMs}ms cancel, SIGKILL ${data.liveSigkillRecovery.scenarios.length}/${data.liveSigkillRecovery.scenarios.length}, shadow gate OK, bisect #11/16 in 4 forks, Parse/Bind 0 drops, ${l?.liveMove ? `2w move ${l.liveMove.durationMs}ms + fo ${l.workerFailover.failoverMs}ms` : "1w CI"}, vxpg_cow ${m.extensionScrub.scrubElapsedMs}ms vs VACUUM ${m.vacuumFreeze.scrubElapsedMs}ms (${m.prepareSpeedupVsVacuum}x, amcheck=0${v2Tag}), eBPF TCX ${m.ebpfTap.totalIfacesSeen ?? m.ebpfTap.attachedIfaces} TAPs / ${m.ebpfTap.totalPgPackets} pg pkts / ${m.ebpfTap.totalPgTcpRst} RST, sha256=${sha256(raw)})`,
@@ -479,7 +485,7 @@ function verifyProof(path, { requireMultiWorker = true, requireV2Features = fals
   return raw;
 }
 
-function verifyExpLStress(path) {
+function verifyExpLStress(path, { minClients = 8, minMoves = 5, minFailovers = 3 } = {}) {
   assert(existsSync(path), `${path}: required 2-worker Exp L stress artifact is missing`);
   if (!existsSync(path)) return "";
   const raw = readFileSync(path, "utf8");
@@ -488,11 +494,11 @@ function verifyExpLStress(path) {
   const l = data.multiWorkerMoveAndFailover;
   assert(Boolean(l) && l.allPassed === true, `${path}: multiWorkerMoveAndFailover.allPassed must be true`);
   assert(l.workerCount >= 2, `${path}: expected >= 2 workers`);
-  assert(l.activeClients >= 8, `${path}: expected >= 8 active TLS Extended Query writers`);
-  assert(l.movesCount >= 5 && Array.isArray(l.moveRuns) && l.moveRuns.length === l.movesCount, `${path}: expected >= 5 live moves`);
+  assert(l.activeClients >= minClients, `${path}: expected >= ${minClients} active TLS Extended Query writers`);
+  assert(l.movesCount >= minMoves && Array.isArray(l.moveRuns) && l.moveRuns.length === l.movesCount, `${path}: expected >= ${minMoves} live moves`);
   assert(
-    l.failoversCount >= 3 && Array.isArray(l.failoverRuns) && l.failoverRuns.length === l.failoversCount,
-    `${path}: expected >= 3 cross-worker failovers`,
+    l.failoversCount >= minFailovers && Array.isArray(l.failoverRuns) && l.failoverRuns.length === l.failoversCount,
+    `${path}: expected >= ${minFailovers} cross-worker failovers`,
   );
   const moveDurs = l.moveRuns.map((r) => r.durationMs);
   const foDurs = l.failoverRuns.map((r) => r.failoverMs);
@@ -531,12 +537,17 @@ const proofCiRaw = verifyProof(proofCi, { requireMultiWorker: false, requireV2Fe
 verifyMirror(benchCi, resolve("site/bench-results-ci-l1.json"), benchCiRaw);
 verifyMirror(proofCi, resolve("site/proof-results-ci-l1.json"), proofCiRaw);
 
-// 2. Active-load 2-Worker NVMe-oF TCP Exp L stress proof (VirtaX 0.1.23, 5x move + 3x failover, 8 TLS writers)
+// 2. Public GitHub Actions 2-Worker NVMe-oF TCP Exp L proof (VirtaX 0.1.23, 2x move + 1x failover, 4 TLS writers, Run 52129371585)
+const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.23.json");
+const proofExpLCiRaw = verifyExpLStress(proofExpLCi, { minClients: 4, minMoves: 2, minFailovers: 1 });
+verifyMirror(proofExpLCi, resolve("site/proof-exp-l-2worker-ci.json"), proofExpLCiRaw);
+
+// 3. Self-hosted Active-Load 2-Worker NVMe-oF TCP Exp L stress proof (VirtaX 0.1.23, 5x move + 3x failover, 8 TLS writers)
 const proofExpL = resolve("docs/proof-exp-l-2worker-0.1.23.json");
-const proofExpLRaw = verifyExpLStress(proofExpL);
+const proofExpLRaw = verifyExpLStress(proofExpL, { minClients: 8, minMoves: 5, minFailovers: 3 });
 verifyMirror(proofExpL, resolve("site/proof-exp-l-2worker.json"), proofExpLRaw);
 
-// 3. 2-Worker NVMe-oF TCP 450k-row / 12-branch proof & benchmark (Exp A-M, 76/76 invariants)
+// 4. 2-Worker NVMe-oF TCP 450k-row / 12-branch proof & benchmark (Exp A-M, 76/76 invariants)
 const bench2w = resolve("docs/bench-results-virtax-0.1.21-l3.json");
 const proof2w = resolve("docs/proof-virtax-0.1.21.json");
 const bench2wRaw = verifyBench(bench2w);

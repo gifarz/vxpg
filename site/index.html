@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>vxpg · Cluster Native Branchable PostgreSQL 17 on Virtax</title>
-  <meta name="description" content="Branchable PostgreSQL 17 on stock Virtax 0.1.23 with native C extension vxpg_cow.so (45.6 ms n=5 scrub, data checksums on, 0 disk reads, 0 pg_amcheck errors), active CO RE eBPF TCX_DROP dataplane (0 PG TCP RSTs), /dev/virtax-control ABI v2 + 64 layer compaction, 314 ms L1 KVM forks, and 360 ms 2 worker live move under 8 active TLS writers." />
+  <meta name="description" content="Branchable PostgreSQL 17 on stock Virtax 0.1.23 with native C extension vxpg_cow.so (56.6 ms n=5 scrub, data checksums on, 681 evictions skipped, 0 disk reads, 0 pg_amcheck errors), per VM CO RE eBPF TCX_DROP (0 PG TCP RSTs), /dev/virtax-control ABI v2 + 64 layer compaction, 303 ms L1 KVM forks, and dual job public GitHub Actions 2 worker live move." />
   <meta property="og:title" content="vxpg · Cluster Native Branchable PostgreSQL 17 on Virtax" />
-  <meta property="og:description" content="Native PG17 C extension (45.6 ms n=5 scrub with checksums on, 0 disk reads), active eBPF TCX_DROP, /dev/virtax-control ABI v2, 64 layer compaction, 314 ms L1 KVM forks, and 5x live 2 worker move (360 ms median) under 8 active TLS writers." />
+  <meta property="og:description" content="Native PG17 C extension (56.6 ms n=5 scrub, checksums on, 681 evictions skipped, 0 disk reads), per VM eBPF TCX_DROP, /dev/virtax-control ABI v2, 64 layer compaction, 303 ms L1 KVM forks, and live 2 worker move in public GitHub Actions CI." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://vxpg.pages.dev/" />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
@@ -52,15 +52,15 @@
 
   <main id="main">
     <section class="container hero">
-      <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>Green L1 KVM CI + 2 Worker Virtax 0.1.23 · 13 Live Proofs</span>
+      <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>All Green Dual Job GHA KVM CI + 2 Worker Virtax 0.1.23 · 13 Live Proofs</span>
       <h1 class="heading-1 hero-title">Branch PostgreSQL like Git.<br/>Hibernate to zero.</h1>
-      <p class="body-3 hero-sub">Cluster native PostgreSQL 17 on stock Virtax 0.1.23: native C extension <code class="ic">vxpg_cow.so</code> (45.6 ms scrub with checksums on, 0 disk reads, multi DB + PRNG reseed), active CO RE eBPF <code class="ic">TCX_DROP</code> dataplane, <code class="ic">/dev/virtax-control</code> ABI v2 + 64 layer compaction, 314 ms L1 KVM forks, and 360 ms 2 worker live move under 8 active TLS writers.</p>
+      <p class="body-3 hero-sub">Cluster native PostgreSQL 17 on stock Virtax 0.1.23: native C extension <code class="ic">vxpg_cow.so</code> (56.6 ms scrub with checksums on, 681 evictions skipped, 0 disk reads, multi DB + PRNG reseed), per VM CO RE eBPF <code class="ic">TCX_DROP</code> dataplane, <code class="ic">/dev/virtax-control</code> ABI v2 + 64 layer compaction, 303 ms L1 KVM forks, and green dual job public GitHub Actions 2 worker live move.</p>
       <div class="hero-actions">
-        <a class="btn btn-primary button-md" href="https://github.com/gifarz/vxpg/actions/runs/52091376010" target="_blank" rel="noopener">View live KVM CI</a>
+        <a class="btn btn-primary button-md" href="https://github.com/gifarz/vxpg/actions/runs/52129371585" target="_blank" rel="noopener">View dual job live CI</a>
         <a class="btn btn-ghost button-md" href="#demo-video">Watch demo video</a>
         <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
-      <p class="caption-4 hero-proof">13 live proofs (Exp A through M v2) · 45.6 ms vxpg_cow.so (checksums on, 0 reads) · active eBPF TCX_DROP · 360 ms 5x live move · 73 of 73 CI tests</p>
+      <p class="caption-4 hero-proof">13 live proofs (Exp A through M v2) · 56.6 ms vxpg_cow.so (681 evicted, 0 reads) · per VM TCX_DROP (attr=2) · green 2 worker GHA CI · 73 of 73 tests</p>
 
       <div class="showcase" role="region" aria-label="Live Virtax execution preview">
         <div class="showcase-grid">
@@ -72,33 +72,33 @@
                 <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="whois">Control + Compact</button>
               </div>
               <div class="pane-actions">
-                <span class="caption-5 t-dim pane-meta">virtax 0.1.23 · 36fa749</span>
+                <span class="caption-5 t-dim pane-meta">virtax 0.1.23 · 7ae8924</span>
                 <button class="copy-btn caption-5" id="showcase-copy-btn" type="button">Copy</button>
               </div>
             </div>
             <pre class="terminal-body" data-showcase-panel="fork"><span class="t-dim">$</span> node dist/cli.js branch main dev --freeze  <span class="t-dim"># Exp M v2 · n=5, data_checksums=on</span>
 
 <span class="t-info">━━━ Native C Extension vxpg_cow.so vs VACUUM FREEZE (L1 KVM 0.1.23) ━━━</span>
-Unfrozen:     scrub=<span class="t-dim">0 ms</span>     | dirtied=<span class="t-warn">5,715</span> | Private_Dirty=<span class="t-warn">+57.70 MiB</span>
-VACUUM FREEZE: scrub=<span class="t-warn">298.5ms</span>  | dirtied=<span class="t-ok">0</span>     | PrepareCapture=<span class="t-warn">365 ms</span>
-vxpg_cow.so:  scrub=<span class="t-ok">45.6 ms</span>  | dirtied=<span class="t-ok">0</span>     | Prepare=<span class="t-ok">123 ms</span> · <span class="t-ok">-87.6%</span> · <span class="t-ok">8.95x</span>
+Unfrozen:     scrub=<span class="t-dim">0 ms</span>     | dirtied=<span class="t-warn">5,715</span> | Private_Dirty=<span class="t-warn">+56.43 MiB</span>
+VACUUM FREEZE: scrub=<span class="t-warn">314.1ms</span>  | dirtied=<span class="t-ok">0</span>     | PrepareCapture=<span class="t-warn">353 ms</span>
+vxpg_cow.so:  scrub=<span class="t-ok">56.6 ms</span>  | dirtied=<span class="t-ok">0</span>     | Prepare=<span class="t-ok">123 ms</span> · <span class="t-ok">-89.8%</span> · <span class="t-ok">3.97x</span>
 
-<span class="t-ok">[pressure]</span> 32MB shared_buffers + 4 writers + appdb: <span class="t-ok">sharedBlksRead=0</span> · <span class="t-ok">0 amcheck</span>
+<span class="t-ok">[pressure]</span> 32MB + churn + appdb: <span class="t-ok">skippedEvicted=681</span> · <span class="t-ok">sharedBlksRead=0</span> · <span class="t-ok">0 amcheck</span>
 <span class="t-ok">[PRNG]</span>     ExecutorStart + ProcessUtility DO $$ reseeded <span class="t-ok">5/5</span> backends</pre>
 
             <pre class="terminal-body hidden" data-showcase-panel="wake"><span class="t-dim">$</span> sudo ./services/ebpf/vxpg-tap-probe --bpf-obj vxpg_tap.bpf.o
-<span class="t-ok">[eBPF]</span> TCX Head (before VirtaX bpf_redirect) · IPv4+IPv6 · 73 TAPs · <span class="t-ok">0 PG RST</span>
-<span class="t-ok">[drop]</span> pg-only policy: :4444 <span class="t-ok">TCX_DROP (+2 pkts / 148 B)</span> | :5432 &amp; :80 <span class="t-ok">OK</span>
+<span class="t-ok">[eBPF]</span> TCX Head + WhoIs attr=<span class="t-ok">2/2</span> VMs · 73 TAPs · 350 PG pkts · <span class="t-ok">0 PG RST</span>
+<span class="t-ok">[drop]</span> single TAP virtax-x1bcabde: :4444 <span class="t-ok">TCX_DROP (+2 / 148 B)</span> | sibling=<span class="t-ok">observe</span>
 
 <span class="t-dim">$</span> node dist/cli.js prove --only-exp-l --clients 8 --moves 5 --failovers 3
-<span class="t-ok">[move]</span> 5x live move <span class="t-ok">360 ms</span> med (298-763 ms) · 3x failover <span class="t-ok">2,762 ms</span> (RPO 2.2-3.1s)
-<span class="t-ok">[TLS]</span>  8/8 active TLS writers · 52 txns / 0 failed / 0 lost / <span class="t-ok">0 drops</span> · amcheck=0</pre>
+<span class="t-ok">[GHA]</span>  2w public CI (4m50s): 2x move <span class="t-ok">669 ms</span> med · 1x failover <span class="t-ok">3,801 ms</span> · 0 drops
+<span class="t-ok">[2w]</span>   5x move <span class="t-ok">360 ms</span> med · 3x failover <span class="t-ok">2,762 ms</span> · 8/8 TLS · 52 txns · <span class="t-ok">amcheck=0</span></pre>
 
             <pre class="terminal-body hidden" data-showcase-panel="whois"><span class="t-dim">$</span> curl -s http://127.0.0.1:9464/virtax-control  <span class="t-dim"># /dev/virtax-control ABI v2</span>
-<span class="t-ok">[ioctl]</span> abiVersion=2 · MOST_LAYERS=64 · HELD/REGIONS/HOLDS · <span class="t-ok">dedup=1.98x</span> (L1) / <span class="t-ok">1.53x</span> (2w)
+<span class="t-ok">[ioctl]</span> abiVersion=2 · MOST_LAYERS=64 · HELD/REGIONS/HOLDS · <span class="t-ok">dedup=1.95x</span> (L1) / <span class="t-ok">2.09x</span> (2w CI)
 
 <span class="t-dim">$</span> node dist/cli.js compact main   <span class="t-dim"># Zero-downtime 64-layer lineage rebase</span>
-<span class="t-ok">[compact]</span> depth <span class="t-ok">4 → 1</span> in 4,568 ms · dbs=[postgres,appdb] · <span class="t-ok">0 dropped TLS sessions</span>
+<span class="t-ok">[compact]</span> depth <span class="t-ok">4 → 1</span> in 3,692 ms · dbs=[postgres,appdb] · <span class="t-ok">0 dropped TLS sessions</span>
 <span class="t-ok">[WAL]</span>     10-kill OS SIGKILL chaos + 3/3 live SIGKILL (incl. secrets) · <span class="t-ok">0 leaks</span></pre>
           </div>
 
@@ -155,16 +155,16 @@ vxpg_cow.so:  scrub=<span class="t-ok">45.6 ms</span>  | dirtied=<span class="t-
     <section class="container metric-section reveal" aria-label="Verified benchmark highlights">
       <div class="grid-4">
         <div class="card card-hover">
-          <div class="heading-4 metric-val metric-accent">45.6 ms · 0 Reads</div>
-          <p class="caption-2 metric-label">Native vxpg_cow.so C extension (n=5, checksums on, 32MB pressure + appdb, 8.95× faster scan, 0 pg_amcheck errors)</p>
+          <div class="heading-4 metric-val metric-accent">56.6 ms · 681 Skipped</div>
+          <p class="caption-2 metric-label">Native vxpg_cow.so C extension (n=5, checksums on, 681 evictions skipped, 0 disk reads, 0 pg_amcheck errors)</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">314 ms · 98.8%</div>
-          <p class="caption-2 metric-label">Public GitHub Actions L1 KVM CI idle fork (314 ms), post scan CoW RAM saved (98.8%), and active eBPF TCX_DROP (+2 drops / 0 RST)</p>
+          <div class="heading-4 metric-val">303 ms · 91.0%</div>
+          <p class="caption-2 metric-label">Public GitHub Actions L1 KVM idle fork (303 ms), CoW RAM saved (91.0%), and per VM TCX_DROP (attr=2, +2 drops, 0 RST)</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">360 ms · 8/8 TLS</div>
-          <p class="caption-2 metric-label">5× live 2 worker move (360 ms median) &amp; 3× failover (2,762 ms) under 8 active TLS writers, 0 lost txns, 0 drops, amcheck=0</p>
+          <div class="heading-4 metric-val">669 ms GHA · 360 ms</div>
+          <p class="caption-2 metric-label">2 worker live move &amp; failover in public GHA CI (4m50s, 2× ABI v2 2.09×) + self hosted 8 writer 5× move / 3× failover stress</p>
         </div>
         <div class="card card-hover">
           <div class="heading-4 metric-val">73 / 73 · ABI v2</div>
@@ -206,7 +206,7 @@ vxpg_cow.so:  scrub=<span class="t-ok">45.6 ms</span>  | dirtied=<span class="t-
             </svg>
           </span>
           <h3 class="title-1" style="margin-bottom:8px">Native vxpg_cow.so C extension &amp; Guest hooks</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">PostgreSQL 17 C extension (<code class="ic">extensions/vxpg_cow</code>) keys relations by full <code class="ic">RelFileLocator</code>, checks <code class="ic">BufTableLookup</code> for 0 disk reads across every database (<code class="ic">postgres</code> + <code class="ic">appdb</code>, 45.6 ms with checksums on, 0 <code class="ic">verify_heapam</code> errors), and reseeds cloned PRNGs via <code class="ic">ExecutorStart_hook</code> and <code class="ic">ProcessUtility_hook</code>.</p>
+          <p class="body-6" style="color:var(--ink-3);margin:0">PostgreSQL 17 C extension (<code class="ic">extensions/vxpg_cow</code>) keys relations by full <code class="ic">RelFileLocator</code>, checks <code class="ic">BufTableLookup</code> for 0 disk reads even while skipping 681 live evictions across <code class="ic">postgres</code> + <code class="ic">appdb</code> (56.6 ms with checksums on, 0 <code class="ic">verify_heapam</code> errors), and reseeds cloned PRNGs via <code class="ic">ExecutorStart_hook</code> and <code class="ic">ProcessUtility_hook</code>.</p>
         </article>
         <article class="card card-hover">
           <span class="icon-tile" aria-hidden="true">
@@ -277,7 +277,7 @@ vxpg_cow.so:  scrub=<span class="t-ok">45.6 ms</span>  | dirtied=<span class="t-
         <article class="card card-hover">
           <span class="step-num caption-3">01</span>
           <h3 class="title-1" style="margin-bottom:8px">Register services</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Paste the pinned <code class="ic">36fa749</code> GHCR snippet into <code class="ic">cluster.toml</code> and run <code class="ic">virtax-install up</code>. Start <code class="ic">vxpg-tap-probe</code> for active TCX eBPF and <code class="ic">/dev/virtax-control</code> telemetry.</p>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Paste the pinned <code class="ic">7ae8924</code> GHCR snippet into <code class="ic">cluster.toml</code> and run <code class="ic">virtax-install up</code>. Start <code class="ic">vxpg-tap-probe</code> for per VM TCX eBPF and <code class="ic">/dev/virtax-control</code> telemetry.</p>
         </article>
         <article class="card card-hover">
           <span class="step-num caption-3">02</span>
@@ -294,43 +294,43 @@ vxpg_cow.so:  scrub=<span class="t-ok">45.6 ms</span>  | dirtied=<span class="t-
 
     <section class="container section section-sep reveal" id="benchmarks">
       <div class="section-head">
-        <span class="caption-3 badge">Measured evidence · L1 KVM CI + 2 Worker Virtax 0.1.23</span>
-        <h2 class="heading-2">All 13 live proofs verified across three bundles</h2>
-        <p class="body-3 section-sub">Synchronized artifacts (commit <code class="ic">36fa749</code>, VirtaX <code class="ic">0.1.23</code>) verified on free GitHub Actions <code class="ic">ubuntu-26.04</code> L1 KVM (run <a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/52091376010" target="_blank" rel="noopener">52091376010</a>) and a 2 worker NVMe oF TCP cluster. <a class="doc-link" href="bench-results-ci-l1.json">L1 Bench JSON</a> · <a class="doc-link" href="proof-results-ci-l1.json">L1 Proof v2 JSON</a> · <a class="doc-link" href="proof-exp-l-2worker.json">2w Exp L Stress JSON</a> · <a class="doc-link" href="proof-results.json">2w 450k Proof JSON</a>.</p>
+        <span class="caption-3 badge">Measured evidence · Dual Job GHA KVM CI + 2 Worker Virtax 0.1.23</span>
+        <h2 class="heading-2">All 13 live proofs verified across four bundles</h2>
+        <p class="body-3 section-sub">Synchronized artifacts (commit <code class="ic">7ae8924</code>, VirtaX <code class="ic">0.1.23</code>) verified in all green dual job public GitHub Actions KVM CI (run <a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/52129371585" target="_blank" rel="noopener">52129371585</a>: L1 KVM in 6m51s + 2 worker NVMe oF TCP in 4m50s) and our self hosted 2 worker stress cluster. <a class="doc-link" href="bench-results-ci-l1.json">L1 Bench JSON</a> · <a class="doc-link" href="proof-results-ci-l1.json">L1 Proof v2 JSON</a> · <a class="doc-link" href="proof-exp-l-2worker-ci.json">GHA 2w Exp L JSON</a> · <a class="doc-link" href="proof-exp-l-2worker.json">Self Hosted 5x Exp L JSON</a> · <a class="doc-link" href="proof-results.json">2w 450k Proof JSON</a>.</p>
       </div>
       <div class="card" style="margin-bottom:24px">
         <div class="grid-3">
           <div class="card-inner">
-            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp M v2 · vxpg_cow.so + TCX_DROP + Compact</div>
-            <div class="title-1" style="margin-bottom:8px">45.6 ms (n=5) · 0 Reads · +2 Drops</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">With <code class="ic">data_checksums=on</code>, <code class="ic">vxpg_cow.so</code> scrubbed 80k tuples in 45.6 ms vs 298.5 ms (6.55×, 8.95× scan, 0 <code class="ic">amcheck</code>); under 32MB pressure + 4 writers + <code class="ic">appdb</code> hit 0 disk reads; <code class="ic">/dev/virtax-control</code> ABI v2 (1.98× dedup); active <code class="ic">TCX_DROP</code> dropped :4444 (+2 pkts, 0 PG RST); live compact 4→1 (0 TLS drops).</p>
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp M v2 · vxpg_cow.so + Per VM TCX_DROP + Compact</div>
+            <div class="title-1" style="margin-bottom:8px">56.6 ms (n=5) · 681 Evicted · 0 Reads</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">With <code class="ic">data_checksums=on</code>, <code class="ic">vxpg_cow.so</code> scrubbed 80k tuples in 56.6 ms vs 314.1 ms (5.55×, -89.8% Private Dirty, 0 <code class="ic">amcheck</code>); 32MB churn skipped 681 evictions with 0 disk reads; per VM <code class="ic">TCX_DROP</code> targeted single TAP <code class="ic">virtax-x1bcabde</code> (attr=2, +2 drops, sibling observe, 0 RST); ABI v2 1.95×; live compact 4→1 (3.69 s, 0 drops).</p>
           </div>
           <div class="card-inner">
-            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp L · Active load 2 worker move &amp; failover</div>
-            <div class="title-1" style="margin-bottom:8px">5× move 360 ms · 3× failover 2.76 s</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Under 8 active TLS Extended Query writers over NVMe oF TCP (VirtaX 0.1.23), 5× live <code class="ic">machine.move()</code> averaged 360 ms median (298 to 763 ms) and 3× failover 2,762 ms (RPO 2.2 to 3.1 s) with 52 committed txns, 0 failed, 0 lost, 0 drops, sum=100,000, 0 <code class="ic">amcheck</code> errors, and 2× <code class="ic">/dev/virtax-control</code> ABI v2.</p>
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp L · Public GHA + Self Hosted 2 Worker Move</div>
+            <div class="title-1" style="margin-bottom:8px">GHA 669 ms · 5× Stress 360 ms</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Public GitHub Actions 2 worker NVMe oF TCP (run 52129371585, 4m50s): 2× move 669 ms med (466 to 871 ms) + failover 3,801 ms under 4 active TLS writers (2× ABI v2 2.09×). Self hosted 8 writer stress: 5× move 360 ms med + 3× failover 2,762 ms (52 txns, 0 drops/lost, 0 <code class="ic">amcheck</code>).</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp C · CoW RAM density (symmetric scan)</div>
-            <div class="title-1" style="margin-bottom:8px">98.8% L1 · 80.2% 12 branch 2w</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">After every branch on both sides ran the identical full table scan, L1 KVM saved 98.8% host RAM (2.40 vs 199.38 MiB/branch, 4/4 verified) and 2 worker L3 saved 80.2% across 12 branches (40.25 vs 203.54 MiB/branch, 12/12 verified).</p>
+            <div class="title-1" style="margin-bottom:8px">91.0% L1 · 80.2% 12 branch 2w</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">After every branch on both sides ran the identical full table scan, L1 KVM saved 91.0% host RAM (16.45 vs 183.62 MiB/branch, 4/4 verified) and 2 worker L3 saved 80.2% across 12 branches (40.25 vs 203.54 MiB/branch, 12/12 verified).</p>
           </div>
         </div>
         <div class="grid-3" style="margin-top:16px">
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp A · Live under load fork</div>
-            <div class="title-1" style="margin-bottom:8px">76/76 pass · 2.42 s L1 / 7.80× 2w</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">L1 KVM forked in 2,423 ms vs 9,391 ms <code class="ic">pg_dump</code> (4.01×, 38/38 inv). 2w 212.7 MiB / 8 writers hit 76/76 inv, 1,166 committed / 0 failed, 9,622 ms vs 91,208 ms (7.80× median / 9.48× ratio), proving backend kill, slot drop, subscription disable, and uncommitted txn isolation.</p>
+            <div class="title-1" style="margin-bottom:8px">1.01 s L1 (12.74×) · 76/76 2w</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">L1 KVM forked in 1,006 ms vs 12,626 ms <code class="ic">pg_dump</code> (12.74×, max writer gap 516 ms, 38/38 inv). 2w 212.7 MiB / 8 writers hit 76/76 inv, 1,166 committed / 0 failed, 9,622 ms vs 91,208 ms (7.80× median / 9.48× ratio), proving backend kill, slot drop, subscription disable, and uncommitted txn isolation.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp B + D · Warm cache &amp; PrepareCapture</div>
-            <div class="title-1" style="margin-bottom:8px">109.5 ms warm · 13 ms hook (41×)</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">L1 KVM warm first query ran in 109.5 ms (0 reads) vs 391.1 ms cold (3.58×; repeats 11.6 vs 9.9 ms). Two phase <code class="ic">PrepareCapture</code> cut hook time to 13 ms vs 536 ms on L1 (faster e2e 3.33 s vs 3.44 s) and 35 ms vs 3,504 ms on 2w.</p>
+            <div class="title-1" style="margin-bottom:8px">131.9 ms warm · 5 ms hook (88×)</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">L1 KVM warm first query ran in 131.9 ms (0 reads) vs 513.7 ms cold (3.90×; repeats 10.25 vs 12.47 ms). Two phase <code class="ic">PrepareCapture</code> cut hook time to 5 ms vs 440 ms on L1 (e2e 1.83 s vs 1.52 s) and 35 ms vs 3,504 ms on 2w.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp E + K · TLS + Parse/Bind</div>
             <div class="title-1" style="margin-bottom:8px">4/4 &amp; Parse/Bind · 0 drops</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">4 persistent <code class="ic">sslmode=require</code> sessions plus real PG17 named <code class="ic">vxpg_live_stmt</code> &amp; <code class="ic">SET TimeZone</code> survived Hibernate to Wake and Promote with 0 drops (2+2 rehydrated) plus 48 ms L1 / 80 ms 2w <code class="ic">CancelRequest</code> and automatic session pinning.</p>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">4 persistent <code class="ic">sslmode=require</code> sessions plus real PG17 named <code class="ic">vxpg_live_stmt</code> &amp; <code class="ic">SET TimeZone</code> survived Hibernate to Wake and Promote with 0 drops (2+2 rehydrated) plus 49 ms L1 / 80 ms 2w <code class="ic">CancelRequest</code> and automatic session pinning.</p>
           </div>
         </div>
         <div class="grid-3" style="margin-top:16px">
@@ -346,48 +346,48 @@ vxpg_cow.so:  scrub=<span class="t-ok">45.6 ms</span>  | dirtied=<span class="t-
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp F + H · SIGKILL WAL &amp; Bisect</div>
-            <div class="title-1" style="margin-bottom:8px">3/3 live kill · #11/16 in 2.43 s</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">3/3 live cluster OS <code class="ic">kill -9</code> scenarios (including Secret Store rotation) recovered in 27 to 142 ms with 0 leaks (plus 10 kill CI chaos matrix); O(log N) CoW Point bisection isolated Point 11 of 16 in strictly 4 forks (2.43 s L1 / 8.37 s 2w).</p>
+            <div class="title-1" style="margin-bottom:8px">3/3 live kill · #11/16 in 2.22 s</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">3/3 live cluster OS <code class="ic">kill -9</code> scenarios (including Secret Store rotation) recovered in 28 to 157 ms with 0 leaks (plus 10 kill CI chaos matrix); O(log N) CoW Point bisection isolated Point 11 of 16 in strictly 4 forks (2.22 s L1 / 8.37 s 2w).</p>
           </div>
         </div>
       </div>
       <div class="card">
-        <div class="caption-3" style="color:var(--ink-3);margin-bottom:14px">GitHub Actions ubuntu 26.04 L1 KVM micro benchmarks (n=3, VirtaX 0.1.23, run 52091376010)</div>
+        <div class="caption-3" style="color:var(--ink-3);margin-bottom:14px">GitHub Actions ubuntu 26.04 L1 KVM micro benchmarks (n=3, VirtaX 0.1.23, run 52129371585)</div>
         <div class="bench-list">
           <div class="bench-row">
             <span class="body-5">Cold OCI Postgres boot</span>
             <div class="bench-track"><div class="bench-fill" style="width:100%"></div></div>
-            <span class="bench-ms body-4">2,230 ms</span>
+            <span class="bench-ms body-4">2,629 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Wake on Connect (TLS psql)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:20.4%"></div></div>
-            <span class="bench-ms body-4 metric-accent">456 ms</span>
-          </div>
-          <div class="bench-row">
-            <span class="body-5">Hibernate (CHECKPOINT)</span>
-            <div class="bench-track"><div class="bench-fill" style="width:17.5%"></div></div>
-            <span class="bench-ms body-4">391 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:17.7%"></div></div>
+            <span class="bench-ms body-4 metric-accent">466 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Warm pinned template</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:14.3%"></div></div>
-            <span class="bench-ms body-4 metric-accent">318 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:13.3%"></div></div>
+            <span class="bench-ms body-4 metric-accent">349 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Idle template branch fork</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:14.1%"></div></div>
-            <span class="bench-ms body-4 metric-accent">314 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:11.5%"></div></div>
+            <span class="bench-ms body-4 metric-accent">303 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Wake (API to running)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:12.6%"></div></div>
-            <span class="bench-ms body-4 metric-accent">282 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:11.2%"></div></div>
+            <span class="bench-ms body-4 metric-accent">295 ms</span>
+          </div>
+          <div class="bench-row">
+            <span class="body-5">Hibernate (CHECKPOINT)</span>
+            <div class="bench-track"><div class="bench-fill" style="width:9.2%"></div></div>
+            <span class="bench-ms body-4">243 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Point capture (LSN aware)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:11.8%"></div></div>
-            <span class="bench-ms body-4 metric-accent">263 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:4.6%"></div></div>
+            <span class="bench-ms body-4 metric-accent">122 ms</span>
           </div>
         </div>
       </div>
@@ -399,14 +399,14 @@ vxpg_cow.so:  scrub=<span class="t-ok">45.6 ms</span>  | dirtied=<span class="t-
           <div>
             <span class="badge badge-warn caption-3" style="margin-bottom:16px">PostgreSQL 17 C extension + kernel CoW</span>
             <h2 class="heading-4" style="margin-bottom:16px">In memory shared buffers scrubbing without VACUUM FREEZE</h2>
-            <p class="body-3" style="color:var(--ink-3);margin:0">Unfrozen PostgreSQL tuple hint bits (<code class="ic">HEAP_XMIN_COMMITTED</code>) dirty 5,715 of 5,715 heap pages on the first read only scan of every CoW fork, faulting +50 to +58 MiB of <code class="ic">Private_Dirty</code> RAM per fork. Instead of paying a full table <code class="ic">VACUUM FREEZE</code> scan, <code class="ic">vxpg_cow.so</code> verifies buffer residency via <code class="ic">BufTableLookup</code> (0 disk reads across <code class="ic">postgres</code> and <code class="ic">appdb</code> under 32MB pressure) and settles hint bits in 45.6 ms (n=5, <code class="ic">data_checksums=on</code>, 6.55× faster) or 13.46 ms (<code class="ic">checksums=off</code>, 122.1× faster) with 0 <code class="ic">verify_heapam</code> corruptions.</p>
+            <p class="body-3" style="color:var(--ink-3);margin:0">Unfrozen PostgreSQL tuple hint bits (<code class="ic">HEAP_XMIN_COMMITTED</code>) dirty 5,715 of 5,715 heap pages on the first read only scan of every CoW fork, faulting +50 to +56 MiB of <code class="ic">Private_Dirty</code> RAM per fork. Instead of paying a full table <code class="ic">VACUUM FREEZE</code> scan, <code class="ic">vxpg_cow.so</code> verifies buffer residency via <code class="ic">BufTableLookup</code> (skipping 681 live evictions with 0 disk reads across <code class="ic">postgres</code> and <code class="ic">appdb</code> under 32MB pressure) and settles hint bits in 56.6 ms (n=5, <code class="ic">data_checksums=on</code>, 5.55× faster) or 13.46 ms (<code class="ic">checksums=off</code>, 122.1× faster) with 0 <code class="ic">verify_heapam</code> corruptions.</p>
           </div>
           <div class="code-box" style="margin:0">
-            <div class="code-head caption-4"><span>Exp M v2 · Live L1 KVM CI (n=5, data_checksums=on, 36fa749)</span></div>
-            <pre>Unfrozen       scrub=0 ms      dirtied=5,715  +57.70 MiB (3,106 ms)
-VACUUM FREEZE  scrub=298.52ms  dirtied=0      prepare=365 ms
-vxpg_cow.so    scrub=45.60 ms  dirtied=0      prepare=123 ms · -87.6% · 8.95x
-32MB+appdb: sharedBlksRead=0 · amcheck=0 · ABI v2 1.98x · TCX_DROP +2</pre>
+            <div class="code-head caption-4"><span>Exp M v2 · Live L1 KVM CI (n=5, data_checksums=on, 7ae8924)</span></div>
+            <pre>Unfrozen       scrub=0 ms      dirtied=5,715  +56.43 MiB (1,204 ms)
+VACUUM FREEZE  scrub=314.06ms  dirtied=0      prepare=353 ms
+vxpg_cow.so    scrub=56.60 ms  dirtied=0      prepare=123 ms · -89.8% · 3.97x
+32MB+appdb: skippedEvicted=681 · sharedBlksRead=0 · amcheck=0 · attr=2</pre>
           </div>
         </div>
       </div>
@@ -420,7 +420,7 @@ vxpg_cow.so    scrub=45.60 ms  dirtied=0      prepare=123 ms · -87.6% · 8.95x
       <div class="faq-list">
         <details class="faq-item">
           <summary class="title-2">How does vxpg_cow.so eliminate read only CoW faults in milliseconds instead of a full VACUUM FREEZE?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">Unfrozen PostgreSQL heap pages set visibility hint bits on the first read only scan, dirtying every 8 KiB Postgres page in shared buffers and triggering 4 KiB CoW copy ups in <code class="ic">virtax_host.ko</code>. Instead of scanning every disk block with <code class="ic">VACUUM FREEZE</code>, <code class="ic">vxpg_cow.so</code> checks residency via <code class="ic">BufTableLookup</code> (0 disk reads across every database including <code class="ic">appdb</code>) and runs PostgreSQL's own <code class="ic">HeapTupleSatisfiesVisibility()</code> in 45.6 ms (n=5, <code class="ic">data_checksums=on</code>, 6.55× faster) or 13.46 ms (<code class="ic">checksums=off</code>, 122.1× faster), cutting dirtied blocks from 5,715 to 0 with 0 <code class="ic">verify_heapam</code> corruptions and up to 98.8% L1 / 80.2% 2 worker post scan RAM savings.</p>
+          <p class="faq-body body-6">Unfrozen PostgreSQL heap pages set visibility hint bits on the first read only scan, dirtying every 8 KiB Postgres page in shared buffers and triggering 4 KiB CoW copy ups in <code class="ic">virtax_host.ko</code>. Instead of scanning every disk block with <code class="ic">VACUUM FREEZE</code>, <code class="ic">vxpg_cow.so</code> checks residency via <code class="ic">BufTableLookup</code> (skipping 681 live evictions with 0 disk reads across every database including <code class="ic">appdb</code>) and runs PostgreSQL's own <code class="ic">HeapTupleSatisfiesVisibility()</code> in 56.6 ms (n=5, <code class="ic">data_checksums=on</code>, 5.55× faster) or 13.46 ms (<code class="ic">checksums=off</code>, 122.1× faster), cutting dirtied blocks from 5,715 to 0 with 0 <code class="ic">verify_heapam</code> corruptions and up to 91.0% L1 / 80.2% 2 worker post scan RAM savings.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">Do open psql connections and prepared statements survive Hibernate, Live Move, Failover, and Promote?<span class="faq-plus">+</span></summary>
@@ -446,10 +446,10 @@ vxpg_cow.so    scrub=45.60 ms  dirtied=0      prepare=123 ms · -87.6% · 8.95x
     </section>
 
     <section class="container section section-sep reveal" style="text-align:center;display:flex;flex-direction:column;align-items:center;gap:24px">
-      <h2 class="heading-2" style="max-width:680px">Verify all 13 proofs in 60 seconds or inspect the live KVM CI run</h2>
-      <p class="body-3 section-sub" style="max-width:680px">Open source under the MIT license with four permanent public container images, active CO RE eBPF TCX + <code class="ic">/dev/virtax-control</code> ABI v2 telemetry, and 73 of 73 green CI tests.</p>
+      <h2 class="heading-2" style="max-width:680px">Verify all 13 proofs in 60 seconds or inspect the dual job live CI run</h2>
+      <p class="body-3 section-sub" style="max-width:680px">Open source under the MIT license with four permanent public container images, per VM CO RE eBPF TCX + <code class="ic">/dev/virtax-control</code> ABI v2 telemetry, and 73 of 73 green CI tests.</p>
       <div class="hero-actions">
-        <a class="btn btn-primary button-md" href="https://github.com/gifarz/vxpg/actions/runs/52091376010" target="_blank" rel="noopener">View live KVM CI</a>
+        <a class="btn btn-primary button-md" href="https://github.com/gifarz/vxpg/actions/runs/52129371585" target="_blank" rel="noopener">View dual job live CI</a>
         <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
     </section>

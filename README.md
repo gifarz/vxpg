@@ -7,7 +7,9 @@ Branchable, scale-to-zero PostgreSQL 17 co-designed with stock VirtaX (`0.1.21`�
 [![Demo Video](https://img.shields.io/badge/Demo_Video-1080p_MP4-10b981)](https://vxpg.pages.dev/vxpg-demo.mp4)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-- **Public Live L1 KVM CI (VirtaX `0.1.23`, Linux `7.0`):** [`actions/runs/52091376010`](https://github.com/gifarz/vxpg/actions/runs/52091376010) (`7m33s`, 100% green — bootstraps stock VirtaX `0.1.23`, loads `vxpg_tap.bpf.o`, runs `bench (n=3)` + `Exp A–K` + `Exp M v2` with `vxpg_cow.so` `n=5`, `data_checksums=on`, active `TCX_DROP`, `/dev/virtax-control` ABI v2, and live multi-DB compaction).
+- **All-Green Dual-Job Public GitHub Actions KVM CI (VirtaX `0.1.23`, commit `7ae8924`):** [`actions/runs/52129371585`](https://github.com/gifarz/vxpg/actions/runs/52129371585) — **BOTH** jobs green in one run:
+  - **Job 1 (`Live VirtaX L1 KVM Proof`, `6m51s`):** `bench (n=3)` (`303 ms` idle fork) + `Exp A–K` + `Exp M v2` (`vxpg_cow.so` `n=5` `data_checksums=on`, `buffersSkippedEvicted = 681` with `sharedBlksRead = 0`, targeted single-TAP per-VM `TCX_DROP` via `WhoIs` with `attributedIfaces = 2` & `siblingUnrestrictedObserved = true`, `/dev/virtax-control` ABI v2, live depth `4→1` compaction).
+  - **Job 2 (`Live 2-Worker NVMe-oF TCP Proof`, `4m50s`):** Nested 2-worker VirtaX `0.1.23` cluster over L1 `nvmet-tcp` (`2× live move 669 ms med` + `1× failover 3,801 ms`, `4/4` active TLS Extended Query writers, `0` drops/lost txns, `pg_amcheck = 0`, `2× /dev/virtax-control` ABI v2 `2.09×` dedup).
 - **Demo Video (1080p):** [`vxpg-demo.mp4`](https://vxpg.pages.dev/vxpg-demo.mp4) ([GitHub Release](https://github.com/gifarz/vxpg/releases/tag/v1.0.0)) · **Docs & Tutorial Site:** [`vxpg.pages.dev`](https://vxpg.pages.dev) · **Full 13-Experiment Matrix:** [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) · **Upstream VirtaX Findings:** [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md) · **CLI Reference:** [`docs/CLI.md`](docs/CLI.md) · **Reproduce:** [`docs/REPRODUCE.md`](docs/REPRODUCE.md).
 
 ## Verify Offline in 60 Seconds
@@ -16,7 +18,7 @@ Branchable, scale-to-zero PostgreSQL 17 co-designed with stock VirtaX (`0.1.21`�
 npm ci && npm run build && npm test && npm run verify:evidence
 ```
 
-Runs `49` TypeScript tests (including an adversarial 10-kill OS `SIGKILL` chaos matrix and 65-generation CoW compaction test; plus `24` Go/eBPF tests and live PG 17.12 `vxpg_cow.so` container tests in CI = **`73/73`**) and recomputes every median, ratio, invariant, `/dev/virtax-control` ABI v2 check, active `TCX_DROP` assertion, 2-worker `5× move + 3× failover` stress metric, and all 5 byte-for-byte `docs/` ↔ `site/` mirrors offline.
+Runs `49` TypeScript tests (including an adversarial 10-kill OS `SIGKILL` chaos matrix and 65-generation CoW compaction mock test; plus `24` Go/eBPF tests and live PG 17.12 `vxpg_cow.so` container tests in CI = **`73/73`**) and recomputes every median, ratio, invariant, `buffersSkippedEvicted > 0`, per-VM `TCX_DROP` (`attributedIfaces >= 2`), `/dev/virtax-control` ABI v2 check, both public GHA and self-hosted 2-worker `Exp L` receipts, and all **6** byte-for-byte `docs/` ↔ `site/` mirrors offline.
 
 ---
 
@@ -29,15 +31,15 @@ Profiling `/dev/virtax-memory` via `/proc/<vmm_pid>/smaps_rollup`, `minflt`, `/d
 - **Zero-disk-read, rewrite-safe multi-DB scrubber (`vxpg_scrub_shared_buffers()`):** flushes commit WAL once, keys heap relations by full `RelFileLocator` (`spcOid`, `dbOid`, `relNumber`) with a post-`try_relation_open()` `rd_locator` rewrite guard, re-verifies buffer residency via `BufTableLookup` under `BufMappingPartitionLock` immediately before reading, and settles hint bits under `BUFFER_LOCK_SHARE` via PostgreSQL's own `HeapTupleSatisfiesVisibility()`. `vxpg-guest` automatically loops over every non-template database (`datallowconn AND NOT datistemplate`, e.g. `postgres` + `appdb`).
 - **Full PRNG reseed coverage (`vxpg_bump_fork_epoch()` + `ExecutorStart_hook` + `ProcessUtility_hook`):** bumps an atomic shmem `fork_epoch` inside `HOOK_AFTER_START_FROM_POINT`; every existing or new backend detects the delta on both query execution and pure utility blocks (`DO $$ ... $$`) and reseeds `pg_global_prng_state` + SQL `random()` via `pg_strong_random()`.
 
-### Live `Exp M v2` Results (`n = 5`, `data_checksums = on`, `80,000` rows, `ghcr.io/gifarz/vxpg/pg17:36fa749`, L1 KVM CI)
+### Live `Exp M v2` Results (`n = 5`, `data_checksums = on`, `80,000` rows, `ghcr.io/gifarz/vxpg/pg17:7ae8924`, Public L1 KVM CI Run [`52129371585`](https://github.com/gifarz/vxpg/actions/runs/52129371585))
 
 | Mode (Clean Pre-Capture VM, `data_checksums=on`) | Pre-Capture Scrub (`n=5` med) | `PrepareCapture` Total | Fork `SELECT` Dirtied | Fork VMM `Private_Dirty` | Fork `SELECT` Latency | `pg_amcheck` (`verify_heapam` + `bt_index_check`) |
 |---|---:|---:|---:|---:|---:|---:|
-| Unfrozen baseline | `0 ms` | `0 ms` | `5,715` | `+57.70 MiB` | `3,106.5 ms` | — |
-| `VACUUM (FREEZE, ANALYZE)` | `298.52 ms` | `365 ms` | `0` | `+2.41 MiB` | `302.4 ms` | — |
-| **`vxpg_cow.so` in-memory scrub** | **`45.60 ms` (`6.55×` faster)** | **`123 ms`** | **`0`** | **`+7.16 MiB` (`-87.6%`)** | **`347.2 ms` (`8.95×` faster)** | **`0` corruptions** |
+| Unfrozen baseline | `0 ms` | `0 ms` | `5,715` | `+56.43 MiB` | `1,203.9 ms` | — |
+| `VACUUM (FREEZE, ANALYZE)` | `314.06 ms` | `353 ms` | `0` | `+2.70 MiB` | `280.5 ms` | — |
+| **`vxpg_cow.so` in-memory scrub** | **`56.60 ms` (`5.55×` faster)** | **`123 ms`** | **`0`** | **`+5.73 MiB` (`-89.8%`)** | **`303.2 ms` (`3.97×` faster)** | **`0` corruptions** |
 
-- **Memory-pressure & multi-DB sub-proof (`32MB` `shared_buffers` < `44 MiB` table, `data_checksums=on`, 4 concurrent writers committing `140` txns during scrub, `CREATE DATABASE appdb`):** scanned `2,831 / 5,358` resident heap blocks (partial residency verified), **`sharedBlksRead = 0`**, scrubbed `["postgres", "appdb"]`, `appdb` post-scrub dirtied blocks = **`0`**, `verify_heapam = 0`, `bt_index_check = ok`, and `ProcessUtility_hook` reseeded PRNG on `DO $$` in `appdb`. *(On stock `data_checksums=off` in our 2-worker `0.1.21` run, `vxpg_cow.so` ran in `13.46 ms` vs `1,643.5 ms` `VACUUM FREEZE` — `122.1×` faster; with `data_checksums=on`, Postgres emits `FPI_FOR_HINT` WAL records safely.)*
+- **Memory-pressure, live eviction guard & multi-DB sub-proof (`32MB` `shared_buffers` < `44 MiB` table, `data_checksums=on`, 4 concurrent writers committing `140` txns + 3 concurrent `enable_seqscan=off` Index Scan eviction churners bypassing PostgreSQL's `BAS_BULKREAD` ring buffer, `CREATE DATABASE appdb`):** scanned `2,829 / 5,358` resident heap blocks (partial residency verified), **`buffersSkippedEvicted = 681`** (`BufTableLookup` eviction guard actively fired 681 times!), **`sharedBlksRead = 0`**, scrubbed `["postgres", "appdb"]`, `appdb` post-scrub dirtied blocks = **`0`**, `verify_heapam = 0`, `bt_index_check = ok`, and `ProcessUtility_hook` reseeded PRNG on `DO $$` in `appdb`. *(On stock `data_checksums=off` in our 2-worker `0.1.21` run, `vxpg_cow.so` ran in `13.46 ms` vs `1,643.5 ms` `VACUUM FREEZE` — `122.1×` faster; with `data_checksums=on`, Postgres emits `FPI_FOR_HINT` WAL records safely.)*
 
 ---
 
@@ -45,10 +47,10 @@ Profiling `/dev/virtax-memory` via `/proc/<vmm_pid>/smaps_rollup`, `minflt`, `/d
 
 Because VirtaX runs `vxpg-host` unprivileged (`virtax-vxpg-host`), kernel dataplane control and `/dev/virtax-control` (`0600 root:root`) are privilege-separated into `services/ebpf/vxpg-tap-probe`:
 
-- **Active CO-RE eBPF TCX (`services/ebpf/vxpg_tap.bpf.c`):** attaches at **`Anchor: link.Head()`** on `tcx/ingress` + `tcx/egress` (running ahead of VirtaX's own `bpf_redirect` program on `virtax-x<hex>` TAPs; see [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md#10-virtax-tap-tcx-ingress-bpf_redirect-short-circuiting-tail-attached-programs)). Supports IPv4 + IPv6, tracks per-CPU RX/TX bytes, PG `:5432` RSTs, and monotonic `last_pg_ns` (`idleSeconds` wired directly into `src/proxy.ts`'s auto-hibernate reaper so active direct/tunnel clients are never hibernated mid-query), and enforces a per-TAP `tap_policy` BPF map (`pg-only` permits `:5432` + `169.254.169.254:80` and executes **`TCX_DROP`** on unauthorized outbound TCP ports).
-  - **Live negative-control proof (L1 KVM CI Run `52091376010`):** baseline `forkA → forkB:4444` reachable → `POST /tap-policy {"mode":"pg-only"}` dropped `:4444` in kernel (**`+2` `TCX_DROP` packets / `148` B**) while `:5432` and `169.254.169.254:80` stayed reachable; `73` TAPs observed, `334` PG wire packets (`RX` + `TX` metered), **`0` PG TCP RSTs** (`deltaPgTcpRstDuringMoveOrWake = 0`).
-- **Exact `/dev/virtax-control` ABI v2 ioctls (`services/ebpf/virtax_control_linux.go`):** calls VirtaX's `HELD` (`0xc028780c`), `REGIONS` (`0xc0287810`), and `HOLDS` (`0xc0607808`) ioctls directly against `virtax_host.ko` (`MOST_LAYERS = 64`), verified live on L1 KVM (`ABI v2`, `3` layers, `dedupRatio = 1.98×`) and on **both** workers during 2-worker `Exp L` (`dedupRatio = 1.53×`).
-- **64-Layer CoW Ceiling Guard & Zero-Downtime Compaction (`vxpg compact`):** tracks `cowDepth` per branch/Point in SQLite WAL, blocks/auto-compacts before VirtaX's 64-layer ceiling, and rebases multi-DB branches onto a fresh depth-1 base disk while keeping open TLS Extended Query clients alive. **Mock vs. live scope:** the full **65-generation** auto-compaction ceiling test runs against the depth-enforcing fake control plane in [`test/compact.test.ts`](test/compact.test.ts), while **live VirtaX `0.1.23`** proves a real multi-DB depth **`4 → 1`** compaction (`4,568 ms`, `["postgres", "appdb"]`, `0` dropped TLS sessions) in Exp M v2.
+- **Active CO-RE eBPF TCX with Per-VM `WhoIs` TAP Attribution (`services/ebpf/vxpg_tap.bpf.c`):** attaches at **`Anchor: link.Head()`** on `tcx/ingress` + `tcx/egress` (running ahead of VirtaX's own `bpf_redirect` program on `virtax-x<hex>` TAPs; see [`docs/UPSTREAM_FINDINGS.md`](docs/UPSTREAM_FINDINGS.md#10-virtax-tap-tcx-ingress-bpf_redirect-short-circuiting-per-vm-attribution--stateless-policy-scope)). Records `last_guest_ipv4` in kernel and correlates it with VirtaX's `Hosted/WhoIs` `(guestIp -> machineId)` pushed by `vxpg-host` (strictly on per-VM TAPs, excluding `virtax-net0`/`vx-ing`), tracks per-CPU RX/TX bytes, PG `:5432` RSTs, and monotonic `last_pg_ns` (`idleSeconds` wired into `src/proxy.ts`'s auto-hibernate reaper), and enforces a per-TAP `tap_policy` BPF map (`pg-only` permits `dport == 5432`, non-SYN server replies `sport == 5432 && !(syn && !ack)`, and `169.254.169.254:80`, executing **`TCX_DROP`** on unauthorized outbound TCP ports).
+  - **Live targeted per-VM negative-control proof (Public L1 KVM CI Run [`52129371585`](https://github.com/gifarz/vxpg/actions/runs/52129371585)):** **`attributedIfaces = 2`** (exact 1:1 per-VM count) → `POST /tap-policy { machineId: forkA, mode: "pg-only" }` matched strictly **`1` TAP (`virtax-x1bcabde`, `policyMatchedBy: "machineId"`)**, dropped `forkA → forkB:4444` in kernel (**`+2` `TCX_DROP` packets / `148` B**) while `:5432` & `169.254.169.254:80` stayed reachable and sibling `forkB` remained unrestricted (`siblingUnrestrictedObserved = true`); `73` TAPs observed, `350` PG wire packets (`20,463` RX / `20,611` TX), **`0` PG TCP RSTs** (`deltaPgTcpRstDuringMoveOrWake = 0`).
+- **Exact `/dev/virtax-control` ABI v2 ioctls (`services/ebpf/virtax_control_linux.go`):** calls VirtaX's `HELD` (`0xc028780c`), `REGIONS` (`0xc0287810`), and `HOLDS` (`0xc0607808`) ioctls directly against `virtax_host.ko` (`MOST_LAYERS = 64`), verified live on L1 KVM (`ABI v2`, `3` layers, `dedupRatio = 1.95×`) and on **both** workers during 2-worker `Exp L` (`2.09×` in public GHA CI / `1.53×` self-hosted).
+- **64-Layer CoW Ceiling Guard & Zero-Downtime Compaction (`vxpg compact`):** tracks `cowDepth` per branch/Point in SQLite WAL, blocks/auto-compacts before VirtaX's 64-layer ceiling, and rebases multi-DB branches onto a fresh depth-1 base disk while keeping open TLS Extended Query clients alive. **Mock vs. live scope:** the full **65-generation** auto-compaction ceiling test runs against the depth-enforcing fake control plane in [`test/compact.test.ts`](test/compact.test.ts), while **live VirtaX `0.1.23`** proves a real multi-DB depth **`4 → 1`** compaction (`3,692 ms`, `["postgres", "appdb"]`, `0` dropped TLS sessions) in Exp M v2.
 
 ---
 
@@ -86,19 +88,19 @@ flowchart LR
 
 All numbers come verbatim from runtime-recorded JSON receipts verified by `npm run verify:evidence` (`docs/` ↔ `site/` byte-for-byte). Full breakdown in [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 
-| Proof / Metric | Public L1 KVM CI (`0.1.23`, `36fa749`, Run [`52091376010`](https://github.com/gifarz/vxpg/actions/runs/52091376010)) | 2-Worker NVMe-oF TCP (`0.1.23` `Exp L` at `36fa749` + `0.1.21` 450k-row `8a15d08`) |
+| Proof / Metric | Public Dual-Job GHA KVM CI (`0.1.23`, `7ae8924`, Run [`52129371585`](https://github.com/gifarz/vxpg/actions/runs/52129371585)) | Self-Hosted 2-Worker NVMe-oF TCP (`0.1.23` `Exp L` at `36fa749` + `0.1.21` 450k-row `8a15d08`) |
 |---|---|---|
-| Idle fork / Point capture / Wake (`n=3`) | **`314 ms` / `263 ms` / `282 ms`** | `3,309 ms` / `1,196 ms` / `2,035 ms` |
-| Warm template vs Cold OCI boot (`n=3`) | **`318 ms` vs `2,230 ms` (`7.01×`)** | `2,638 ms` vs `20,118 ms` (`7.63×`) |
-| TLS Wake-on-Connect (`psql SELECT 1`, `n=3`) | **`456 ms`** | `1,457 ms` |
-| **Exp L: Active-load 2-worker `move` & `failover`** | N/A (1 worker) | **`5× move` `360 ms` med (`298–763 ms`) + `3× failover` `2,762 ms` med (`RPO 2.2–3.1 s`), `8/8` active TLS writers, `52` txns, `0` failed, `0` lost, `0` drops, `sum=100000`, `pg_amcheck=0`, `2× /dev/virtax-control` ABI v2** |
-| **Exp M v2: `vxpg_cow.so` + eBPF `TCX_DROP` + `virtax-control` + `compact`** | **`n=5` `data_checksums=on`: `45.60 ms` vs `298.52 ms` (`6.55×`), `8.95×` scan, `-87.6%` `Private_Dirty`, `0` `amcheck`, `32MB/appdb` `sharedBlksRead=0`, `TCX_DROP=+2` (`0` RST), `ABI v2` `1.98×`, live compact `4→1` (`0` drops)** | `13.46 ms` vs `1,643.5 ms` (`122.1×`, `checksums=off`), `0` `amcheck`, `68+25` TAPs / `290` PG pkts / `0` RST |
-| **Exp A: Under-load concurrent-writer fork** | **`38/38` inv**, `2,423 ms` vs `9,391 ms` (**`4.01×`**), `0` failed | **`76/76` inv** (`212.7 MiB`, `8` writers, `1,166` txns, `0` failed), `9,622 ms` vs `91,208 ms` (**`7.80×`** med / `9.48×` ratio) |
-| **Exp B + C: Warm cache & CoW RAM density** | First query **`109.5 ms`** (`0` reads, **`3.58×`**); **`98.8%` post-scan RAM saved** (`4` br) | First query **`2,489 ms`** (**`2.60×`**); **`80.2%` post-scan RAM saved** (`12` br) |
-| **Exp D: LSN-aware two-phase `PrepareCapture`** | Hook **`13 ms`** vs `536 ms` (**`41.2×`**; e2e `3.33 s` vs `3.44 s`) | Hook **`35 ms`** vs `3,504 ms` aborted (**`100×`**; e2e `23.0 s` vs `12.1 s`) |
-| **Exp E + K: TLS + `Parse`/`Bind` + `CancelRequest`** | `4/4` + `Parse`/`Bind` `0` drops, cancel **`48 ms`** | `4/4` + `Parse`/`Bind` `0` drops, cancel **`80 ms`** |
-| **Exp F: Live OS `SIGKILL` WAL recovery** | **`3/3` clean** (`27 / 135 / 142 ms`, incl. Secret Store rotation, `0` leaks) | `2/2` clean (`116 / 442 ms`, `0` leaks) |
-| **Exp G + H + J: Shadow gate, Bisect, Isolation** | Safe `64q` PASS / broken `10× 42703` blocked; bisect **`#11/16` in `4` forks (`2.43 s`)**; **`13/13`** eBPF + Secret Store + Auth PASS | Safe `64q` PASS / broken blocked; bisect **`#11/16` in `4` forks (`8.37 s`)**; **`13/13`** PASS |
+| Idle fork / Point capture / Wake (`n=3`) | **`303 ms` / `122 ms` / `295 ms`** | `3,309 ms` / `1,196 ms` / `2,035 ms` |
+| Warm template vs Cold OCI boot (`n=3`) | **`349 ms` vs `2,629 ms` (`7.53×`)** | `2,638 ms` vs `20,118 ms` (`7.63×`) |
+| TLS Wake-on-Connect (`psql SELECT 1`, `n=3`) | **`466 ms`** | `1,457 ms` |
+| **Exp L: Active-load 2-worker `move` & `failover`** | **Public GHA (`4m50s` GREEN): `2× move` `669 ms` med (`466–871 ms`) + `1× failover` `3,801 ms`, `4/4` TLS writers, `23` txns, `0` failed/lost/drops, `amcheck=0`, `2× ABI v2` (`2.09×`)** | **`5× move` `360 ms` med (`298–763 ms`) + `3× failover` `2,762 ms` med (`RPO 2.2–3.1 s`), `8/8` active TLS writers, `52` txns, `0` failed/lost/drops, `sum=100000`, `amcheck=0`, `2× ABI v2` (`1.53×`)** |
+| **Exp M v2: `vxpg_cow.so` + per-VM `TCX_DROP` + `virtax-control` + `compact`** | **`n=5` `checksums=on`: `56.60 ms` vs `314.06 ms` (`5.55×`), `3.97×` scan, `-89.8%` `Private_Dirty`, `0` `amcheck`, `32MB/appdb` `sharedBlksRead=0` + `buffersSkippedEvicted=681`, per-VM `TCX_DROP=+2` (`attr=2`, `siblingObserve=true`, `0` RST), `ABI v2` `1.95×`, live compact `4→1` (`3.69 s`, `0` drops)** | `13.46 ms` vs `1,643.5 ms` (`122.1×`, `checksums=off`), `0` `amcheck`, `68+25` TAPs / `290` PG pkts / `0` RST |
+| **Exp A: Under-load concurrent-writer fork** | **`38/38` inv**, **`1,006 ms`** vs `12,626 ms` (**`12.74×`**), max gap `516 ms`, `0` failed | **`76/76` inv** (`212.7 MiB`, `8` writers, `1,166` txns, `0` failed), `9,622 ms` vs `91,208 ms` (**`7.80×`** med / `9.48×` ratio) |
+| **Exp B + C: Warm cache & CoW RAM density** | First query **`131.9 ms`** (`0` reads, **`3.90×`**); **`91.0%` post-scan RAM saved** (`4` br) | First query **`2,489 ms`** (**`2.60×`**); **`80.2%` post-scan RAM saved** (`12` br) |
+| **Exp D: LSN-aware two-phase `PrepareCapture`** | Hook **`5 ms`** vs `440 ms` (**`88.0×`**; e2e `1.83 s` vs `1.52 s`) | Hook **`35 ms`** vs `3,504 ms` aborted (**`100×`**; e2e `23.0 s` vs `12.1 s`) |
+| **Exp E + K: TLS + `Parse`/`Bind` + `CancelRequest`** | `4/4` + `Parse`/`Bind` `0` drops, cancel **`49 ms`** | `4/4` + `Parse`/`Bind` `0` drops, cancel **`80 ms`** |
+| **Exp F: Live OS `SIGKILL` WAL recovery** | **`3/3` clean** (`28 / 135 / 157 ms`, incl. Secret Store rotation, `0` leaks) | `2/2` clean (`116 / 442 ms`, `0` leaks) |
+| **Exp G + H + J: Shadow gate, Bisect, Isolation** | Safe `64q` PASS / broken `10× 42703` blocked; bisect **`#11/16` in `4` forks (`2.22 s`)**; **`13/13`** eBPF + Secret Store + Auth PASS | Safe `64q` PASS / broken blocked; bisect **`#11/16` in `4` forks (`8.37 s`)**; **`13/13`** PASS |
 
 ---
 
@@ -106,7 +108,7 @@ All numbers come verbatim from runtime-recorded JSON receipts verified by `npm r
 
 Requires VirtaX `0.1.21+`, Node.js `>= 22.5` (`node:sqlite`), and `VIRTAX_API` / `VIRTAX_API_KEY`.
 
-1. **Register native services** — append [`cluster/services.snippet.toml`](cluster/services.snippet.toml) (pinned to immutable `linux/amd64` GHCR tag `36fa749a6138737df529ba37d9003611b09450b8` for `host`, `guest`, `controlplane`, and `pg17`) to `cluster.toml`:
+1. **Register native services** — append [`cluster/services.snippet.toml`](cluster/services.snippet.toml) (pinned to immutable `linux/amd64` GHCR tag `7ae89245af2d82ddd8960edebe70770599eca3ff` for `host`, `guest`, `controlplane`, and `pg17`) to `cluster.toml`:
    ```bash
    ./virtax-install up cluster.toml
    vx host-service list && vx guest-service list
