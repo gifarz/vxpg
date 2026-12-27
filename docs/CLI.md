@@ -7,7 +7,7 @@ Complete command and flag reference for `vxpg`. Run `node dist/cli.js help` (or 
 | Command | Description |
 |---|---|
 | `vxpg doctor [--json]` | Verify VirtaX API connectivity, worker health, registered `vxpg-host` / `vxpg-guest` services, template Point, and `psql` |
-| `vxpg reconcile [--apply] [--json]` | Detect & clean orphan `vxpg` machines, disks, points, isolated eBPF networks, and interrupted SQLite WAL pending ops |
+| `vxpg reconcile [--apply] [--json]` | Detect & clean orphan `vxpg` machines, disks, points, isolated eBPF networks, Secret Store entries, and interrupted SQLite WAL pending ops |
 | `vxpg init [--memory 512] [--cpus 1] [--force]` | Build and pin the warm PostgreSQL 17 template Point |
 | `vxpg create <name> [--idle 120] [--rotate-password] [--shared-network] [--allow-egress]` | Start a branch from the pinned template on an isolated VirtaX eBPF network (`egress: false` default) |
 | `vxpg branch <parent> <child> [--freeze] [--rotate-password] [--idle 120] [--shared-network] [--allow-egress]` | Two-phase `PrepareCapture` (optional `--freeze` using `vxpg_cow.so` in-memory scrub with `VACUUM FREEZE` fallback) + isolated CoW fork + optional Secret Store password rotation |
@@ -37,6 +37,7 @@ Complete command and flag reference for `vxpg`. Run `node dist/cli.js help` (or 
 |---|---|
 | `vxpg move <branch> [--to <worker>] [--held-still-ms 50]` | Zero-disconnect live multi-worker migration (`machine.move()` + `moving()` stream) |
 | `vxpg failover <branch> [--to <worker>] [--from-point <pointId>]` | Cross-worker failover from pinned Point while preserving active TLS `Parse`/`Bind` sessions |
+| `vxpg compact <branch> [--no-safety-point] [--to <worker>]` | Zero-downtime lineage compaction rebasing a deep CoW branch onto a fresh depth-1 base disk before hitting `virtax_host.ko` `MOST_LAYERS=64` |
 | `vxpg deploy [--image ghcr.io/gifarz/vxpg/controlplane:latest] [--hostname <dns>] [--public-port-range ports] [--wakes] [--json]` | Deploy `vxpg` itself as a VirtaX microVM with detached SQLite WAL `Disk`, VirtaX Secret Store, Bearer auth, and optional Ingress `--wakes` |
 
 ## Telemetry, Proofs & Benchmarks
@@ -44,8 +45,8 @@ Complete command and flag reference for `vxpg`. Run `node dist/cli.js help` (or 
 | Command | Description |
 |---|---|
 | `vxpg host-events [name]` / `vxpg host-probe <name>` | Inspect `WhoIs`-verified hook events or exercise `Hosted/Call` (`vxpg-host` to `vxpg-guest`) |
-| `vxpg cow-telemetry [name]` | Query live worker `vxpg-host /cow-telemetry` (`/proc/meminfo`, `/proc/vmstat`, per-VMM `minflt`/RSS, and CO-RE eBPF TCX tap stats) |
+| `vxpg cow-telemetry [name]` | Query live worker `vxpg-host /cow-telemetry` (`/proc/meminfo`, `/proc/vmstat`, per-VMM `minflt`/RSS, `/dev/virtax-control` ABI v2 `HELD`/`REGIONS`/`HOLDS`, and active CO-RE eBPF TCX stats) |
 | `vxpg demo [--keep]` | Run the 7-stage narrated showcase end-to-end |
 | `vxpg bench [--runs 3] [--out bench-results.json]` | Run reproducible micro-benchmarks (`n=3`) |
-| `vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--skip-cow-extension] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.21.json]` | Run the full 13-experiment proof harness (`Exp A–M`), including native `vxpg_cow.so` 3-way CoW comparison, `pg_amcheck`, PRNG epoch verification, and eBPF TCX telemetry |
+| `vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--ext-trials 5] [--only-exp-l] [--clients 8] [--moves 5] [--failovers 3] [--memory 1024] [--shared-buffers 320MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--skip-cow-extension] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.21.json]` | Run the full 13-experiment proof harness (`Exp A–M v2`) or standalone 2-worker active-load `Exp L` stress proof (`--only-exp-l`) |
 | `npm run verify:evidence` | Offline strict verifier recomputing medians, ratios, invariants, and byte-for-byte `docs/` ↔ `site/` mirrors |

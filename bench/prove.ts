@@ -5,8 +5,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type NodeName, type OciMachine, type OciPoint } from "virtax";
-import { bisectPoints, type BisectReport, type BisectStep } from "./bisect.js";
-import { GUEST_SERVICE_NAME } from "./guest-rpc.js";
+import { bisectPoints, type BisectReport, type BisectStep } from "../src/bisect.js";
+import { GUEST_SERVICE_NAME } from "../src/guest-rpc.js";
 import {
   runMultiWorkerStressExpL,
   runProofV7Extensions,
@@ -16,11 +16,11 @@ import {
   type ExtendedQueryRehydrationResult,
   type MultiWorkerMoveFailoverResult,
 } from "./prove-v7.js";
-import { collectProvenance } from "./provenance.js";
-import { startProxy } from "./proxy.js";
-import { reconcileCluster } from "./reconcile.js";
-import { StateStore } from "./store.js";
-import type { BranchRecord, ForkAudit } from "./types.js";
+import { collectProvenance } from "../src/provenance.js";
+import { startProxy } from "../src/proxy.js";
+import { reconcileCluster } from "../src/reconcile.js";
+import { StateStore } from "../src/store.js";
+import type { BranchRecord, ForkAudit } from "../src/types.js";
 import {
   captureBranchPoint,
   DEFAULT_PG_IMAGE,
@@ -35,7 +35,7 @@ import {
   runBranchSQL,
   waitForPostgresReady,
   withTransientRetry,
-} from "./virtax.js";
+} from "../src/virtax.js";
 
 const execFileAsync = promisify(execFile);
 

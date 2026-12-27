@@ -24,7 +24,9 @@ done
 
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-  qemu-system-x86 qemu-utils cloud-image-utils dnsmasq iptables curl jq ca-certificates openssh-client
+  openssh-server qemu-system-x86 qemu-utils cloud-image-utils dnsmasq iptables curl jq ca-certificates openssh-client postgresql-client
+
+sudo systemctl enable --now ssh || sudo service ssh start
 
 mkdir -p "$WORK_DIR" "$HOME/.ssh"
 chmod 700 "$HOME/.ssh"
@@ -32,8 +34,10 @@ if [ ! -f "$WORK_DIR/id_ed25519" ]; then
   ssh-keygen -t ed25519 -N "" -f "$WORK_DIR/id_ed25519"
 fi
 PUBKEY="$(cat "$WORK_DIR/id_ed25519.pub")"
+grep -qxF "$PUBKEY" "$HOME/.ssh/authorized_keys" 2>/dev/null || echo "$PUBKEY" >> "$HOME/.ssh/authorized_keys"
+chmod 600 "$HOME/.ssh/authorized_keys"
 
-echo "=== 2. Setup br0 (192.168.100.1/24) + tap0 + tap1 + NAT + dnsmasq ==="
+echo "=== 2. Setup br0 (192.168.100.1 ctl-0 + 192.168.100.2 ingress-0) + tap0 + tap1 + NAT + dnsmasq ==="
 sudo systemctl stop dnsmasq 2>/dev/null || true
 sudo pkill -f "dnsmasq.*vx2w" 2>/dev/null || true
 for t in tap0 tap1; do
@@ -45,6 +49,7 @@ sudo ip link del br0 2>/dev/null || true
 
 sudo ip link add name br0 type bridge
 sudo ip addr add 192.168.100.1/24 dev br0
+sudo ip addr add 192.168.100.2/24 dev br0
 sudo ip link set br0 up
 
 for t in tap0 tap1; do
@@ -111,10 +116,10 @@ qemu-img create -f qcow2 -F qcow2 -b "$BASE_IMG" virtax-node0.qcow2 32G
 qemu-img create -f qcow2 -F qcow2 -b "$BASE_IMG" virtax-node1.qcow2 32G
 sudo chmod 666 /dev/kvm
 
-echo "=== 4. Boot virtax-node0 (2 vCPU / 6 GiB) and virtax-node1 (2 vCPU / 6 GiB) ==="
+echo "=== 4. Boot virtax-node0 (2 vCPU / 5 GiB) and virtax-node1 (2 vCPU / 5 GiB) ==="
 sudo qemu-system-x86_64 \
   -enable-kvm -cpu host \
-  -smp 2 -m 6144 \
+  -smp 2 -m 5120 \
   -drive file="$WORK_DIR/virtax-node0.qcow2",if=virtio,cache=writeback \
   -drive file="$WORK_DIR/seed-virtax-node0.iso",media=cdrom,if=virtio \
   -netdev tap,id=net0,ifname=tap0,script=no,downscript=no \
@@ -123,7 +128,7 @@ sudo qemu-system-x86_64 \
 
 sudo qemu-system-x86_64 \
   -enable-kvm -cpu host \
-  -smp 2 -m 6144 \
+  -smp 2 -m 5120 \
   -drive file="$WORK_DIR/virtax-node1.qcow2",if=virtio,cache=writeback \
   -drive file="$WORK_DIR/seed-virtax-node1.iso",media=cdrom,if=virtio \
   -netdev tap,id=net0,ifname=tap1,script=no,downscript=no \
@@ -131,6 +136,14 @@ sudo qemu-system-x86_64 \
   -display none -serial file:"$WORK_DIR/console-node1.log" -pidfile "$WORK_DIR/qemu-node1.pid" -daemonize
 
 cat > "$HOME/.ssh/config" <<EOF
+Host virtax-ctl
+  HostName 127.0.0.1
+  User ${USER}
+  IdentityFile ${WORK_DIR}/id_ed25519
+  IdentitiesOnly yes
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+
 Host virtax-node0
   HostName 192.168.100.10
   User ubuntu
@@ -148,6 +161,8 @@ Host virtax-node1
   UserKnownHostsFile /dev/null
 EOF
 chmod 600 "$HOME/.ssh/config"
+
+ssh -o BatchMode=yes virtax-ctl 'sudo -n true && echo "CTL_HOST_SSH_OK"'
 
 echo "=== 5. Wait for SSH + nested /dev/kvm on both VMs ==="
 for h in virtax-node0 virtax-node1; do
@@ -237,13 +252,13 @@ name_servers = ["1.1.1.1", "8.8.8.8"]
 [[cluster.ranges]]
 name = "ports"
 use = "ports"
-blocks = ["192.168.100.10/32"]
+blocks = ["192.168.100.2/32"]
 only = [{ from = 30000, to = 32767 }]
 
 [[cluster.ranges]]
 name = "hosts"
 use = "hosts"
-blocks = ["192.168.100.10/32"]
+blocks = ["192.168.100.2/32"]
 
 [cluster.worker]
 outside = "${NODE0_IF}"
@@ -260,8 +275,8 @@ nguid = "11223344-5566-4777-8888-99aabbccddee"
 
 [[control]]
 name = "ctl-0"
-ssh = "virtax-node0"
-at = "192.168.100.10"
+ssh = "virtax-ctl"
+at = "192.168.100.1"
 
 [[worker]]
 name = "worker-0"
@@ -283,9 +298,9 @@ host_id = "00000000-0000-4000-8000-000000000011"
 
 [[ingress]]
 name = "ingress-0"
-ssh = "virtax-node0"
-at = "192.168.100.10"
-addresses = ["192.168.100.10"]
+ssh = "virtax-ctl"
+at = "192.168.100.2"
+addresses = ["192.168.100.2"]
 
 [[cluster.host_services]]
 name = "vxpg-host"
@@ -311,10 +326,10 @@ if [ -n "$TAP_PROBE_BIN" ] && [ -n "$BPF_OBJ" ] && [ -f "$TAP_PROBE_BIN" ] && [ 
 fi
 
 API_KEY="$(cat "$WORK_DIR/.virtax-state/api-key")"
-echo "VIRTAX_API=192.168.100.10" > "$WORK_DIR/env.sh"
+echo "VIRTAX_API=192.168.100.1" > "$WORK_DIR/env.sh"
 echo "VIRTAX_API_KEY=${API_KEY}" >> "$WORK_DIR/env.sh"
 
-export VIRTAX_API="192.168.100.10"
+export VIRTAX_API="192.168.100.1"
 export VIRTAX_API_KEY="${API_KEY}"
 vx cluster version
 vx node list

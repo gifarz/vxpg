@@ -137,6 +137,7 @@ func (d *probeDaemon) syncAttachments() {
 			Interface: int(idx),
 			Program:   d.ingressProg,
 			Attach:    ebpf.AttachTCXIngress,
+			Anchor:    link.Head(),
 		})
 		if err != nil {
 			log.Printf("vxpg-tap-probe: attach tcx/ingress on %s (ifindex=%d): %v", name, idx, err)
@@ -146,6 +147,7 @@ func (d *probeDaemon) syncAttachments() {
 			Interface: int(idx),
 			Program:   d.egressProg,
 			Attach:    ebpf.AttachTCXEgress,
+			Anchor:    link.Head(),
 		})
 		if err != nil {
 			_ = inLink.Close()
@@ -381,8 +383,10 @@ func main() {
 		daemon.mu.Lock()
 		var targets []uint32
 		if req.All {
-			for idx := range daemon.attached {
-				targets = append(targets, idx)
+			for idx, att := range daemon.attached {
+				if mode == PolicyModeObserve || IsVmTapInterface(att.ifname) {
+					targets = append(targets, idx)
+				}
 			}
 		} else if req.IfIndex > 0 {
 			targets = append(targets, req.IfIndex)

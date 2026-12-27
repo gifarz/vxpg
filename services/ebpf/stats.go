@@ -94,6 +94,20 @@ func PolicyModeName(mode uint32) string {
 	return "observe"
 }
 
+// IsVmTapInterface distinguishes per-VM microVM TAP interfaces (e.g. virtax-x5eae555,
+// vmtap0, tap0) from shared VirtaX worker/ingress plumbing interfaces (virtax-net0,
+// virtax-net-tun, vx-ing) so active TCX_DROP egress policies only restrict guest VMs.
+func IsVmTapInterface(name string) bool {
+	if name == "" {
+		return false
+	}
+	if name == "virtax-net0" || name == "virtax-net-tun" || name == "vx-ing" ||
+		strings.HasPrefix(name, "virtax-net") || strings.HasPrefix(name, "vx-ing") || strings.HasPrefix(name, "vx-net") {
+		return false
+	}
+	return true
+}
+
 // AggregatePerCPU sums per-CPU BPF_MAP_TYPE_PERCPU_HASH entries into a single TapStats
 // while preserving the latest non-zero monotonic ktime_ns timestamp across CPUs.
 func AggregatePerCPU(perCPU []TapStats) TapStats {
@@ -259,11 +273,21 @@ func DiscoverTapAttribution(procRoot string) map[string]TapAttribution {
 			continue
 		}
 
-		// Extract machineId from cmdline or open fd symlinks (e.g. /var/lib/virtax/.../mch_xxx/...)
+		// Extract machineId from cmdline, environ, cgroup, cwd, or open fd symlinks
 		var machineID string
-		if cmdB, err := os.ReadFile(filepath.Join(pdir, "cmdline")); err == nil {
-			if m := machineIDRegex.FindString(strings.ReplaceAll(string(cmdB), "\x00", " ")); m != "" {
-				machineID = m
+		for _, fname := range []string{"cmdline", "environ", "cgroup"} {
+			if raw, err := os.ReadFile(filepath.Join(pdir, fname)); err == nil {
+				if m := machineIDRegex.FindString(strings.ReplaceAll(string(raw), "\x00", " ")); m != "" {
+					machineID = m
+					break
+				}
+			}
+		}
+		if machineID == "" {
+			if cwd, err := os.Readlink(filepath.Join(pdir, "cwd")); err == nil {
+				if m := machineIDRegex.FindString(cwd); m != "" {
+					machineID = m
+				}
 			}
 		}
 		if machineID == "" {

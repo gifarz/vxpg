@@ -1,9 +1,9 @@
-// Live-cluster OS SIGKILL worker invoked by Experiment F in src/prove.ts.
+// Live-cluster OS SIGKILL worker invoked by Experiment F in bench/prove.ts.
 // Runs real forkBranch() against the live Virtax cluster and pauses right AFTER
 // a target SQLite WAL pending_ops step commits so the parent sends OS SIGKILL.
 
-import { StateStore } from "./store.js";
-import { connectVirtax, forkBranch } from "./virtax.js";
+import { StateStore } from "../src/store.js";
+import { connectVirtax, forkBranch } from "../src/virtax.js";
 
 async function main(): Promise<void> {
   const [, , dbPath, parentBranch, childBranch, crashAtStep] = process.argv;

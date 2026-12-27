@@ -128,6 +128,13 @@ func TestDiscoverCandidateTapInterfaces(t *testing.T) {
 			t.Fatalf("DiscoverCandidateTapInterfaces[%d] = %q, want %q", i, got[i], want[i])
 		}
 	}
+
+	if !IsVmTapInterface("virtax-x5eae555") || !IsVmTapInterface("tap0") {
+		t.Fatalf("expected per-VM TAP names to be eligible for active TCX_DROP policy")
+	}
+	if IsVmTapInterface("virtax-net0") || IsVmTapInterface("virtax-net-tun") || IsVmTapInterface("vx-ing") {
+		t.Fatalf("shared VirtaX infra interfaces must be excluded from all:true TCX_DROP policy")
+	}
 }
 
 func TestWriteSnapshotAtomicRoundTrip(t *testing.T) {

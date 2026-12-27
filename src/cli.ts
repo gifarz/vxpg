@@ -7,8 +7,6 @@ import { deployControlPlane } from "./deploy.js";
 import { diffBranches, formatDiffTable } from "./diff.js";
 import { runDoctor } from "./doctor.js";
 import { runShadowGatedMigration, testMigrationOnBranch } from "./migrate.js";
-import { formatProofMarkdown, runWorkloadProof } from "./prove.js";
-import { runMultiWorkerStressExpL } from "./prove-v7.js";
 import { collectProvenance } from "./provenance.js";
 import { startProxy } from "./proxy.js";
 import { formatReconcileReport, reconcileCluster } from "./reconcile.js";
@@ -394,7 +392,26 @@ async function main(): Promise<void> {
       }
 
       case "prove": {
+        const loadBench = async <T>(file: string): Promise<T> => {
+          const compiled = new URL(`../dist-bench/bench/${file}.js`, import.meta.url).href;
+          try {
+            return (await import(compiled)) as T;
+          } catch {
+            return (await import(new URL(`../bench/${file}.ts`, import.meta.url).href)) as T;
+          }
+        };
         if (flags["only-exp-l"]) {
+          const { runMultiWorkerStressExpL } = await loadBench<{
+            runMultiWorkerStressExpL: (p: {
+              client: typeof client;
+              store: StateStore;
+              proxy: Awaited<ReturnType<typeof startProxy>>;
+              stamp: string;
+              activeClients?: number;
+              movesCount?: number;
+              failoversCount?: number;
+            }) => Promise<{ allPassed: boolean; workerCount: number } & Record<string, unknown>>;
+          }>("prove-v7");
           const out = typeof flags.out === "string" ? flags.out : "docs/proof-exp-l-2worker-ci.json";
           const ver = await client.cluster.version();
           const provenance = await collectProvenance(client);
@@ -437,6 +454,26 @@ async function main(): Promise<void> {
           }
           break;
         }
+        const { runWorkloadProof, formatProofMarkdown } = await loadBench<{
+          runWorkloadProof: (
+            c: typeof client,
+            s: StateStore,
+            o: Record<string, unknown>,
+          ) => Promise<{
+            concurrentWriterFork: { allInvariantsPassed: boolean };
+            twoPhaseCaptureAB?: { allTwoPhaseWithinHookBudget: boolean };
+            multiplexedTlsContinuity?: { allSessionsSurvived: boolean };
+            liveSigkillRecovery?: { allPassed: boolean };
+            liveTrafficShadow?: { allPassed: boolean };
+            livePointBisect?: { allPassed: boolean };
+            cowHintBitAB?: { allPassed: boolean };
+            ebpfIsolationAndSecrets?: { allPassed: boolean };
+            extendedQueryRehydration?: { allPassed: boolean };
+            multiWorkerMoveAndFailover?: { allPassed: boolean };
+            cowExtensionAndPrng?: { allPassed: boolean };
+          }>;
+          formatProofMarkdown: (r: unknown) => string;
+        }>("prove");
         const out = typeof flags.out === "string" ? flags.out : "docs/proof-virtax-0.1.21.json";
         const report = await runWorkloadProof(client, store, {
           rows: flags.rows ? Number(flags.rows) : undefined,

@@ -75,6 +75,7 @@ jobs:
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
         run: |
+          set -euo pipefail
           set -a
           source "$HOME/virtax-ci/env.sh"
           set +a
@@ -104,6 +105,23 @@ jobs:
           curl -fsS http://127.0.0.1:9464/virtax-control | jq .
           echo "=== Live eBPF TCX tap stats after full proof ==="
           curl -fsS http://127.0.0.1:9464/tap-stats | jq .
+
+          echo "=== Verifying every Experiment A-K + M v2 invariant passed ==="
+          jq -e '
+            .concurrentWriterFork.allInvariantsPassed == true and
+            .multiplexedTlsContinuity.allSessionsSurvived == true and
+            .liveSigkillRecovery.allPassed == true and
+            .liveTrafficShadow.allPassed == true and
+            .livePointBisect.allPassed == true and
+            .cowHintBitAB.allPassed == true and
+            .ebpfIsolationAndSecrets.allPassed == true and
+            .extendedQueryRehydration.allPassed == true and
+            .cowExtensionAndPrng.allPassed == true and
+            .cowExtensionAndPrng.pressureAndMultiDb.allPassed == true and
+            .cowExtensionAndPrng.virtaxControl.available == true and
+            .cowExtensionAndPrng.ebpfActivePolicy.allPassed == true and
+            .cowExtensionAndPrng.liveCompaction.allPassed == true
+          ' /tmp/ci-live-proof.json >/dev/null
 
           echo "## Live VirtaX L1 KVM Proof & Benchmark Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -171,6 +189,7 @@ jobs:
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
         run: |
+          set -euo pipefail
           set -a
           source "$HOME/virtax-2w-ci/env.sh"
           set +a
@@ -185,6 +204,22 @@ jobs:
             --moves 5 \
             --failovers 3 \
             --out /tmp/ci-2worker-exp-l.json | tee /tmp/ci-2worker-exp-l.log
+
+          echo "=== Verifying 2-worker active-load Exp L assertions ==="
+          jq -e '
+            .multiWorkerMoveAndFailover |
+            .allPassed == true and
+            .workerCount >= 2 and
+            .movesCount == 5 and
+            .failoversCount == 3 and
+            .activeClients == 8 and
+            .droppedConnections == 0 and
+            .failedTxns == 0 and
+            .lostCommittedTxns == 0 and
+            .ledgerConserved == true and
+            .amcheckHeapCorruptions == 0 and
+            .amcheckIndexOk == true
+          ' /tmp/ci-2worker-exp-l.json >/dev/null
 
           echo "## Live 2-Worker NVMe-oF TCP Exp L Stress Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"

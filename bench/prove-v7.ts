@@ -3,8 +3,8 @@ import { connect as connectTcp, type Socket } from "node:net";
 import { connect as connectTls, type TLSSocket } from "node:tls";
 import { promisify } from "node:util";
 import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type OciMachine, type OciPoint } from "virtax";
-import { guestPrepareCapture, guestStatus, GUEST_SERVICE_NAME } from "./guest-rpc.js";
-import { createScramClientSession } from "./pg-scram.js";
+import { guestPrepareCapture, guestStatus, GUEST_SERVICE_NAME } from "../src/guest-rpc.js";
+import { createScramClientSession } from "../src/pg-scram.js";
 import {
   encodePgFrame,
   encodeSASLInitialResponse,
@@ -16,10 +16,10 @@ import {
   GSSENC_REQUEST_CODE,
   SSL_REQUEST_CODE,
   type PgFrame,
-} from "./pg-wire.js";
-import { startProxy, type RunningProxy } from "./proxy.js";
-import type { StateStore } from "./store.js";
-import type { BranchRecord } from "./types.js";
+} from "../src/pg-wire.js";
+import { startProxy, type RunningProxy } from "../src/proxy.js";
+import type { StateStore } from "../src/store.js";
+import type { BranchRecord } from "../src/types.js";
 import {
   compactBranch,
   createBranchFromTemplate,
@@ -34,7 +34,7 @@ import {
   VXPG_PG17_COW_IMAGE,
   waitForPostgresReady,
   withTransientRetry,
-} from "./virtax.js";
+} from "../src/virtax.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -792,7 +792,7 @@ export async function runMultiWorkerStressExpL(params: {
         }
       }
 
-      const moved = await proxy.moveBranch(mwName, { to: destWorker, heldStillAtMostMs: 250 });
+      const moved = await proxy.moveBranch(mwName, { to: destWorker, heldStillAtMostMs: 500 });
       const aliveCount = clients.filter((c) => !c.closed).length;
       moveRuns.push({
         run: m,

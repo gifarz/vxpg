@@ -250,7 +250,7 @@ function runWorkerAndSigkillAt(
         child.kill("SIGKILL");
         rejectPromise(new Error(`Timed out waiting for READY_FOR_SIGKILL:${crashAtStep}. stdout=${out} stderr=${err}`));
       }
-    }, 10_000);
+    }, 25_000);
 
     child.stdout.on("data", (d: Buffer) => {
       out += d.toString("utf8");
@@ -289,7 +289,11 @@ describe("SQLite WAL Crash-Atomic Recovery under real OS SIGKILL", () => {
     const cluster = await startStatefulMockCluster();
     cleanups.push(async () => {
       await cluster.close();
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
+      } catch {
+        // best-effort temp cleanup on Windows after SIGKILL
+      }
     });
 
     cluster.state.machines.set("mch_main", {
@@ -530,46 +534,49 @@ describe("SQLite WAL Crash-Atomic Recovery under real OS SIGKILL", () => {
       { label: "rollback@route-swapped", opKind: "rollback", step: "route-swapped", expectMainSwapped: true },
     ];
 
-    await Promise.all(
-      scenarios.map(async (sc) => {
-        const { dbPath, cluster } = await setupClusterAndDb();
-        if (sc.opKind === "rollback") {
-          const targetPt = {
-            id: "pnt_target",
-            name: "vxpg-main-target",
-            phase: "ready",
-            bootDiskId: "dsk_target_boot",
-            disks: { boot: "dsk_target_boot" },
-          };
-          cluster.state.points.set(targetPt.id, targetPt);
-          const s0 = new StateStore(dbPath);
-          s0.addPoint({
-            id: targetPt.id,
-            name: targetPt.name,
-            branchName: "main",
-            parentMachineId: "mch_main",
-            bootDiskId: targetPt.bootDiskId,
-            createdAt: new Date().toISOString(),
-          });
-        }
+    const runOne = async (sc: (typeof scenarios)[number]) => {
+      const { dbPath, cluster } = await setupClusterAndDb();
+      if (sc.opKind === "rollback") {
+        const targetPt = {
+          id: "pnt_target",
+          name: "vxpg-main-target",
+          phase: "ready",
+          bootDiskId: "dsk_target_boot",
+          disks: { boot: "dsk_target_boot" },
+        };
+        cluster.state.points.set(targetPt.id, targetPt);
+        const s0 = new StateStore(dbPath);
+        s0.addPoint({
+          id: targetPt.id,
+          name: targetPt.name,
+          branchName: "main",
+          parentMachineId: "mch_main",
+          bootDiskId: targetPt.bootDiskId,
+          createdAt: new Date().toISOString(),
+        });
+      }
 
-        await runWorkerAndSigkillAt(dbPath, cluster.url, sc.opKind, sc.step);
+      await runWorkerAndSigkillAt(dbPath, cluster.url, sc.opKind, sc.step);
 
-        const store = new StateStore(dbPath);
-        expect(store.checkIntegrity(), sc.label).toEqual({ ok: true, integrity: "ok", journalMode: "wal" });
-        if (!sc.expectMainSwapped) {
-          expect(store.getBranch("main")?.machineId, sc.label).toBe("mch_main");
-        } else {
-          expect(store.getBranch("main")?.machineId, sc.label).not.toBe("mch_main");
-        }
+      const store = new StateStore(dbPath);
+      expect(store.checkIntegrity(), sc.label).toEqual({ ok: true, integrity: "ok", journalMode: "wal" });
+      if (!sc.expectMainSwapped) {
+        expect(store.getBranch("main")?.machineId, sc.label).toBe("mch_main");
+      } else {
+        expect(store.getBranch("main")?.machineId, sc.label).not.toBe("mch_main");
+      }
 
-        await reconcileCluster(cluster.client, store, { apply: true });
-        const verify = await reconcileCluster(cluster.client, store, { apply: false });
-        expect(verify.findings, `${sc.label} residual findings`).toHaveLength(0);
-        expect(store.listPendingOps(), sc.label).toHaveLength(0);
-        const leakedSecrets = Array.from(cluster.state.secretStores.values()).reduce((n, st) => n + st.secrets.size, 0);
-        expect(leakedSecrets, sc.label).toBe(0);
-      }),
-    );
+      await reconcileCluster(cluster.client, store, { apply: true });
+      const verify = await reconcileCluster(cluster.client, store, { apply: false });
+      expect(verify.findings, `${sc.label} residual findings`).toHaveLength(0);
+      expect(store.listPendingOps(), sc.label).toHaveLength(0);
+      const leakedSecrets = Array.from(cluster.state.secretStores.values()).reduce((n, st) => n + st.secrets.size, 0);
+      expect(leakedSecrets, sc.label).toBe(0);
+    };
+
+    // Bounded concurrency (3) prevents CPU starvation on loaded runners while keeping the 10-kill matrix fast.
+    for (let i = 0; i < scenarios.length; i += 3) {
+      await Promise.all(scenarios.slice(i, i + 3).map(runOne));
+    }
   }, 60_000);
 });
