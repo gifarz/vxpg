@@ -321,7 +321,7 @@ if [ -n "$TAP_PROBE_BIN" ] && [ -n "$BPF_OBJ" ] && [ -f "$TAP_PROBE_BIN" ] && [ 
   echo "=== 8. Deploy vxpg-tap-probe (eBPF TCX + /dev/virtax-control) on BOTH workers ==="
   for h in virtax-node0 virtax-node1; do
     scp -q "$TAP_PROBE_BIN" "$BPF_OBJ" "${h}:/tmp/"
-    ssh -n "$h" 'sudo mv /tmp/vxpg-tap-probe /usr/local/bin/vxpg-tap-probe && sudo mv /tmp/vxpg_tap.bpf.o /usr/local/lib/vxpg_tap.bpf.o && sudo chmod +x /usr/local/bin/vxpg-tap-probe && sudo nohup /usr/local/bin/vxpg-tap-probe --bpf-obj /usr/local/lib/vxpg_tap.bpf.o --listen 127.0.0.1:9464 --pin /sys/fs/bpf/vxpg_tap_stats --stats-file /run/vxpg-tap-stats.json --virtax-control-file /run/vxpg-virtax-control.json >/tmp/vxpg-tap-probe.log 2>&1 </dev/null & sleep 1 && curl -fsS http://127.0.0.1:9464/health && echo "" && curl -fsS http://127.0.0.1:9464/virtax-control | head -c 300 && echo ""'
+    ssh -n "$h" 'sudo mv /tmp/vxpg-tap-probe /usr/local/bin/vxpg-tap-probe && sudo mv /tmp/vxpg_tap.bpf.o /usr/local/lib/vxpg_tap.bpf.o && sudo chmod +x /usr/local/bin/vxpg-tap-probe && sudo systemctl stop vxpg-tap-probe.service 2>/dev/null || true; sudo systemctl reset-failed vxpg-tap-probe.service 2>/dev/null || true; sudo systemd-run --unit=vxpg-tap-probe /usr/local/bin/vxpg-tap-probe --bpf-obj /usr/local/lib/vxpg_tap.bpf.o --listen 127.0.0.1:9464 --pin /sys/fs/bpf/vxpg_tap_stats --stats-file /run/vxpg-tap-stats.json --virtax-control-file /run/vxpg-virtax-control.json && sleep 1 && curl -fsS http://127.0.0.1:9464/health && echo "" && curl -fsS http://127.0.0.1:9464/virtax-control | head -c 300 && echo ""'
   done
 fi
 
