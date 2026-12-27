@@ -200,9 +200,9 @@ modprobe nvmet
 modprobe nvmet_tcp
 mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
 
-truncate -s 64G /var/lib/nvmet-pool.img
+truncate -s 256G /var/lib/nvmet-pool.img
 LOOP="$(losetup -f --show /var/lib/nvmet-pool.img)"
-echo "Attached sparse 64G backing loop device: $LOOP"
+echo "Attached sparse 256G backing loop device: $LOOP"
 
 SUB=/sys/kernel/config/nvmet/subsystems/nqn.2026-12.vxpg:virtax-pool
 mkdir -p "$SUB"

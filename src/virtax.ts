@@ -207,7 +207,7 @@ export async function waitForPostgresReady(
   machineId: MachineId,
   password: string,
   useGuestService: boolean,
-  timeoutMs = 90_000,
+  timeoutMs = 180_000,
 ): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   let lastErr = "";
@@ -310,7 +310,7 @@ export async function ensureBaseTemplate(
   const seedMachine = extractArrived(seedArrival) as OciMachine;
 
   try {
-    await waitForPostgresReady(client, seedMachine.id, password, guestEnabled, 120_000);
+    await waitForPostgresReady(client, seedMachine.id, password, guestEnabled, 300_000);
     // Ensure lineage table exists inside the warm template (single statements for prepared-mode compatibility).
     if (guestEnabled) {
       await guestQuery(
