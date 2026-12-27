@@ -2028,13 +2028,16 @@ export async function runProofV7Extensions(params: {
         // Verify Visibility Map settling enables zero-Heap-Fetch Index-Only Scans WITHOUT running VACUUM!
         let indexOnlyScanHeapFetches: number | undefined;
         try {
-          const iosRaw = await execPsqlInVm(
-            client,
-            pressVm.id,
-            DEFAULT_PG_PASSWORD,
-            `SET enable_seqscan = off; EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(id) FROM app_orders;`,
-            "appdb",
+          const iosExec = await client.machine.exec(
+            pressVm.id as MachineId,
+            [
+              "psql", "-U", "postgres", "-h", "127.0.0.1", "-d", "appdb", "-X", "-q", "-t", "-A",
+              "-c", "SET enable_seqscan = off;",
+              "-c", "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(id) FROM app_orders;",
+            ],
+            { env: { PGPASSWORD: DEFAULT_PG_PASSWORD }, timeout: 30 },
           );
+          const iosRaw = new TextDecoder().decode(iosExec.output).trim();
           const findHeapFetches = (node: Record<string, unknown> | undefined): number | undefined => {
             if (!node) return undefined;
             if (typeof node["Heap Fetches"] === "number") return node["Heap Fetches"] as number;

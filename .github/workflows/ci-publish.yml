@@ -138,9 +138,10 @@ jobs:
           ' "$EXP"
 
           # Verify Visibility Map settling enables zero-Heap-Fetch Index-Only Scan WITHOUT VACUUM,
-          # and verify shared catalog scrubbing + B-tree LP_DEAD index scrubbing!
-          IOS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
-            "SET enable_seqscan = off; EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(id) FROM app_items;")
+          # and verify shared catalog scrubbing (pg_filenode.map via RelationMapOidToFilenumber) + B-tree LP_DEAD!
+          IOS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -X -q -tA \
+            -c "SET enable_seqscan = off;" \
+            -c "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(id) FROM app_items;")
           node -e '
             const appScrub = JSON.parse(process.argv[1]);
             const findHF = (n) => {

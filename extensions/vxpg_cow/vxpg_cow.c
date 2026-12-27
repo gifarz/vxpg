@@ -87,6 +87,7 @@
 #include "utils/builtins.h"
 #include "utils/hsearch.h"
 #include "utils/rel.h"
+#include "utils/relmapper.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 
@@ -596,13 +597,18 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	{
 		Form_pg_class classForm = (Form_pg_class) GETSTRUCT(tuple);
 		RelFileLocator loc;
+		RelFileNumber rfn;
 		bool		found;
 		RelFileEntry *entry;
 		uint8		entry_kind = 0;
 
 		if (classForm->relpersistence == RELPERSISTENCE_TEMP)
 			continue;
-		if (classForm->relfilenode == InvalidRelFileNumber)
+
+		rfn = classForm->relfilenode;
+		if (rfn == InvalidRelFileNumber)
+			rfn = RelationMapOidToFilenumber(classForm->oid, classForm->relisshared);
+		if (rfn == InvalidRelFileNumber)
 			continue;
 
 		if (classForm->relam == HEAP_TABLE_AM_OID &&
@@ -635,7 +641,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 				: MyDatabaseTableSpace;
 			loc.dbOid = MyDatabaseId;
 		}
-		loc.relNumber = classForm->relfilenode;
+		loc.relNumber = rfn;
 
 		entry = (RelFileEntry *) hash_search(relfile_htab,
 											 &loc,
