@@ -489,7 +489,7 @@ vxpg_heap_page_all_visible(Page page,
 		HTSV_Result res;
 		TransactionId xmin;
 
-		if (ItemIdIsUnused(lp))
+		if (!ItemIdIsUsed(lp))
 			continue;
 		/* Be conservative: skip pages with dead/redirected line pointers (let VACUUM prune). */
 		if (!ItemIdIsNormal(lp))
@@ -993,7 +993,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 								{
 									ItemId		hlp = PageGetItemId(hpage, hoff);
 
-									if (ItemIdIsDead(hlp) || ItemIdIsUnused(hlp))
+									if (ItemIdIsDead(hlp) || !ItemIdIsUsed(hlp))
 									{
 										is_dead_entry = true;
 									}
