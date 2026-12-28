@@ -75,6 +75,10 @@ fi
 export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
 
 echo "=== [4/5] Start stateful eBPF TCX + /dev/virtax-control probe ==="
+if [ -z "${VXPG_TAP_ADMIN_TOKEN:-}" ]; then
+  VXPG_TAP_ADMIN_TOKEN="$(openssl rand -hex 32)"
+  export VXPG_TAP_ADMIN_TOKEN
+fi
 if [ -x "$ROOT/services/ebpf/vxpg-tap-probe" ] && [ -f "$ROOT/services/ebpf/vxpg_tap.bpf.o" ]; then
   if ! curl -fsS http://127.0.0.1:9464/health >/dev/null 2>&1; then
     sudo "$ROOT/services/ebpf/vxpg-tap-probe" \
@@ -83,7 +87,7 @@ if [ -x "$ROOT/services/ebpf/vxpg-tap-probe" ] && [ -f "$ROOT/services/ebpf/vxpg
       --pin /sys/fs/bpf/vxpg_tap_stats \
       --stats-file /run/vxpg-tap-stats.json \
       --virtax-control-file /run/vxpg-virtax-control.json \
-      --admin-token "${VXPG_TAP_ADMIN_TOKEN:-}" \
+      --admin-token "$VXPG_TAP_ADMIN_TOKEN" \
       >/tmp/vxpg-tap-probe.log 2>&1 &
     sleep 1
   fi

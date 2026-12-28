@@ -52,11 +52,16 @@ export async function reconcileCluster(
   const findings: ReconcileFinding[] = [];
   const pendingOps = store.listPendingOps();
 
-  const knownBranchMachineIds = new Set(store.listBranches().map((b) => b.machineId));
+  const knownBranchMachineIds = new Set<string>();
+  const knownDiskIds = new Set<string>(store.listPoints().map((p) => p.bootDiskId).filter(Boolean));
+  for (const b of store.listBranches()) {
+    knownBranchMachineIds.add(b.machineId);
+    if (b.syncWal?.walMachineId) knownBranchMachineIds.add(b.syncWal.walMachineId);
+    if (b.syncWal?.walDiskId) knownDiskIds.add(b.syncWal.walDiskId);
+  }
   const knownNetworkIds = new Set(store.listBranches().map((b) => b.networkId).filter(Boolean));
   const knownSecretNames = new Set(store.listBranches().map((b) => b.secretName).filter((s): s is string => Boolean(s)));
   const knownPointIds = new Set(store.listPoints().map((p) => p.id));
-  const knownDiskIds = new Set<string>(store.listPoints().map((p) => p.bootDiskId).filter(Boolean));
   const tpl = store.getTemplate();
   if (tpl?.networkId) knownNetworkIds.add(tpl.networkId);
   if (tpl?.pointId) knownPointIds.add(tpl.pointId);

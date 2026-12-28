@@ -51,6 +51,7 @@ import {
   rollbackBranch,
   runBranchSQL,
   syncBranchPhase,
+  tryAutoRearmSyncWal,
   wakeBranch,
   withTransientRetry,
 } from "./virtax.js";
@@ -103,7 +104,7 @@ export interface RunningProxy {
   ): Promise<Awaited<ReturnType<typeof virtaxMoveBranch>>>;
   failoverBranch(
     branchName: string,
-    options?: { to?: NodeName; fromPointId?: string },
+    options?: { to?: NodeName; fromPointId?: string; autoRearm?: boolean },
   ): Promise<Awaited<ReturnType<typeof virtaxFailoverBranch>>>;
   compactBranch(
     branchName: string,
@@ -739,27 +740,47 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
   const drainAndFailover = async (
     branchName: string,
-    foOpts?: { to?: NodeName; fromPointId?: string },
+    foOpts?: { to?: NodeName; fromPointId?: string; autoRearm?: boolean },
   ) => {
     // Emergency worker-loss failover forces drain clear after brief grace since dead worker backends cannot respond.
     const release = await acquireDrain(branchName, { force: true, timeoutMs: 250 });
+    let result: Awaited<ReturnType<typeof virtaxFailoverBranch>>;
+    let previousSyncWalMode: "hot-standby" | "wal-disk" | undefined;
+    let previousSyncWalSlot: string | undefined;
     try {
       store.reload();
       const existing = store.requireBranch(branchName);
+      if (existing.syncWal) {
+        previousSyncWalMode = existing.syncWal.mode ?? "wal-disk";
+        previousSyncWalSlot = existing.syncWal.slotName;
+      }
       await closeIdleBackendsForMachine(existing.machineId);
       const parked = parkedConns.get(branchName) ?? 0;
-      const result = await virtaxFailoverBranch(client, store, branchName, foOpts);
+      // Cut over while holding the drain lock, then release parked clients BEFORE optional auto-rearm.
+      result = await virtaxFailoverBranch(client, store, branchName, {
+        to: foOpts?.to,
+        fromPointId: foOpts?.fromPointId,
+        autoRearm: false,
+      });
       if (parked > 0) totalFailoversPreservingClients++;
       emit({
         type: "failover",
         branch: branchName,
         durationMs: result.failoverMs,
-        detail: `Failed over ${branchName} ${result.fromWorker} -> ${result.toWorker} from ${result.pointId} (${result.failoverMs} ms, RPO ${result.rpoSeconds}s, ${parked} parked client${parked === 1 ? "" : "s"} preserved)`,
+        detail: `Failed over ${branchName} ${result.fromWorker} -> ${result.toWorker} (${result.walReplayMode}, ${result.failoverMs} ms, RPO ${result.rpoSeconds}s, ${parked} parked client${parked === 1 ? "" : "s"} preserved)`,
       });
-      return result;
     } finally {
       release();
     }
+
+    if (foOpts?.autoRearm && previousSyncWalMode) {
+      const rearm = await tryAutoRearmSyncWal(client, store, branchName, {
+        mode: previousSyncWalMode,
+        slotName: previousSyncWalSlot,
+      });
+      result = { ...result, ...rearm };
+    }
+    return result;
   };
 
   const drainAndCompact = async (
@@ -2045,7 +2066,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     async moveBranch(branchName: string, moveOpts?: { to?: NodeName; heldStillAtMostMs?: number; force?: boolean; drainTimeoutMs?: number }) {
       return drainAndMove(branchName, moveOpts);
     },
-    async failoverBranch(branchName: string, foOpts?: { to?: NodeName; fromPointId?: string }) {
+    async failoverBranch(branchName: string, foOpts?: { to?: NodeName; fromPointId?: string; autoRearm?: boolean }) {
       return drainAndFailover(branchName, foOpts);
     },
     async compactBranch(

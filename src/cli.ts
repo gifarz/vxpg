@@ -76,11 +76,11 @@ Usage:
   vxpg diff <branchA> <branchB>
   vxpg rollback <name> [pointId] [--no-safety-point]
   vxpg compact <branch> [--idle 120] [--db postgres] [--json]
-  vxpg sync-wal <enable|disable> <branch> [--standby-worker <worker>] [--wal-gib 1]
+  vxpg sync-wal <enable|disable> <branch> [--mode hot-standby|wal-disk] [--standby-worker <worker>] [--wal-gib 1]
   vxpg policy <branch> <pg-only|observe> [--port 5432] [--allow-outbound-pg]
   vxpg promote <source> [target] [--no-safety-point] [--destroy-old] [--shadow-gate] [--ui-port 7543] [--max-p95-ratio 2.5] [--min-queries 1]
   vxpg move <branch> [--to <worker>] [--held-still-ms 50]
-  vxpg failover <branch> [--to <worker>] [--from-point <pointId>]
+  vxpg failover <branch> [--to <worker>] [--from-point <pointId>] [--auto-rearm]
   vxpg shadow <source> <candidate> [--port 5432] [--ui-port 7543] [--duration 60] [--max-queue 256] [--json]
   vxpg bisect <branch> --check "<SQL>" [--good <pointId>] [--bad <pointId>] [--expect t] [--max-ms <N>] [--verify-endpoints] [--json]
   vxpg test-migration <parent> <sql-file-or-sql> [--verify "<SQL>"] [--db postgres] [--freeze] [--keep] [--json]
@@ -562,19 +562,24 @@ async function main(): Promise<void> {
         const sub = positional[1];
         const name = positional[2];
         if (!sub || !name || (sub !== "enable" && sub !== "disable")) {
-          throw new Error("Usage: vxpg sync-wal <enable|disable> <branch> [--standby-worker <worker>] [--wal-gib 1]");
+          throw new Error("Usage: vxpg sync-wal <enable|disable> <branch> [--mode hot-standby|wal-disk] [--standby-worker <worker>] [--wal-gib 1]");
         }
         if (sub === "enable") {
+          const modeRaw = typeof flags.mode === "string" ? flags.mode : "hot-standby";
+          if (modeRaw !== "hot-standby" && modeRaw !== "wal-disk") {
+            throw new Error(`Invalid --mode "${modeRaw}" (expected hot-standby or wal-disk)`);
+          }
           const res = await enableSyncWal(client, store, name, {
+            mode: modeRaw,
             standbyWorker: typeof flags["standby-worker"] === "string" ? (flags["standby-worker"] as any) : undefined,
             walDiskGiB: flags["wal-gib"] ? Number(flags["wal-gib"]) : undefined,
           });
           console.log(
-            `Enabled RPO=0 synchronous WAL archiving on "${name}": standby=${res.syncWal.walWorkerNode} walDisk=${res.syncWal.walDiskId} slot=${res.syncWal.slotName} baselinePoint=${res.baselinePointId} (${res.setupMs} ms)`,
+            `Enabled RPO=0 synchronous replication (${res.syncWal.mode ?? "hot-standby"}) on "${name}": standby=${res.syncWal.walWorkerNode} vm=${res.syncWal.walMachineId}${res.syncWal.walDiskId ? ` walDisk=${res.syncWal.walDiskId}` : ""} slot=${res.syncWal.slotName} baselinePoint=${res.baselinePointId} (${res.setupMs} ms)`,
           );
         } else {
           await disableSyncWal(client, store, name);
-          console.log(`Disabled synchronous WAL archiving on "${name}"`);
+          console.log(`Disabled synchronous replication on "${name}"`);
         }
         break;
       }
@@ -658,13 +663,14 @@ async function main(): Promise<void> {
 
       case "failover": {
         const name = positional[1];
-        if (!name) throw new Error("Usage: vxpg failover <branch> [--to <worker>] [--from-point <pointId>]");
+        if (!name) throw new Error("Usage: vxpg failover <branch> [--to <worker>] [--from-point <pointId>] [--auto-rearm]");
         const res = await failoverBranch(client, store, name, {
           to: typeof flags.to === "string" ? (flags.to as any) : undefined,
           fromPointId: typeof flags["from-point"] === "string" ? flags["from-point"] : undefined,
+          autoRearm: flags["auto-rearm"] === true,
         });
         console.log(
-          `Failed over "${name}" ${res.fromWorker} -> ${res.toWorker} (${res.oldMachineId} -> ${res.newMachineId}) from ${res.pointId} in ${res.failoverMs} ms (RPO ${res.rpoSeconds}s)`,
+          `Failed over "${name}" ${res.fromWorker} -> ${res.toWorker} (${res.walReplayMode}, ${res.oldMachineId} -> ${res.newMachineId}) from ${res.pointId} in ${res.failoverMs} ms (RPO ${res.rpoSeconds}s${res.rearmed ? `, re-armed standby on ${res.rearmStandbyWorker} in ${res.rearmMs} ms` : ""})`,
         );
         break;
       }

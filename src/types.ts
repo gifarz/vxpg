@@ -21,11 +21,13 @@ export interface BranchTapPolicy {
 }
 
 export interface BranchSyncWal {
-  walDiskId: string;
+  mode?: "hot-standby" | "wal-disk";
+  walDiskId?: string;
   walMachineId: string;
   walWorkerNode: string;
   replNetworkId: string;
   slotName: string;
+  baselinePointId?: string;
   primaryReplNetName?: string;
   enabledAt: string;
 }

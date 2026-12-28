@@ -13,27 +13,27 @@ on:
         type: boolean
         default: true
       run_density50:
-        description: "Run 50-branch live warm CoW density proof (25.6 GiB virtual on 16 GiB L1 KVM)"
+        description: "Run 50-branch live warm CoW density proof (25.6 GiB virtual on 16 GiB L1 KVM with 0.1.25 put_away + overcommit=2.0)"
         required: false
         type: boolean
-        default: false
+        default: true
       density_count:
         description: "Branch count for high-density proof"
         required: false
         default: "50"
       run_2worker_nested:
-        description: "Run nested 2-worker NVMe-oF TCP Exp L job (RPO=0 sync WAL failover + live moves)"
+        description: "Run nested 2-worker NVMe-oF TCP Exp L job (hot-standby RPO=0 failover + live moves)"
         required: false
         type: boolean
-        default: false
+        default: true
       exp_l_moves:
         description: "Number of live machine.move() runs for 2-worker Exp L"
         required: false
-        default: "2"
+        default: "5"
       exp_l_failovers:
-        description: "Number of cross-worker RPO=0 failover runs for 2-worker Exp L"
+        description: "Number of cross-worker RPO=0 hot-standby failover runs for 2-worker Exp L"
         required: false
-        default: "1"
+        default: "3"
       exp_l_clients:
         description: "Number of active TLS Extended Query writers for 2-worker Exp L"
         required: false
@@ -203,8 +203,8 @@ jobs:
           if-no-files-found: ignore
 
   live-density50:
-    name: "Live 50-Branch Warm CoW Density Proof (25.6 GiB Virtual on 16 GiB L1 KVM)"
-    if: github.event_name == 'workflow_dispatch' && inputs.run_density50 == true
+    name: "Live 50-Branch Warm CoW Density Proof (25.6 GiB Virtual on 16 GiB L1 KVM · 0.1.25 put_away)"
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_density50 == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -231,9 +231,12 @@ jobs:
           sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
           make -C services/ebpf all
 
-      - name: Bootstrap stock VirtaX cluster on live KVM runner
+      - name: Bootstrap stock VirtaX cluster on live KVM runner (0.1.25 put_away + overcommit=2.0)
         env:
-          IMAGE_TAG: ${{ inputs.image_tag || 'latest' }}
+          IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
+          VXPG_ENABLE_PUT_AWAY: "1"
+          VXPG_OVERCOMMIT: "2.0"
+          VXPG_PUT_AWAY_SIZE: "4GiB"
         run: |
           chmod +x scripts/ci-bootstrap-virtax.sh
           ./scripts/ci-bootstrap-virtax.sh "$IMAGE_TAG" "$HOME/virtax-ci"
@@ -257,7 +260,7 @@ jobs:
 
       - name: Run 50-branch live warm CoW density proof (prove-density50)
         env:
-          IMAGE_TAG: ${{ inputs.image_tag || 'latest' }}
+          IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
           DENSITY_COUNT: ${{ inputs.density_count || '50' }}
         run: |
           set -euo pipefail
@@ -301,8 +304,8 @@ jobs:
           if-no-files-found: ignore
 
   live-2worker-exp-l:
-    name: "Live 2-Worker NVMe-oF TCP Proof (Exp L — Live Move + RPO=0 Failover, Active TLS Writers)"
-    if: github.event_name == 'workflow_dispatch' && inputs.run_2worker_nested == true
+    name: "Live 2-Worker NVMe-oF TCP Proof (Exp L — 5x Move + 3x Hot-Standby RPO=0 Failover)"
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_2worker_nested == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
@@ -340,11 +343,11 @@ jobs:
             "$PWD/services/ebpf/vxpg-tap-probe" \
             "$PWD/services/ebpf/vxpg_tap.bpf.o"
 
-      - name: Run active-load 2-worker Exp L (live machine.move + failover under active TLS Extended Query writers)
+      - name: Run active-load 2-worker Exp L (live machine.move + hot-standby RPO=0 failover under active TLS Extended Query writers)
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
-          EXP_L_MOVES: ${{ inputs.exp_l_moves || '2' }}
-          EXP_L_FAILOVERS: ${{ inputs.exp_l_failovers || '1' }}
+          EXP_L_MOVES: ${{ inputs.exp_l_moves || '5' }}
+          EXP_L_FAILOVERS: ${{ inputs.exp_l_failovers || '3' }}
           EXP_L_CLIENTS: ${{ inputs.exp_l_clients || '4' }}
           VXPG_VERBOSE: "1"
           VXPG_READY_TIMEOUT_SEC: "360"
@@ -368,7 +371,7 @@ jobs:
             --failovers "$EXP_L_FAILOVERS" \
             --out /tmp/ci-2worker-exp-l.json | tee /tmp/ci-2worker-exp-l.log
 
-          echo "=== Verifying 2-worker active-load Exp L (RPO=0) assertions ==="
+          echo "=== Verifying 2-worker active-load Exp L (Hot-Standby RPO=0 + Auto-Rearm) assertions ==="
           jq -e --argjson m "$EXP_L_MOVES" --argjson f "$EXP_L_FAILOVERS" --argjson c "$EXP_L_CLIENTS" '
             .multiWorkerMoveAndFailover |
             .allPassed == true and
@@ -382,7 +385,8 @@ jobs:
             .ledgerConserved == true and
             .amcheckHeapCorruptions == 0 and
             .amcheckIndexOk == true and
-            (.failoverRuns | all(.walReplayMode == "sync-wal-disk-rpo0" and .rpoSeconds == 0 and (.postPointLostCommits // 0) == 0)) and
+            (.failoverRuns | all(.walReplayMode == "hot-standby-sync-rpo0" and .rpoSeconds == 0 and (.postPointLostCommits // 0) == 0)) and
+            (if $f > 1 then (.failoverRuns[0:-1] | all(.rearmed == true)) else true end) and
             (.virtaxControlWorkers | length >= 2)
           ' /tmp/ci-2worker-exp-l.json >/dev/null
 

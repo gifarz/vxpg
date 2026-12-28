@@ -73,6 +73,13 @@ HOST_IP="$(ip -4 addr show dev "$OUTSIDE_IFACE" | awk '/inet /{sub(/\/.*/,"",$2)
 echo "Detected OUTSIDE_IFACE=${OUTSIDE_IFACE} HOST_IP=${HOST_IP}"
 
 ADMIN_TOKEN="${VXPG_HOST_ADMIN_TOKEN:-$(openssl rand -hex 32)}"
+PUT_AWAY_CFG=""
+if [ "${VXPG_ENABLE_PUT_AWAY:-0}" = "1" ]; then
+  OVERCOMMIT="${VXPG_OVERCOMMIT:-2.0}"
+  PUT_AWAY_SIZE="${VXPG_PUT_AWAY_SIZE:-4GiB}"
+  PUT_AWAY_CFG="overcommit = ${OVERCOMMIT}
+put_away = { file = \"/var/lib/virtax/put-away\", size = \"${PUT_AWAY_SIZE}\" }"
+fi
 
 cat > "$CLUSTER_DIR/cluster.toml" <<EOF
 [release]
@@ -97,6 +104,7 @@ blocks = ["${HOST_IP}/32"]
 
 [cluster.worker]
 outside = "${OUTSIDE_IFACE}"
+${PUT_AWAY_CFG}
 
 [[control]]
 name = "ctl-0"

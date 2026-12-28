@@ -139,12 +139,15 @@ export interface MultiWorkerFailoverRun {
   pointId: string;
   failoverMs: number;
   rpoSeconds: number;
-  walReplayMode?: "sync-wal-disk-rpo0" | "point-only";
+  walReplayMode?: "hot-standby-sync-rpo0" | "sync-wal-disk-rpo0" | "point-only";
   walReplayMs?: number;
   walSegmentsReplayed?: number;
   postPointAckedCommits?: number;
   postPointLostCommits?: number;
   policyPersisted?: boolean;
+  rearmed?: boolean;
+  rearmStandbyWorker?: string;
+  rearmMs?: number;
   openTlsClientsPreserved: number;
 }
 
@@ -962,14 +965,16 @@ export async function runMultiWorkerStressExpL(params: {
       let postPointAckedIds: number[] = [];
 
       if (useRpo0) {
-        // Arm synchronous WAL archiving onto a standalone VirtaX Disk on the SURVIVING worker,
-        // capturing a baseline Point before post-Point commits start flowing.
-        const armed = await enableSyncWal(client, store, mwName, { standbyWorker: destWorker });
-        pointIdForFo = armed.baselinePointId;
-        try {
-          await client.point.pin(pointIdForFo as any, { on: [destWorker] });
-        } catch {
-          // non-fatal
+        // Arm a synchronous hot-standby microVM on the SURVIVING worker on failover #1
+        // (subsequent failovers automatically reuse the standby auto-rearmed by failoverBranch!).
+        if (!curBr.syncWal || curBr.syncWal.walWorkerNode !== destWorker) {
+          const armed = await enableSyncWal(client, store, mwName, {
+            mode: "hot-standby",
+            standbyWorker: destWorker,
+          });
+          pointIdForFo = armed.baselinePointId;
+        } else {
+          pointIdForFo = curBr.syncWal.baselinePointId ?? curBr.sourcePointId ?? "hot-standby";
         }
 
         // Write live committed transactions AFTER the baseline Point (must ALL survive primary death!).
@@ -1008,11 +1013,17 @@ export async function runMultiWorkerStressExpL(params: {
         pointIdForFo = capPt.id;
       }
 
-      const fo = await proxy.failoverBranch(mwName, { to: destWorker, fromPointId: pointIdForFo });
+      // Promote surviving hot standby in-place (< 2s cutover, 0 lost commits), release parked TLS
+      // clients immediately, and auto-rearm a fresh hot standby on the alternate worker for f < N!
+      const fo = await proxy.failoverBranch(mwName, {
+        to: destWorker,
+        fromPointId: pointIdForFo,
+        autoRearm: useRpo0 && f < failoversCount,
+      });
       const aliveCount = clients.filter((c) => !c.closed).length;
 
-      // Release previous iteration's recovery Point so high-N failover loops stay bounded in pool space.
-      if (prevFoPointId && prevFoPointId !== pointIdForFo) {
+      // Release previous iteration's baseline Point so high-N failover loops stay bounded in pool space.
+      if (prevFoPointId && prevFoPointId !== pointIdForFo && prevFoPointId !== "hot-standby") {
         await client.point.remove(prevFoPointId as any).catch(() => undefined);
         store.deletePoint(prevFoPointId);
       }
@@ -1051,10 +1062,13 @@ export async function runMultiWorkerStressExpL(params: {
             }
           : {}),
         ...(tapPolicyArmed ? { policyPersisted: fo.policyPersisted === true } : {}),
+        ...(fo.rearmed !== undefined ? { rearmed: fo.rearmed } : {}),
+        ...(fo.rearmStandbyWorker ? { rearmStandbyWorker: fo.rearmStandbyWorker } : {}),
+        ...(fo.rearmMs !== undefined ? { rearmMs: fo.rearmMs } : {}),
         openTlsClientsPreserved: aliveCount,
       });
       console.log(
-        `  [Exp L] failover ${f}/${failoversCount}: ${fo.fromWorker}->${fo.toWorker} mode=${fo.walReplayMode} failoverMs=${fo.failoverMs} walReplayMs=${fo.walReplayMs ?? "n/a"} rpo=${fo.rpoSeconds}s postPoint=${postPointAckedIds.length - postPointLostCommits}/${postPointAckedIds.length} tls=${aliveCount}/${activeClientsCount} policy=${fo.policyPersisted ?? "n/a"}`,
+        `  [Exp L] failover ${f}/${failoversCount}: ${fo.fromWorker}->${fo.toWorker} mode=${fo.walReplayMode} failoverMs=${fo.failoverMs} promoteMs=${fo.walReplayMs ?? "n/a"} rpo=${fo.rpoSeconds}s postPoint=${postPointAckedIds.length - postPointLostCommits}/${postPointAckedIds.length} tls=${aliveCount}/${activeClientsCount} policy=${fo.policyPersisted ?? "n/a"} rearmed=${fo.rearmed ?? "n/a"}${fo.rearmMs !== undefined ? `(${fo.rearmMs}ms)` : ""}`,
       );
 
       // Verify all open TLS clients immediately run named statement + TimeZone on the new worker VM!
@@ -1125,7 +1139,7 @@ export async function runMultiWorkerStressExpL(params: {
       totalCommittedTxns > 0 &&
       failedTxns === 0 &&
       totalLostAll === 0 &&
-      (!useRpo0 || failoverRuns.every((r) => r.walReplayMode === "sync-wal-disk-rpo0" && r.rpoSeconds === 0 && (r.postPointLostCommits ?? 0) === 0)) &&
+      (!useRpo0 || failoverRuns.every((r) => (r.walReplayMode === "hot-standby-sync-rpo0" || r.walReplayMode === "sync-wal-disk-rpo0") && r.rpoSeconds === 0 && (r.postPointLostCommits ?? 0) === 0)) &&
       droppedConnections === 0 &&
       ledgerConserved &&
       amcheckHeapCorruptions === 0 &&
