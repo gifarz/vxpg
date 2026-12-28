@@ -205,6 +205,24 @@ export async function ensureNetwork(client: Client, name = DEFAULT_NETWORK_NAME)
   return created.id;
 }
 
+async function readMachineLogsTail(client: Client, machineId: MachineId, tail = 40): Promise<string> {
+  if (typeof client.machine.logs !== "function") return "";
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 4000);
+  const lines: string[] = [];
+  try {
+    for await (const entry of client.machine.logs(machineId, { follow: false, tail, signal: ac.signal })) {
+      lines.push(`[${entry.stream}] ${entry.line}`);
+      if (lines.length >= tail) break;
+    }
+  } catch {
+    // ignore abort / mock without logs
+  } finally {
+    clearTimeout(timer);
+  }
+  return lines.join("\n").trim();
+}
+
 export async function waitForPostgresReady(
   client: Client,
   machineId: MachineId,
@@ -247,10 +265,27 @@ export async function waitForPostgresReady(
       }
     } catch (err) {
       lastErr = err instanceof Error ? err.message : String(err);
+      if (/phase it is in|stopped/i.test(lastErr)) {
+        try {
+          const m = await client.machine.get(machineId);
+          if (m.phase === "stopped") {
+            const ended = m.kind === "oci" && m.ended ? JSON.stringify(m.ended) : "unknown";
+            const logs = await readMachineLogsTail(client, machineId, 40);
+            throw new Error(
+              `Machine ${machineId} stopped unexpectedly while waiting for Postgres (ended=${ended})${logs ? `\n[machine-logs]\n${logs}` : ""}`,
+            );
+          }
+        } catch (phaseErr) {
+          if (phaseErr instanceof Error && phaseErr.message.includes("stopped unexpectedly")) {
+            throw phaseErr;
+          }
+        }
+      }
     }
     await new Promise((r) => setTimeout(r, 250));
   }
-  throw new Error(`Timed out waiting for Postgres on ${machineId}: ${lastErr}`);
+  const logs = await readMachineLogsTail(client, machineId, 40);
+  throw new Error(`Timed out waiting for Postgres on ${machineId}: ${lastErr}${logs ? `\n[machine-logs]\n${logs}` : ""}`);
 }
 
 export async function ensureBaseTemplate(
@@ -1552,64 +1587,43 @@ export async function compactBranch(
   const freshDiskId = copied.id;
   store.updateOp(opId, { step: "creating-fresh-vm", createdDiskIds: [freshDiskId] });
 
-  let freshNetworkId = branch.networkId as NetworkId;
+  // Stream binary VM-to-VM pg_basebackup directly across the branch's own isolated single-NIC
+  // VirtaX eBPF network (avoiding dual-NIC per-network IP/routing collisions). Once the fresh
+  // depth-1 VM is promoted and healthy, the old deep VM is removed so only the fresh VM remains.
+  const freshNetworkId = branch.networkId as NetworkId;
   const createdNetworkIds: string[] = [];
-  if (branch.isolatedNetwork && typeof client.network?.create === "function") {
-    freshNetworkId = await createIsolatedBranchNetwork(client, `${branchName}-cmp`);
-    createdNetworkIds.push(freshNetworkId);
-    store.updateOp(opId, { createdNetworkIds });
-  }
-
-  // Create an ephemeral isolated Virtax Network strictly for VM-to-VM binary pg_basebackup streaming.
-  let compactNetId: NetworkId | undefined;
   let sourceCompactIp: string | undefined;
-  let sourceCompactNetName: string | undefined;
-  const canStreamVm2Vm =
-    typeof client.machine.exec === "function" &&
-    typeof client.machine.addNet === "function" &&
-    typeof client.network?.create === "function" &&
-    typeof client.network?.members === "function";
+  const canStreamVm2Vm = typeof client.machine.exec === "function";
 
   if (canStreamVm2Vm) {
-    const compactNet = await client.network.create({
-      name: `vxpg-cmpnet-${branchName.replace(/[^a-zA-Z0-9-]/g, "-").slice(0, 20)}-${Date.now().toString(36).slice(-4)}`,
-      labels: { "vxpg.branch": branchName, "vxpg.role": "compact-stream" },
-      tags: ["vxpg", "compact-net"],
-    });
-    compactNetId = compactNet.id;
-    createdNetworkIds.push(compactNetId);
-    store.updateOp(opId, { step: "attaching-ephemeral-net", createdNetworkIds });
-
-    const updatedSrc = await client.machine.addNet(previousMachineId as MachineId, {
-      network: compactNetId,
-      egress: false,
-    });
-    const attachedNet = updatedSrc.devices.find(
-      (d): d is Extract<typeof d, { kind: "net" }> => d.kind === "net" && d.network === compactNetId,
-    );
-    sourceCompactNetName = attachedNet?.name;
-    sourceCompactIp = attachedNet?.ip;
-    if (!sourceCompactIp) {
-      const members = await client.network.members(compactNetId);
-      sourceCompactIp = members.find((m) => m.machine === previousMachineId)?.ip;
+    sourceCompactIp = await getMachinePrimaryIp(client, previousMachineId as MachineId);
+    if (!sourceCompactIp && typeof client.network?.members === "function") {
+      try {
+        const members = await client.network.members(freshNetworkId);
+        sourceCompactIp = members.find((m) => m.machine === previousMachineId)?.ip;
+      } catch {
+        // ignore
+      }
     }
-
-    // Permit PostgreSQL replication strictly from the isolated ephemeral network.
-    await client.machine.exec(
-      previousMachineId as MachineId,
-      [
-        "sh",
-        "-c",
-        `PGDATA="\${PGDATA:-/var/lib/postgresql/data/pgdata}"
-grep -q "vxpg-compact-repl" "$PGDATA/pg_hba.conf" 2>/dev/null || printf '\\n# vxpg-compact-repl\\nhost replication postgres 0.0.0.0/0 scram-sha-256\\nhost replication postgres ::/0 scram-sha-256\\n' >> "$PGDATA/pg_hba.conf"
+    if (sourceCompactIp) {
+      // Permit PostgreSQL replication from the isolated branch network using the live hba_file path.
+      await client.machine.exec(
+        previousMachineId as MachineId,
+        [
+          "sh",
+          "-c",
+          `set -e
+HBA="$(psql -U postgres -h 127.0.0.1 -d postgres -tAc "SHOW hba_file;")"
+grep -q "vxpg-compact-repl" "$HBA" 2>/dev/null || printf '\\n# vxpg-compact-repl\\nhost replication postgres 0.0.0.0/0 scram-sha-256\\nhost replication postgres ::/0 scram-sha-256\\n' >> "$HBA"
 psql -U postgres -h 127.0.0.1 -d postgres -c "SELECT pg_reload_conf();" >/dev/null`,
-      ],
-      { env: { PGPASSWORD: branch.password }, timeout: 15 },
-    );
+        ],
+        { env: { PGPASSWORD: branch.password }, timeout: 15 },
+      );
+    }
   }
 
   const fromImg = await withTransientRetry(() => client.image.oci(freshDiskId));
-  const useBinaryBasebackup = Boolean(compactNetId && sourceCompactIp);
+  const useBinaryBasebackup = Boolean(sourceCompactIp);
 
   const devices = [
     client.machine.device.net({
@@ -1617,55 +1631,49 @@ psql -U postgres -h 127.0.0.1 -d postgres -c "SELECT pg_reload_conf();" >/dev/nu
       network: freshNetworkId,
       ...(branch.egressAllowed ? {} : { egress: false }),
     }),
-    ...(compactNetId
-      ? [
-          client.machine.device.net({
-            name: "cmp0",
-            network: compactNetId,
-            egress: false,
-          }),
-        ]
-      : []),
   ];
 
-  // When streaming VM-to-VM binary pg_basebackup, clone PGDATA directly over the isolated
-  // VirtaX network before execing postgres — zero bytes touch Node.js and all roles/grants/
-  // extensions/databases/sequences are preserved bit-for-bit.
+  // When streaming VM-to-VM binary pg_basebackup, clone PGDATA directly over the branch's
+  // isolated VirtaX network before execing postgres — zero bytes touch Node.js and all roles,
+  // GRANTs, extensions, databases, and sequences are preserved bit-for-bit.
   const basebackupBootstrapScript = `set -eu
 export PATH="/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
-LOG="/tmp/vxpg-compact.log"
-: > "$LOG"
-log() { echo "[vxpg-compact] $*" | tee -a "$LOG"; }
-run_as_pg() {
-  if command -v su-exec >/dev/null 2>&1; then
-    su-exec postgres "$@"
-  elif command -v gosu >/dev/null 2>&1; then
-    gosu postgres "$@"
-  else
-    su -m -s /bin/sh postgres -c '"$@"' -- sh "$@"
-  fi
-}
+export PGPASSWORD="$VXPG_SRC_PASSWORD"
+export PGCONNECT_TIMEOUT=10
 PGDATA="\${PGDATA:-/var/lib/postgresql/data/pgdata}"
-mkdir -p "$PGDATA"
+mkdir -p /var/run/postgresql "$PGDATA"
 rm -rf "$PGDATA"/* "$PGDATA"/.[!.]* "$PGDATA"/..?* 2>/dev/null || true
-chown -R postgres:postgres "$PGDATA"
+chown -R postgres:postgres /var/run/postgresql "$PGDATA"
+chmod 2775 /var/run/postgresql
 chmod 700 "$PGDATA"
-log "waiting for source PG at $VXPG_SRC_IP:5432"
+echo "[vxpg-compact] waiting for source PG at $VXPG_SRC_IP:5432"
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   if pg_isready -h "$VXPG_SRC_IP" -p 5432 -U postgres >/dev/null 2>&1; then break; fi
   sleep 0.25
 done
-log "streaming pg_basebackup from $VXPG_SRC_IP:5432 into $PGDATA"
-PGPASSWORD="$VXPG_SRC_PASSWORD" PGCONNECT_TIMEOUT=10 run_as_pg /usr/local/bin/pg_basebackup -w -h "$VXPG_SRC_IP" -p 5432 -U postgres -D "$PGDATA" -Fp -Xs --checkpoint=fast --no-slot >>"$LOG" 2>&1
-log "pg_basebackup completed cleanly"
+echo "[vxpg-compact] streaming pg_basebackup from $VXPG_SRC_IP:5432 into $PGDATA"
+if command -v su-exec >/dev/null 2>&1; then
+  su-exec postgres /usr/local/bin/pg_basebackup -w -h "$VXPG_SRC_IP" -p 5432 -U postgres -D "$PGDATA" -Fp -Xs --checkpoint=fast --no-slot
+elif command -v gosu >/dev/null 2>&1; then
+  gosu postgres /usr/local/bin/pg_basebackup -w -h "$VXPG_SRC_IP" -p 5432 -U postgres -D "$PGDATA" -Fp -Xs --checkpoint=fast --no-slot
+else
+  su -m -s /bin/sh postgres -c '/usr/local/bin/pg_basebackup -w -h "$VXPG_SRC_IP" -p 5432 -U postgres -D "$PGDATA" -Fp -Xs --checkpoint=fast --no-slot'
+fi
+echo "[vxpg-compact] pg_basebackup completed cleanly"
 rm -f "$PGDATA/standby.signal" "$PGDATA/recovery.signal" "$PGDATA/postmaster.pid"
 sed -i '/vxpg-compact-repl/,$d' "$PGDATA/pg_hba.conf" 2>/dev/null || true
 chown -R postgres:postgres "$PGDATA"
 chmod 700 "$PGDATA"
 PRELOAD_OPT=""
 if [ -f /usr/local/lib/postgresql/vxpg_cow.so ]; then PRELOAD_OPT="-c shared_preload_libraries=vxpg_cow"; fi
-log "starting PostgreSQL 17 on compacted PGDATA"
-exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT`;
+echo "[vxpg-compact] starting PostgreSQL 17 on compacted PGDATA"
+if command -v su-exec >/dev/null 2>&1; then
+  exec su-exec postgres /usr/local/bin/postgres -D "$PGDATA" -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT
+elif command -v gosu >/dev/null 2>&1; then
+  exec gosu postgres /usr/local/bin/postgres -D "$PGDATA" -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT
+else
+  exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT
+fi`;
 
   let databasesCopied: string[] = ["postgres"];
   let transferredBytes: number | undefined;
@@ -1752,20 +1760,7 @@ exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB
     });
 
     const compactReadyTimeoutMs = Math.max(90_000, Number(process.env.VXPG_READY_TIMEOUT_SEC || 90) * 1000);
-    try {
-      await waitForPostgresReady(client, freshMachine.id, branch.password, branch.guestServiceEnabled, compactReadyTimeoutMs);
-    } catch (waitErr) {
-      let diag = "";
-      if (typeof client.machine.exec === "function") {
-        try {
-          const logRes = await client.machine.exec(freshMachine.id as MachineId, ["sh", "-c", "cat /tmp/vxpg-compact.log 2>/dev/null; echo '---'; ps aux 2>/dev/null"], { timeout: 5 });
-          diag = new TextDecoder().decode(logRes.output).trim();
-        } catch {
-          // ignore
-        }
-      }
-      throw new Error(`${waitErr instanceof Error ? waitErr.message : String(waitErr)}${diag ? `\n[compact-diag]\n${diag}` : ""}`);
-    }
+    await waitForPostgresReady(client, freshMachine.id, branch.password, branch.guestServiceEnabled, compactReadyTimeoutMs);
 
     if (useBinaryBasebackup) {
       compactionMethod = "pg_basebackup-vm2vm";
@@ -1780,19 +1775,8 @@ exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB
       } catch {
         // optional
       }
-      // Detach ephemeral compaction NIC from fresh VM immediately so it keeps only its isolated branch NIC.
-      if (typeof client.machine.removeDevice === "function") {
-        await client.machine.removeDevice(freshMachine.id as MachineId, "cmp0").catch(() => undefined);
-      }
     }
   } catch (err) {
-    // Clean up ephemeral NIC/network on error
-    if (sourceCompactNetName && typeof client.machine.removeDevice === "function") {
-      await client.machine.removeDevice(previousMachineId as MachineId, sourceCompactNetName).catch(() => undefined);
-    }
-    if (compactNetId && client.network?.remove) {
-      await client.network.remove(compactNetId).catch(() => undefined);
-    }
     throw err;
   }
 
@@ -1882,9 +1866,6 @@ exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB
     await client.machine.remove(previousMachineId as MachineId, { disks: "all" });
   } catch {
     // non-fatal
-  }
-  if (compactNetId && client.network?.remove) {
-    await client.network.remove(compactNetId).catch(() => undefined);
   }
   if (branch.isolatedNetwork && previousNetworkId && previousNetworkId !== freshNetworkId && client.network?.remove) {
     try {
@@ -2145,33 +2126,17 @@ export async function enableSyncWal(
     ),
   );
 
-  // 2. Isolated replication VirtaX Network attached to primary and standby WAL receiver.
-  const replNet = await client.network.create({
-    name: `vxpg-repl-${branchName.replace(/[^a-zA-Z0-9-]/g, "-").slice(0, 20)}-${Date.now().toString(36).slice(-4)}`,
-    labels: { "vxpg.branch": branchName, "vxpg.role": "sync-wal-repl" },
-    tags: ["vxpg", "repl-net"],
-  });
-
-  const updatedPrimary = await client.machine.addNet(branch.machineId as MachineId, {
-    network: replNet.id,
-    egress: false,
-  });
-  const primaryReplDev = updatedPrimary.devices.find(
-    (d): d is Extract<typeof d, { kind: "net" }> => d.kind === "net" && d.network === replNet.id,
-  );
-  let primaryReplIp = primaryReplDev?.ip;
-  if (!primaryReplIp && typeof client.network.members === "function") {
-    const members = await client.network.members(replNet.id);
+  // 2. Attach the standby WAL receiver directly to the branch's own isolated VirtaX eBPF network
+  //    (single NIC on both VMs -> zero multi-NIC routing collisions across workers).
+  const replNetId = branch.networkId as NetworkId;
+  let primaryReplIp = current.devices?.find((d): d is Extract<typeof d, { kind: "net" }> => d.kind === "net")?.ip;
+  if (!primaryReplIp && typeof client.network?.members === "function") {
+    const members = await client.network.members(replNetId);
     primaryReplIp = members.find((m) => m.machine === branch.machineId)?.ip;
   }
   if (!primaryReplIp) {
-    throw new Error(`Could not resolve primary IP on replication network ${replNet.id}`);
+    throw new Error(`Could not resolve primary IP on branch network ${replNetId}`);
   }
-  // Register secondary replication NIC IP with vxpg-tap-probe so multi-NIC anti-spoof rules allow it.
-  await pushHostWhoIsAttribute(
-    { ip: primaryReplIp, machineId: branch.machineId, machineName: `vxpg-${branchName}` },
-    primaryWorker,
-  );
 
   // 3. Configure pg_hba replication rule + create physical replication slot BEFORE capturing
   //    the baseline Point so every WAL segment from the checkpoint onward is retained.
@@ -2182,8 +2147,8 @@ export async function enableSyncWal(
       "sh",
       "-c",
       `set -e
-PGDATA="\${PGDATA:-/var/lib/postgresql/data/pgdata}"
-grep -q "vxpg-sync-wal-repl" "$PGDATA/pg_hba.conf" 2>/dev/null || printf '\\n# vxpg-sync-wal-repl\\nhost replication postgres 0.0.0.0/0 scram-sha-256\\nhost replication postgres ::/0 scram-sha-256\\n' >> "$PGDATA/pg_hba.conf"
+HBA="$(psql -U postgres -h 127.0.0.1 -d postgres -tAc "SHOW hba_file;")"
+grep -q "vxpg-sync-wal-repl" "$HBA" 2>/dev/null || printf '\\n# vxpg-sync-wal-repl\\nhost replication postgres 0.0.0.0/0 scram-sha-256\\nhost replication postgres ::/0 scram-sha-256\\n' >> "$HBA"
 psql -U postgres -h 127.0.0.1 -d postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET synchronous_standby_names = '';" -c "ALTER SYSTEM SET synchronous_commit = 'on';" -c "SELECT pg_reload_conf();"
 psql -U postgres -h 127.0.0.1 -d postgres -tAc "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='${safeSlot}') THEN 'exists' ELSE (SELECT slot_name FROM pg_create_physical_replication_slot('${safeSlot}', true)) END;"`,
     ],
@@ -2200,7 +2165,9 @@ psql -U postgres -h 127.0.0.1 -d postgres -tAc "SELECT CASE WHEN EXISTS (SELECT 
   );
 
   // 5. Launch lightweight pg_receivewal --synchronous microVM on the SURVIVING standby worker.
-  const walImageRef = tpl?.image ?? VXPG_PG17_COW_IMAGE;
+  const walImageRef =
+    process.env.VXPG_PG_IMAGE ||
+    (tpl?.image?.includes("/pg17") ? tpl.image : VXPG_PG17_COW_IMAGE);
   const walImg = await withTransientRetry(() => client.image.oci(walImageRef, { name: "vxpg-pg17-wal" }));
   const walBootDisk = await withTransientRetry(() =>
     client.disk.copy(walImg.disk, { name: `vxpg-walboot-${Date.now().toString(36).slice(-5)}` }, { wait: true }),
@@ -2250,7 +2217,7 @@ fi`;
       devices: [
         client.machine.device.net({
           name: "eth0",
-          network: replNet.id,
+          network: replNetId,
           egress: false,
         }),
         client.machine.device.block({
@@ -2294,10 +2261,16 @@ fi`;
       streaming = true;
       break;
     }
+    const wm = await client.machine.get(walMachine.id).catch(() => null);
+    if (wm && wm.phase === "stopped") {
+      const logs = await readMachineLogsTail(client, walMachine.id, 40);
+      throw new Error(`pg_receivewal VM ${walMachine.id} on ${standbyWorker} stopped prematurely${logs ? `\n[wal-logs]\n${logs}` : ""}`);
+    }
     await new Promise((r) => setTimeout(r, 250));
   }
   if (!streaming) {
-    throw new Error(`pg_receivewal on ${standbyWorker} (${walMachine.id}) did not reach streaming state within 30s`);
+    const logs = await readMachineLogsTail(client, walMachine.id, 40);
+    throw new Error(`pg_receivewal on ${standbyWorker} (${walMachine.id}) did not reach streaming state within 30s${logs ? `\n[wal-logs]\n${logs}` : ""}`);
   }
 
   // Activate strict synchronous commit ACK from the standby worker's WAL disk!
@@ -2356,9 +2329,8 @@ fi`;
     walDiskId: walDisk.id,
     walMachineId: walMachine.id,
     walWorkerNode: walMachine.on,
-    replNetworkId: replNet.id,
+    replNetworkId: replNetId,
     slotName: safeSlot,
-    primaryReplNetName: primaryReplDev?.name,
     enabledAt: new Date().toISOString(),
   };
   branch.syncWal = syncWal;
@@ -2410,7 +2382,9 @@ export async function disableSyncWal(
   if (sw.primaryReplNetName && typeof client.machine.removeDevice === "function") {
     await client.machine.removeDevice(branch.machineId as MachineId, sw.primaryReplNetName).catch(() => undefined);
   }
-  await client.network.remove(sw.replNetworkId as NetworkId).catch(() => undefined);
+  if (sw.replNetworkId && sw.replNetworkId !== branch.networkId) {
+    await client.network.remove(sw.replNetworkId as NetworkId).catch(() => undefined);
+  }
 
   delete branch.syncWal;
   store.upsertBranch(branch);
@@ -2561,10 +2535,18 @@ recovery_target_timeline = 'latest'
 recovery_target_action = 'promote'
 EOF
 touch "$PGDATA/recovery.signal"
-chown postgres:postgres "$PGDATA/recovery.signal" "$PGDATA/postgresql.auto.conf"
+mkdir -p /var/run/postgresql
+chown -R postgres:postgres /var/run/postgresql "$PGDATA/recovery.signal" "$PGDATA/postgresql.auto.conf"
+chmod 2775 /var/run/postgresql
 PRELOAD_OPT=""
 if [ -f /usr/local/lib/postgresql/vxpg_cow.so ]; then PRELOAD_OPT="-c shared_preload_libraries=vxpg_cow"; fi
-exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT`;
+if command -v su-exec >/dev/null 2>&1; then
+  exec su-exec postgres /usr/local/bin/postgres -D "$PGDATA" -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT
+elif command -v gosu >/dev/null 2>&1; then
+  exec gosu postgres /usr/local/bin/postgres -D "$PGDATA" -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT
+else
+  exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT
+fi`;
 
     const arrival = await client.machine.create(
       {
@@ -2640,13 +2622,21 @@ exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB
           promoted = true;
           break;
         }
-      } catch {
-        // still booting or replaying WAL
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/phase it is in|stopped/i.test(msg)) {
+          const rm = await client.machine.get(replacement.id as MachineId).catch(() => null);
+          if (rm && rm.phase === "stopped") {
+            const logs = await readMachineLogsTail(client, replacement.id as MachineId, 40);
+            throw new Error(`RPO=0 WAL replay replacement ${replacement.id} stopped prematurely${logs ? `\n[pitr-logs]\n${logs}` : ""}`);
+          }
+        }
       }
       await new Promise((r) => setTimeout(r, 150));
     }
     if (!promoted) {
-      throw new Error(`RPO=0 WAL replay replacement ${replacement.id} did not promote to writable primary in time`);
+      const logs = await readMachineLogsTail(client, replacement.id as MachineId, 40);
+      throw new Error(`RPO=0 WAL replay replacement ${replacement.id} did not promote to writable primary in time${logs ? `\n[pitr-logs]\n${logs}` : ""}`);
     }
     walReplayMs = Date.now() - walReplayT0;
     walReplayMode = "sync-wal-disk-rpo0";
@@ -2664,7 +2654,9 @@ exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB
       await client.machine.removeDevice(replacement.id as MachineId, "wal").catch(() => undefined);
     }
     await client.disk.remove(syncWal.walDiskId as DiskId).catch(() => undefined);
-    await client.network.remove(syncWal.replNetworkId as NetworkId).catch(() => undefined);
+    if (syncWal.replNetworkId && syncWal.replNetworkId !== branch.networkId) {
+      await client.network.remove(syncWal.replNetworkId as NetworkId).catch(() => undefined);
+    }
   } else {
     const fromImg = await withTransientRetry(() => client.image.point(point, { disk: bootDisk.id }));
     const arrival = await client.machine.create(

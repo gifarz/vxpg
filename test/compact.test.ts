@@ -119,7 +119,7 @@ function makeDepthEnforcingClient() {
       },
       device: {
         net(cfg: Record<string, unknown>) {
-          return cfg;
+          return { kind: "net", ip: "10.77.0.5", ...cfg };
         },
       },
     },
@@ -272,13 +272,12 @@ describe("64-Layer Virtax CoW Ceiling Guard & Lineage Compaction (vxpg compact)"
     expect(gen65.cowDepth).toBeLessThan(15); // Reset cleanly after compaction at generation 59/60!
 
     // Explicit manual compaction on gen-65 resets it back to cowDepth=1 via VM-to-VM binary pg_basebackup
-    // (over an ephemeral isolated VirtaX network, zero bytes through Node.js, detaching cmp0 cleanly).
+    // (over the branch's isolated single-NIC VirtaX network, zero bytes through Node.js).
     const cmp = await compactBranch(mock.client, store, "gen-65", { captureSafetyPoint: true });
     expect(cmp.newCowDepth).toBe(1);
     expect(cmp.compactionMethod).toBe("pg_basebackup-vm2vm");
     expect(mock.basebackupCommandsSeen.length).toBeGreaterThanOrEqual(2);
     expect(mock.basebackupCommandsSeen[0]).toContain("pg_basebackup -w -h \"$VXPG_SRC_IP\"");
-    expect(mock.removedDevices.some((d) => d.name === "cmp0")).toBe(true);
     expect(cmp.databasesCopied).toEqual(["postgres", "appdb"]);
     expect(store.requireBranch("gen-65").cowDepth).toBe(1);
     expect(store.requireBranch("gen-65").lastCompactedAt).toBeTruthy();
