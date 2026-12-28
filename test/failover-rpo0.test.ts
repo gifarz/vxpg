@@ -106,7 +106,7 @@ function makeTwoWorkerMock(opts: { deadWorkerOnRearm?: string } = {}) {
           return { code: 0, output: enc.encode("t\n"), errors: new Uint8Array() };
         }
         if (joined.includes("pg_is_in_recovery()::text || '|' || pg_current_wal_lsn()")) {
-          return { code: 0, output: enc.encode("f|0/2A000100\n"), errors: new Uint8Array() };
+          return { code: 0, output: enc.encode("false|0/2A000100\n"), errors: new Uint8Array() };
         }
         if (joined.includes("SELECT state FROM pg_stat_replication")) {
           return { code: 0, output: enc.encode("streaming\n"), errors: new Uint8Array() };

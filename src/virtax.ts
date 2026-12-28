@@ -2753,7 +2753,7 @@ export async function failoverBranch(
       { env: { PGPASSWORD: branch.password }, timeout: 35 },
     );
     const promOut = new TextDecoder().decode(promRes.output).trim();
-    if (promRes.code !== 0 || promOut !== "t") {
+    if (promRes.code !== 0 || (promOut !== "t" && promOut !== "true")) {
       const promErr = new TextDecoder().decode(promRes.errors).trim();
       throw new Error(
         `Hot standby promotion failed on ${replacement.id}: code=${promRes.code} out="${promOut}" err="${promErr}"`,
@@ -2774,7 +2774,7 @@ psql -U postgres -h 127.0.0.1 -d postgres -tAc "SELECT pg_is_in_recovery()::text
     );
     const postOut = new TextDecoder().decode(postProm.output).trim();
     const [inRec, promotedLsn] = postOut.split("|");
-    if (postProm.code !== 0 || inRec !== "f") {
+    if (postProm.code !== 0 || (inRec !== "f" && inRec !== "false")) {
       const postErr = new TextDecoder().decode(postProm.errors).trim();
       throw new Error(
         `Promoted standby ${replacement.id} did not become writable primary: out="${postOut}" err="${postErr}"`,
