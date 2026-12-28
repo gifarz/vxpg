@@ -1633,22 +1633,39 @@ psql -U postgres -h 127.0.0.1 -d postgres -c "SELECT pg_reload_conf();" >/dev/nu
   // extensions/databases/sequences are preserved bit-for-bit.
   const basebackupBootstrapScript = `set -eu
 export PATH="/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+LOG="/tmp/vxpg-compact.log"
+: > "$LOG"
+log() { echo "[vxpg-compact] $*" | tee -a "$LOG"; }
+run_as_pg() {
+  if command -v su-exec >/dev/null 2>&1; then
+    su-exec postgres "$@"
+  elif command -v gosu >/dev/null 2>&1; then
+    gosu postgres "$@"
+  else
+    su -m -s /bin/sh postgres -c '"$@"' -- sh "$@"
+  fi
+}
 PGDATA="\${PGDATA:-/var/lib/postgresql/data/pgdata}"
 mkdir -p "$PGDATA"
 rm -rf "$PGDATA"/* "$PGDATA"/.[!.]* "$PGDATA"/..?* 2>/dev/null || true
 chown -R postgres:postgres "$PGDATA"
 chmod 700 "$PGDATA"
-# Wait briefly for cmp0 link/route to settle inside guest
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+log "waiting for source PG at $VXPG_SRC_IP:5432"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   if pg_isready -h "$VXPG_SRC_IP" -p 5432 -U postgres >/dev/null 2>&1; then break; fi
   sleep 0.25
 done
-su -p -s /bin/sh postgres -c 'PGPASSWORD="$VXPG_SRC_PASSWORD" /usr/local/bin/pg_basebackup -h "$VXPG_SRC_IP" -p 5432 -U postgres -D "$PGDATA" -Fp -Xs --checkpoint=fast --no-slot'
+log "streaming pg_basebackup from $VXPG_SRC_IP:5432 into $PGDATA"
+PGPASSWORD="$VXPG_SRC_PASSWORD" PGCONNECT_TIMEOUT=10 run_as_pg /usr/local/bin/pg_basebackup -w -h "$VXPG_SRC_IP" -p 5432 -U postgres -D "$PGDATA" -Fp -Xs --checkpoint=fast --no-slot >>"$LOG" 2>&1
+log "pg_basebackup completed cleanly"
 rm -f "$PGDATA/standby.signal" "$PGDATA/recovery.signal" "$PGDATA/postmaster.pid"
 sed -i '/vxpg-compact-repl/,$d' "$PGDATA/pg_hba.conf" 2>/dev/null || true
 chown -R postgres:postgres "$PGDATA"
 chmod 700 "$PGDATA"
-exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10`;
+PRELOAD_OPT=""
+if [ -f /usr/local/lib/postgresql/vxpg_cow.so ]; then PRELOAD_OPT="-c shared_preload_libraries=vxpg_cow"; fi
+log "starting PostgreSQL 17 on compacted PGDATA"
+exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT`;
 
   let databasesCopied: string[] = ["postgres"];
   let transferredBytes: number | undefined;
@@ -1735,7 +1752,20 @@ exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB
     });
 
     const compactReadyTimeoutMs = Math.max(90_000, Number(process.env.VXPG_READY_TIMEOUT_SEC || 90) * 1000);
-    await waitForPostgresReady(client, freshMachine.id, branch.password, branch.guestServiceEnabled, compactReadyTimeoutMs);
+    try {
+      await waitForPostgresReady(client, freshMachine.id, branch.password, branch.guestServiceEnabled, compactReadyTimeoutMs);
+    } catch (waitErr) {
+      let diag = "";
+      if (typeof client.machine.exec === "function") {
+        try {
+          const logRes = await client.machine.exec(freshMachine.id as MachineId, ["sh", "-c", "cat /tmp/vxpg-compact.log 2>/dev/null; echo '---'; ps aux 2>/dev/null"], { timeout: 5 });
+          diag = new TextDecoder().decode(logRes.output).trim();
+        } catch {
+          // ignore
+        }
+      }
+      throw new Error(`${waitErr instanceof Error ? waitErr.message : String(waitErr)}${diag ? `\n[compact-diag]\n${diag}` : ""}`);
+    }
 
     if (useBinaryBasebackup) {
       compactionMethod = "pg_basebackup-vm2vm";
@@ -2197,7 +2227,16 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   if pg_isready -h "$VXPG_PRIMARY_IP" -p 5432 -U postgres >/dev/null 2>&1; then break; fi
   sleep 0.25
 done
-exec su -p -s /bin/sh postgres -c 'PGPASSWORD="$VXPG_PG_PASSWORD" PGAPPNAME="$VXPG_SLOT" exec /usr/local/bin/pg_receivewal -h "$VXPG_PRIMARY_IP" -p 5432 -U postgres -S "$VXPG_SLOT" --synchronous -D /wal-archive/pgwal -Z 0 --verbose'`;
+export PGPASSWORD="$VXPG_PG_PASSWORD"
+export PGAPPNAME="$VXPG_SLOT"
+export PGCONNECT_TIMEOUT=10
+if command -v su-exec >/dev/null 2>&1; then
+  exec su-exec postgres /usr/local/bin/pg_receivewal -w -h "$VXPG_PRIMARY_IP" -p 5432 -U postgres -S "$VXPG_SLOT" --synchronous -D /wal-archive/pgwal -Z 0 --verbose
+elif command -v gosu >/dev/null 2>&1; then
+  exec gosu postgres /usr/local/bin/pg_receivewal -w -h "$VXPG_PRIMARY_IP" -p 5432 -U postgres -S "$VXPG_SLOT" --synchronous -D /wal-archive/pgwal -Z 0 --verbose
+else
+  exec su -m -s /bin/sh postgres -c '/usr/local/bin/pg_receivewal -w -h "$VXPG_PRIMARY_IP" -p 5432 -U postgres -S "$VXPG_SLOT" --synchronous -D /wal-archive/pgwal -Z 0 --verbose'
+fi`;
 
   const walArrival = await client.machine.create(
     {

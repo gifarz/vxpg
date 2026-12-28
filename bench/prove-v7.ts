@@ -2792,7 +2792,7 @@ export async function runHighDensityBranchesProof(params: {
     {
       name: `vxpg-d50-parent-${stamp}`,
       from: await withTransientRetry(() => client.image.oci(parentDisk.id)),
-      cpus: 2,
+      cpus: 1,
       memory: MiB(memoryMiB),
       devices: [client.machine.device.net({ name: "eth0", network: net.id, egress: false })],
       env: {
@@ -2859,6 +2859,7 @@ export async function runHighDensityBranchesProof(params: {
             {
               name: `vxpg-d50-b${idx}-${stamp}`,
               from: await withTransientRetry(() => client.image.point(warmPt!, { disk: d.id })),
+              on: parentVm.on,
               devices: [client.machine.device.net({ name: "eth0", network: net.id, egress: false })],
             },
             { wait: true },

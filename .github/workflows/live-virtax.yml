@@ -7,8 +7,22 @@ on:
         description: "GHCR image tag for guest/host/pg17 (defaults to latest)"
         required: false
         default: "latest"
+      run_l1_proof:
+        description: "Run single-node L1 KVM full proof (Exp A-K + M v2)"
+        required: false
+        type: boolean
+        default: true
+      run_density50:
+        description: "Run 50-branch live warm CoW density proof (25.6 GiB virtual on 16 GiB L1 KVM)"
+        required: false
+        type: boolean
+        default: false
+      density_count:
+        description: "Branch count for high-density proof"
+        required: false
+        default: "50"
       run_2worker_nested:
-        description: "Run nested 2-worker NVMe-oF TCP Exp L job (runs in ~5m on Intel nested KVM)"
+        description: "Run nested 2-worker NVMe-oF TCP Exp L job (RPO=0 sync WAL failover + live moves)"
         required: false
         type: boolean
         default: false
@@ -17,7 +31,7 @@ on:
         required: false
         default: "2"
       exp_l_failovers:
-        description: "Number of cross-worker failover runs for 2-worker Exp L"
+        description: "Number of cross-worker RPO=0 failover runs for 2-worker Exp L"
         required: false
         default: "1"
       exp_l_clients:
@@ -36,7 +50,7 @@ concurrency:
 jobs:
   live-kvm-proof:
     name: Live VirtaX L1 KVM Proof (Exp A-K, M v2 + eBPF TCX_DROP + /dev/virtax-control + Compaction)
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_l1_proof == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
@@ -142,7 +156,9 @@ jobs:
             .cowExtensionAndPrng.pressureAndMultiDb.buffersSkippedEvicted > 0 and
             .cowExtensionAndPrng.pressureAndMultiDb.sharedBlksRead == 0 and
             .cowExtensionAndPrng.pressureAndMultiDb.visibilityMapPagesSet > 0 and
+            .cowExtensionAndPrng.pressureAndMultiDb.indexOnlyScanHeapFetches == 0 and
             .cowExtensionAndPrng.pressureAndMultiDb.sharedCatalogBuffersScanned > 0 and
+            .cowExtensionAndPrng.pressureAndMultiDb.opensslReseeds > 0 and
             .cowExtensionAndPrng.virtaxControl.available == true and
             .cowExtensionAndPrng.ebpfActivePolicy.allPassed == true and
             .cowExtensionAndPrng.ebpfActivePolicy.targetedByMachineId == true and
@@ -186,11 +202,109 @@ jobs:
             /tmp/vxpg-tap-probe.log
           if-no-files-found: ignore
 
+  live-density50:
+    name: "Live 50-Branch Warm CoW Density Proof (25.6 GiB Virtual on 16 GiB L1 KVM)"
+    if: github.event_name == 'workflow_dispatch' && inputs.run_density50 == true
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: |
+            services/ebpf/go.sum
+
+      - name: Build vxpg control plane and CO-RE eBPF TCX + /dev/virtax-control probe
+        run: |
+          npm ci
+          npm run build
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
+          make -C services/ebpf all
+
+      - name: Bootstrap stock VirtaX cluster on live KVM runner
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag || 'latest' }}
+        run: |
+          chmod +x scripts/ci-bootstrap-virtax.sh
+          ./scripts/ci-bootstrap-virtax.sh "$IMAGE_TAG" "$HOME/virtax-ci"
+
+      - name: Start CO-RE eBPF TCX + /dev/virtax-control probe
+        run: |
+          set -a
+          source "$HOME/virtax-ci/env.sh"
+          set +a
+          sudo ./services/ebpf/vxpg-tap-probe \
+            --bpf-obj "$PWD/services/ebpf/vxpg_tap.bpf.o" \
+            --listen 127.0.0.1:9464 \
+            --pin /sys/fs/bpf/vxpg_tap_stats \
+            --stats-file /run/vxpg-tap-stats.json \
+            --virtax-control-file /run/vxpg-virtax-control.json \
+            --admin-token "$VXPG_TAP_ADMIN_TOKEN" \
+            >/tmp/vxpg-tap-probe.log 2>&1 &
+          sleep 1
+          curl -fsS http://127.0.0.1:9464/health
+          echo ""
+
+      - name: Run 50-branch live warm CoW density proof (prove-density50)
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag || 'latest' }}
+          DENSITY_COUNT: ${{ inputs.density_count || '50' }}
+        run: |
+          set -euo pipefail
+          set -a
+          source "$HOME/virtax-ci/env.sh"
+          set +a
+          export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
+          export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 L1 KVM ($(uname -r), $(nproc) vCPU, $(free -g | awk '/Mem:/{print $2}') GiB RAM)"
+          REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+
+          node dist/cli.js prove-density50 \
+            --count "$DENSITY_COUNT" \
+            --rows 200000 \
+            --memory 512 \
+            --shared-buffers 128MB \
+            --pg-cow-image "ghcr.io/${REPO_LC}/pg17:${IMAGE_TAG}" \
+            --out /tmp/ci-density50.json | tee /tmp/ci-density50.log
+
+          jq -e --argjson n "$DENSITY_COUNT" '
+            .highDensityBranches |
+            .allPassed == true and
+            .verifiedBranches == $n and
+            .ramSavingsPctVsVirtual >= 70 and
+            .virtaxControlAfterScan.available == true and
+            .virtaxControlAfterScan.dedupRatio > 2
+          ' /tmp/ci-density50.json >/dev/null
+
+          echo "## Live 50-Branch Warm CoW Density Proof" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/ci-density50.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload 50-branch density receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-virtax-density50-${{ github.run_id }}
+          path: |
+            /tmp/ci-density50.json
+            /tmp/ci-density50.log
+          if-no-files-found: ignore
+
   live-2worker-exp-l:
-    name: "Live 2-Worker NVMe-oF TCP Proof (Exp L — Live Move + Failover, Active TLS Writers)"
+    name: "Live 2-Worker NVMe-oF TCP Proof (Exp L — Live Move + RPO=0 Failover, Active TLS Writers)"
     if: github.event_name == 'workflow_dispatch' && inputs.run_2worker_nested == true
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:

@@ -277,7 +277,7 @@ describe("64-Layer Virtax CoW Ceiling Guard & Lineage Compaction (vxpg compact)"
     expect(cmp.newCowDepth).toBe(1);
     expect(cmp.compactionMethod).toBe("pg_basebackup-vm2vm");
     expect(mock.basebackupCommandsSeen.length).toBeGreaterThanOrEqual(2);
-    expect(mock.basebackupCommandsSeen[0]).toContain("pg_basebackup -h \"$VXPG_SRC_IP\"");
+    expect(mock.basebackupCommandsSeen[0]).toContain("pg_basebackup -w -h \"$VXPG_SRC_IP\"");
     expect(mock.removedDevices.some((d) => d.name === "cmp0")).toBe(true);
     expect(cmp.databasesCopied).toEqual(["postgres", "appdb"]);
     expect(store.requireBranch("gen-65").cowDepth).toBe(1);
