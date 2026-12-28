@@ -4,6 +4,7 @@ set -eu
 # Preload vxpg_cow on real postmaster startup after initdb completes.
 if ! grep -q "vxpg_cow" "$PGDATA/postgresql.conf" 2>/dev/null; then
   echo "shared_preload_libraries = 'vxpg_cow'" >> "$PGDATA/postgresql.conf"
+  sync "$PGDATA/postgresql.conf" 2>/dev/null || sync
 fi
 
 # Install vxpg_cow + amcheck into BOTH template1 (so every future CREATE DATABASE

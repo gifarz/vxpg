@@ -408,6 +408,9 @@ export async function ensureBaseTemplate(
         { env: { PGPASSWORD: password }, timeout: 10 },
       );
     }
+    // Flush ext4 delayed-allocation buffers (postgresql.conf, pg_hba.conf) so cold
+    // disk-only boots from this Point never read trailing NUL bytes from un-fsynced files.
+    await client.machine.exec(seedMachine.id, ["sync"], { timeout: 10 }).catch(() => undefined);
     const coldBootMs = Date.now() - t0;
 
     const c0 = Date.now();
@@ -2038,6 +2041,9 @@ export async function moveBranch(
       } catch {
         // non-fatal
       }
+      // Clear stale pending policy on the source worker so future VMs reusing the IP
+      // on another isolated network never inherit the migrated branch's firewall rule.
+      await setHostTapPolicy({ machineId: moved.id, mode: "observe" }, fromWorker).catch(() => undefined);
     }
 
     branch.workerNode = moved.on;
@@ -2150,7 +2156,9 @@ export async function enableSyncWal(
 HBA="$(psql -U postgres -h 127.0.0.1 -d postgres -tAc "SHOW hba_file;")"
 grep -q "vxpg-sync-wal-repl" "$HBA" 2>/dev/null || printf '\\n# vxpg-sync-wal-repl\\nhost replication postgres 0.0.0.0/0 scram-sha-256\\nhost replication postgres ::/0 scram-sha-256\\n' >> "$HBA"
 psql -U postgres -h 127.0.0.1 -d postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET synchronous_standby_names = '';" -c "ALTER SYSTEM SET synchronous_commit = 'on';" -c "SELECT pg_reload_conf();"
-psql -U postgres -h 127.0.0.1 -d postgres -tAc "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='${safeSlot}') THEN 'exists' ELSE (SELECT slot_name FROM pg_create_physical_replication_slot('${safeSlot}', true)) END;"`,
+psql -U postgres -h 127.0.0.1 -d postgres -v ON_ERROR_STOP=1 -tAc "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='${safeSlot}') THEN pg_drop_replication_slot('${safeSlot}')::text ELSE 'none' END;"
+psql -U postgres -h 127.0.0.1 -d postgres -v ON_ERROR_STOP=1 -tAc "SELECT slot_name FROM pg_create_physical_replication_slot('${safeSlot}', true);"
+sync`,
     ],
     { env: { PGPASSWORD: branch.password }, timeout: 20 },
   );
@@ -2165,12 +2173,33 @@ psql -U postgres -h 127.0.0.1 -d postgres -tAc "SELECT CASE WHEN EXISTS (SELECT 
   );
 
   // 5. Launch lightweight pg_receivewal --synchronous microVM on the SURVIVING standby worker.
+  //    Reuse an existing ready base disk matching walImageRef so repeated failovers never leak
+  //    duplicate 10 GiB OCI base disks.
   const walImageRef =
     process.env.VXPG_PG_IMAGE ||
     (tpl?.image?.includes("/pg17") ? tpl.image : VXPG_PG17_COW_IMAGE);
-  const walImg = await withTransientRetry(() => client.image.oci(walImageRef, { name: "vxpg-pg17-wal" }));
+  let walBaseDiskId: DiskId | undefined =
+    tpl?.baseDiskId && tpl.image === walImageRef ? (tpl.baseDiskId as DiskId) : undefined;
+  if (!walBaseDiskId && typeof client.disk?.list === "function") {
+    try {
+      const disks = await client.disk.list();
+      const existing = disks.find((d) => {
+        const meta = d as { name?: string; state?: string; phase?: string; image?: string };
+        const st = meta.state ?? meta.phase;
+        const ready = st === undefined || st === "ready";
+        return ready && (meta.name === "vxpg-pg17-wal" || (meta.name === "vxpg-pg17-base" && meta.image === walImageRef));
+      });
+      if (existing) walBaseDiskId = existing.id;
+    } catch {
+      // fallback to client.image.oci
+    }
+  }
+  if (!walBaseDiskId) {
+    const walImg = await withTransientRetry(() => client.image.oci(walImageRef, { name: "vxpg-pg17-wal" }));
+    walBaseDiskId = walImg.disk;
+  }
   const walBootDisk = await withTransientRetry(() =>
-    client.disk.copy(walImg.disk, { name: `vxpg-walboot-${Date.now().toString(36).slice(-5)}` }, { wait: true }),
+    client.disk.copy(walBaseDiskId!, { name: `vxpg-walboot-${Date.now().toString(36).slice(-5)}` }, { wait: true }),
   );
   const walFromImg = await withTransientRetry(() => client.image.oci(walBootDisk.id));
 
@@ -2190,17 +2219,17 @@ rm -rf /wal-archive/pgwal
 mkdir -p /wal-archive/pgwal
 chown -R postgres:postgres /wal-archive/pgwal
 chmod 700 /wal-archive/pgwal
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+for i in $(seq 1 40); do
   if pg_isready -h "$VXPG_PRIMARY_IP" -p 5432 -U postgres >/dev/null 2>&1; then break; fi
   sleep 0.25
 done
 export PGPASSWORD="$VXPG_PG_PASSWORD"
 export PGAPPNAME="$VXPG_SLOT"
 export PGCONNECT_TIMEOUT=10
-if command -v su-exec >/dev/null 2>&1; then
-  exec su-exec postgres /usr/local/bin/pg_receivewal -w -h "$VXPG_PRIMARY_IP" -p 5432 -U postgres -S "$VXPG_SLOT" --synchronous -D /wal-archive/pgwal -Z 0 --verbose
-elif command -v gosu >/dev/null 2>&1; then
+if command -v gosu >/dev/null 2>&1; then
   exec gosu postgres /usr/local/bin/pg_receivewal -w -h "$VXPG_PRIMARY_IP" -p 5432 -U postgres -S "$VXPG_SLOT" --synchronous -D /wal-archive/pgwal -Z 0 --verbose
+elif command -v su-exec >/dev/null 2>&1; then
+  exec su-exec postgres /usr/local/bin/pg_receivewal -w -h "$VXPG_PRIMARY_IP" -p 5432 -U postgres -S "$VXPG_SLOT" --synchronous -D /wal-archive/pgwal -Z 0 --verbose
 else
   exec su -m -s /bin/sh postgres -c '/usr/local/bin/pg_receivewal -w -h "$VXPG_PRIMARY_IP" -p 5432 -U postgres -S "$VXPG_SLOT" --synchronous -D /wal-archive/pgwal -Z 0 --verbose'
 fi`;
@@ -2237,9 +2266,50 @@ fi`;
   );
   const walMachine = extractArrived(walArrival) as OciMachine;
 
+  // Bind walMachine's actual IP on standbyWorker and grant explicit allowOutboundPg:true
+  // (clearing any stale IP->primary policy on standbyWorker after previous moves/failovers).
+  let walIp = walMachine.devices?.find((d): d is Extract<typeof d, { kind: "net" }> => d.kind === "net")?.ip;
+  if (!walIp && typeof client.network?.members === "function") {
+    try {
+      const members = await client.network.members(replNetId);
+      walIp = members.find((m) => m.machine === walMachine.id)?.ip;
+    } catch {
+      // optional
+    }
+  }
+  if (walIp) {
+    await pushHostWhoIsAttribute(
+      { ip: walIp, machineId: walMachine.id, machineName: walMachine.name },
+      standbyWorker,
+    );
+  }
+  await setHostTapPolicy(
+    {
+      machineId: walMachine.id,
+      ...(walIp ? { guestIp: walIp } : {}),
+      mode: branch.tapPolicy?.mode === "pg-only" ? "pg-only" : "observe",
+      allowedPort: branch.tapPolicy?.allowedPort ?? 5432,
+      allowOutboundPg: true,
+    },
+    standbyWorker,
+  ).catch(() => undefined);
+
   // 6. Wait for pg_receivewal to appear in pg_stat_replication, then enable synchronous_standby_names.
   const deadline = Date.now() + 30_000;
   let streaming = false;
+  let walLiveLogs = "";
+  const walLogAc = new AbortController();
+  const walLogCollector = (async () => {
+    if (typeof client.machine.logs !== "function") return;
+    try {
+      for await (const entry of client.machine.logs(walMachine.id as MachineId, { follow: true, tail: 80, signal: walLogAc.signal })) {
+        walLiveLogs += `[${entry.stream}] ${entry.line}\n`;
+        if (walLiveLogs.length > 8192) walLiveLogs = walLiveLogs.slice(-8192);
+      }
+    } catch {
+      // ignore abort/eof
+    }
+  })();
   while (Date.now() < deadline) {
     const chk = await client.machine.exec(
       branch.machineId as MachineId,
@@ -2263,13 +2333,17 @@ fi`;
     }
     const wm = await client.machine.get(walMachine.id).catch(() => null);
     if (wm && wm.phase === "stopped") {
-      const logs = await readMachineLogsTail(client, walMachine.id, 40);
+      walLogAc.abort();
+      await walLogCollector.catch(() => undefined);
+      const logs = walLiveLogs.trim() || (await readMachineLogsTail(client, walMachine.id, 40));
       throw new Error(`pg_receivewal VM ${walMachine.id} on ${standbyWorker} stopped prematurely${logs ? `\n[wal-logs]\n${logs}` : ""}`);
     }
     await new Promise((r) => setTimeout(r, 250));
   }
+  walLogAc.abort();
+  await walLogCollector.catch(() => undefined);
   if (!streaming) {
-    const logs = await readMachineLogsTail(client, walMachine.id, 40);
+    const logs = walLiveLogs.trim() || (await readMachineLogsTail(client, walMachine.id, 40));
     throw new Error(`pg_receivewal on ${standbyWorker} (${walMachine.id}) did not reach streaming state within 30s${logs ? `\n[wal-logs]\n${logs}` : ""}`);
   }
 
@@ -2492,6 +2566,7 @@ export async function failoverBranch(
       client.machine.stop(syncWal.walMachineId as MachineId, { force: true, wait: true }).catch(() => undefined),
     );
     await client.machine.remove(syncWal.walMachineId as MachineId, { disks: "boot" }).catch(() => undefined);
+    await setHostTapPolicy({ machineId: syncWal.walMachineId, mode: "observe" }, syncWal.walWorkerNode).catch(() => undefined);
 
     // 2. Boot the replacement PG17 VM directly from the recovery Point's boot disk with the
     //    surviving standalone WAL VirtaX Disk attached, replaying every WAL byte through the
@@ -2499,10 +2574,15 @@ export async function failoverBranch(
     const walReplayT0 = Date.now();
     const fromBootImg = await withTransientRetry(() => client.image.oci(bootDisk.id));
     const pitrBootstrapScript = `set -eu
+export PATH="/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 PGDATA="\${PGDATA:-/var/lib/postgresql/data/pgdata}"
 WAL_DEV=""
-for dev in /dev/vdb /dev/vdc /dev/sdb; do
-  if [ -b "$dev" ]; then WAL_DEV="$dev"; break; fi
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  for dev in /dev/vdb /dev/vdc /dev/sdb; do
+    if [ -b "$dev" ]; then WAL_DEV="$dev"; break; fi
+  done
+  [ -n "$WAL_DEV" ] && break
+  sleep 0.1
 done
 mkdir -p /wal-archive /tmp/vxpg-wal-replay
 if [ -n "$WAL_DEV" ]; then
@@ -2521,6 +2601,12 @@ if [ -d /wal-archive/pgwal ]; then
 fi
 echo "$COUNT" > /tmp/vxpg-wal-count
 umount /wal-archive 2>/dev/null || true
+# Strip any trailing NUL bytes caused by ext4 delayed allocation on pre-sync Points.
+for cf in "$PGDATA/postgresql.conf" "$PGDATA/pg_hba.conf" "$PGDATA/postgresql.auto.conf"; do
+  if [ -f "$cf" ]; then
+    tr -d '\\000' < "$cf" > "\${cf}.clean" && mv "\${cf}.clean" "$cf"
+  fi
+done
 chown -R postgres:postgres /tmp/vxpg-wal-replay "$PGDATA"
 chmod 700 "$PGDATA"
 rm -f "$PGDATA/postmaster.pid" "$PGDATA/standby.signal"
@@ -2528,22 +2614,17 @@ sed -i '/synchronous_standby_names/d' "$PGDATA/postgresql.auto.conf" 2>/dev/null
 sed -i '/restore_command/d' "$PGDATA/postgresql.auto.conf" 2>/dev/null || true
 sed -i '/recovery_target_timeline/d' "$PGDATA/postgresql.auto.conf" 2>/dev/null || true
 sed -i '/recovery_target_action/d' "$PGDATA/postgresql.auto.conf" 2>/dev/null || true
-cat >> "$PGDATA/postgresql.auto.conf" <<'EOF'
-synchronous_standby_names = ''
-restore_command = 'cp /tmp/vxpg-wal-replay/%f %p'
-recovery_target_timeline = 'latest'
-recovery_target_action = 'promote'
-EOF
+printf "synchronous_standby_names = ''\\nrestore_command = 'cp /tmp/vxpg-wal-replay/%%f %%p'\\nrecovery_target_timeline = 'latest'\\nrecovery_target_action = 'promote'\\n" >> "$PGDATA/postgresql.auto.conf"
 touch "$PGDATA/recovery.signal"
 mkdir -p /var/run/postgresql
 chown -R postgres:postgres /var/run/postgresql "$PGDATA/recovery.signal" "$PGDATA/postgresql.auto.conf"
 chmod 2775 /var/run/postgresql
 PRELOAD_OPT=""
 if [ -f /usr/local/lib/postgresql/vxpg_cow.so ]; then PRELOAD_OPT="-c shared_preload_libraries=vxpg_cow"; fi
-if command -v su-exec >/dev/null 2>&1; then
-  exec su-exec postgres /usr/local/bin/postgres -D "$PGDATA" -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT
-elif command -v gosu >/dev/null 2>&1; then
+if command -v gosu >/dev/null 2>&1; then
   exec gosu postgres /usr/local/bin/postgres -D "$PGDATA" -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT
+elif command -v su-exec >/dev/null 2>&1; then
+  exec su-exec postgres /usr/local/bin/postgres -D "$PGDATA" -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT
 else
   exec docker-entrypoint.sh postgres -c listen_addresses=* -c shared_buffers=128MB -c max_connections=100 -c wal_level=replica -c max_wal_senders=10 -c max_replication_slots=10 $PRELOAD_OPT
 fi`;
@@ -2601,6 +2682,19 @@ fi`;
     // Wait for PostgreSQL to finish WAL archive recovery AND promote to writable primary!
     const recoveryDeadline = Date.now() + Math.max(45_000, Number(process.env.VXPG_WARM_TIMEOUT_SEC || 45) * 1000);
     let promoted = false;
+    let liveLogs = "";
+    const logAc = new AbortController();
+    const logCollector = (async () => {
+      if (typeof client.machine.logs !== "function") return;
+      try {
+        for await (const entry of client.machine.logs(replacement.id as MachineId, { follow: true, tail: 80, signal: logAc.signal })) {
+          liveLogs += `[${entry.stream}] ${entry.line}\n`;
+          if (liveLogs.length > 8192) liveLogs = liveLogs.slice(-8192);
+        }
+      } catch {
+        // ignore abort/eof
+      }
+    })();
     while (Date.now() < recoveryDeadline) {
       try {
         const res = await client.machine.exec(
@@ -2627,16 +2721,18 @@ fi`;
         if (/phase it is in|stopped/i.test(msg)) {
           const rm = await client.machine.get(replacement.id as MachineId).catch(() => null);
           if (rm && rm.phase === "stopped") {
-            const logs = await readMachineLogsTail(client, replacement.id as MachineId, 40);
-            throw new Error(`RPO=0 WAL replay replacement ${replacement.id} stopped prematurely${logs ? `\n[pitr-logs]\n${logs}` : ""}`);
+            logAc.abort();
+            await logCollector.catch(() => undefined);
+            throw new Error(`RPO=0 WAL replay replacement ${replacement.id} stopped prematurely${liveLogs ? `\n[pitr-logs]\n${liveLogs.trim()}` : ""}`);
           }
         }
       }
       await new Promise((r) => setTimeout(r, 150));
     }
+    logAc.abort();
+    await logCollector.catch(() => undefined);
     if (!promoted) {
-      const logs = await readMachineLogsTail(client, replacement.id as MachineId, 40);
-      throw new Error(`RPO=0 WAL replay replacement ${replacement.id} did not promote to writable primary in time${logs ? `\n[pitr-logs]\n${logs}` : ""}`);
+      throw new Error(`RPO=0 WAL replay replacement ${replacement.id} did not promote to writable primary in time${liveLogs ? `\n[pitr-logs]\n${liveLogs.trim()}` : ""}`);
     }
     walReplayMs = Date.now() - walReplayT0;
     walReplayMode = "sync-wal-disk-rpo0";
@@ -2727,6 +2823,9 @@ fi`;
       policyPersisted = true;
     } catch {
       // non-fatal
+    }
+    if (fromWorker && fromWorker !== replacement.on) {
+      await setHostTapPolicy({ machineId: oldMachineId, mode: "observe" }, fromWorker).catch(() => undefined);
     }
   }
 

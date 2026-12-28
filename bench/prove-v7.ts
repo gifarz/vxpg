@@ -159,8 +159,14 @@ export interface MultiWorkerMoveFailoverResult {
   moveRuns?: MultiWorkerMoveRun[];
   failoversCount?: number;
   medianFailoverMs?: number;
+  minFailoverMs?: number;
+  maxFailoverMs?: number;
+  medianWalReplayMs?: number;
   failoverRuns?: MultiWorkerFailoverRun[];
   totalCommittedTxns?: number;
+  totalPostPointAckedCommits?: number;
+  totalPostPointLostCommits?: number;
+  policyPersistedAll?: boolean;
   failedTxns?: number;
   lostCommittedTxns?: number;
   droppedConnections?: number;
@@ -907,8 +913,14 @@ export async function runMultiWorkerStressExpL(params: {
         }
       }
 
+      if (m % 10 === 0 || m === movesCount) {
+        console.log(
+          `  [Exp L] move ${m}/${movesCount}: ${moved.fromWorker}->${moved.toWorker} ${moved.durationMs}ms rounds=${moved.rounds} tls=${aliveCount}/${activeClientsCount} txns=${totalCommittedTxns} policy=${moved.policyPersisted ?? "n/a"}`,
+        );
+      }
+
       // Let writers commit on the newly migrated worker before migrating back!
-      await new Promise((r) => setTimeout(r, 300));
+      await new Promise((r) => setTimeout(r, movesCount >= 20 ? 120 : 300));
     }
 
     // Stop active writers cleanly and verify ZERO lost committed transactions after all 5 moves!
@@ -937,7 +949,9 @@ export async function runMultiWorkerStressExpL(params: {
     // Execute n cross-worker hard failovers with RPO = 0 synchronous WAL-disk replay keeping
     // all open TLS sessions & named statements alive with ZERO lost committed transactions!
     const failoverRuns: MultiWorkerFailoverRun[] = [];
+    let totalPostPointAckedCommits = 0;
     let totalPostPointLostCommits = 0;
+    let prevFoPointId: string | undefined;
     for (let f = 1; f <= failoversCount; f++) {
       const curBr = store.requireBranch(mwName);
       const liveCur = await client.machine.get(curBr.machineId as MachineId);
@@ -997,8 +1011,16 @@ export async function runMultiWorkerStressExpL(params: {
       const fo = await proxy.failoverBranch(mwName, { to: destWorker, fromPointId: pointIdForFo });
       const aliveCount = clients.filter((c) => !c.closed).length;
 
+      // Release previous iteration's recovery Point so high-N failover loops stay bounded in pool space.
+      if (prevFoPointId && prevFoPointId !== pointIdForFo) {
+        await client.point.remove(prevFoPointId as any).catch(() => undefined);
+        store.deletePoint(prevFoPointId);
+      }
+      prevFoPointId = pointIdForFo;
+
       let postPointLostCommits = 0;
       if (useRpo0 && postPointAckedIds.length > 0) {
+        totalPostPointAckedCommits += postPointAckedIds.length;
         const presentRaw = await execPsqlInVm(
           client,
           fo.newMachineId,
@@ -1031,6 +1053,9 @@ export async function runMultiWorkerStressExpL(params: {
         ...(tapPolicyArmed ? { policyPersisted: fo.policyPersisted === true } : {}),
         openTlsClientsPreserved: aliveCount,
       });
+      console.log(
+        `  [Exp L] failover ${f}/${failoversCount}: ${fo.fromWorker}->${fo.toWorker} mode=${fo.walReplayMode} failoverMs=${fo.failoverMs} walReplayMs=${fo.walReplayMs ?? "n/a"} rpo=${fo.rpoSeconds}s postPoint=${postPointAckedIds.length - postPointLostCommits}/${postPointAckedIds.length} tls=${aliveCount}/${activeClientsCount} policy=${fo.policyPersisted ?? "n/a"}`,
+      );
 
       // Verify all open TLS clients immediately run named statement + TimeZone on the new worker VM!
       for (const cli of clients) {
@@ -1078,10 +1103,18 @@ export async function runMultiWorkerStressExpL(params: {
     const droppedConnections = clients.filter((c) => c.closed).length;
     const moveDurs = moveRuns.map((r) => r.durationMs);
     const foDurs = failoverRuns.map((r) => r.failoverMs);
+    const walReplayDurs = failoverRuns.map((r) => r.walReplayMs).filter((v): v is number => typeof v === "number");
     const medianMoveMs = Math.round(median(moveDurs));
     const minMoveMs = Math.min(...moveDurs);
     const maxMoveMs = Math.max(...moveDurs);
     const medianFailoverMs = Math.round(median(foDurs));
+    const minFailoverMs = Math.min(...foDurs);
+    const maxFailoverMs = Math.max(...foDurs);
+    const medianWalReplayMs = walReplayDurs.length > 0 ? Math.round(median(walReplayDurs)) : undefined;
+    const policyPersistedAll =
+      tapPolicyArmed &&
+      moveRuns.every((r) => r.policyPersisted === true) &&
+      failoverRuns.every((r) => r.policyPersisted === true);
 
     const firstMove = moveRuns[0]!;
     const firstFo = failoverRuns[0]!;
@@ -1102,7 +1135,7 @@ export async function runMultiWorkerStressExpL(params: {
       failoverRuns.every((r) => r.fromWorker !== r.toWorker && r.oldMachineId !== r.newMachineId && r.openTlsClientsPreserved === activeClientsCount);
 
     console.log(
-      `  -> Exp L (2-Worker Active-Load Stress): ${movesCount}x move median=${medianMoveMs}ms (${minMoveMs}-${maxMoveMs}ms), ${failoversCount}x failover median=${medianFailoverMs}ms | ${activeClientsCount}/${activeClientsCount} TLS writers, ${totalCommittedTxns} txns, ${failedTxns} failed, ${lostCommittedTxns} lost, ${droppedConnections} drops, sum=${actualLedgerSum}, amcheck=${amcheckHeapCorruptions}/idx=${amcheckIndexOk}`,
+      `  -> Exp L (2-Worker Active-Load Stress): ${movesCount}x move median=${medianMoveMs}ms (${minMoveMs}-${maxMoveMs}ms), ${failoversCount}x failover median=${medianFailoverMs}ms (walReplay median=${medianWalReplayMs ?? "n/a"}ms) | ${activeClientsCount}/${activeClientsCount} TLS writers, ${totalCommittedTxns} move-txns + ${totalPostPointAckedCommits} post-Point txns, ${failedTxns} failed, ${totalLostAll} lost, ${droppedConnections} drops, policyPersistedAll=${policyPersistedAll}, sum=${actualLedgerSum}, amcheck=${amcheckHeapCorruptions}/idx=${amcheckIndexOk}`,
     );
 
     return {
@@ -1115,10 +1148,15 @@ export async function runMultiWorkerStressExpL(params: {
       moveRuns,
       failoversCount,
       medianFailoverMs,
+      minFailoverMs,
+      maxFailoverMs,
+      ...(medianWalReplayMs !== undefined ? { medianWalReplayMs } : {}),
       failoverRuns,
       totalCommittedTxns,
+      ...(useRpo0 ? { totalPostPointAckedCommits, totalPostPointLostCommits } : {}),
+      ...(tapPolicyArmed ? { policyPersistedAll } : {}),
       failedTxns,
-      lostCommittedTxns,
+      lostCommittedTxns: totalLostAll,
       droppedConnections,
       expectedLedgerSum,
       actualLedgerSum,
@@ -1218,19 +1256,21 @@ export async function runProofV7Extensions(params: {
   try {
     await waitForPostgresReady(client, cowSrcVm.id, DEFAULT_PG_PASSWORD, guestEnabled, 120_000);
 
-    // Probe vxpg-host /cow-telemetry live from inside the running VM
+    // Probe vxpg-host /cow-telemetry live via authenticated host-admin listener (since guest
+    // metadata 169.254.169.254/cow-telemetry is intentionally locked down with 403).
     try {
-      const telExec = await client.machine.exec(cowSrcVm.id, ["wget", "-qO-", `${HOST_SERVICE_URL}/cow-telemetry`], { timeout: 6 });
-      if (telExec.code === 0) {
-        const parsed = JSON.parse(new TextDecoder().decode(telExec.output)) as { vmmCount?: number; totalMinflt?: number; memUsedKb?: number };
-        if ((parsed.vmmCount ?? 0) >= 1 && (parsed.memUsedKb ?? 0) > 0) {
-          hostCowTelemetryObserved = true;
-          hostVmmCount = parsed.vmmCount;
-          hostTotalMinflt = parsed.totalMinflt;
-        }
+      const tel = (await queryHostCowTelemetry(cowSrcVm.on)) as {
+        vmmCount?: number;
+        totalMinflt?: number;
+        memUsedKb?: number;
+      } | null;
+      if (tel && (tel.vmmCount ?? 0) >= 1 && (tel.memUsedKb ?? 0) > 0) {
+        hostCowTelemetryObserved = true;
+        hostVmmCount = tel.vmmCount;
+        hostTotalMinflt = tel.totalMinflt;
       }
     } catch {
-      // ignore if older host image is running
+      // ignore if host-admin listener not configured
     }
 
     // Before: single-transaction INSERT + SELECT (unfrozen tuple hint bits — standard naive CoW capture)

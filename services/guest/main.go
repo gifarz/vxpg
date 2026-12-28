@@ -286,8 +286,10 @@ func (s *initGuestServer) Hook(ctx context.Context, req *initpb.HookRequest) (*i
 			ev.Error = err.Error()
 			ev.Detail = "checkpoint failed (pg may not be ready yet)"
 		} else if skipped {
+			syncFilesystem()
 			ev.Detail = "skipped redundant CHECKPOINT (0 WAL bytes since PrepareCapture)"
 		} else {
+			syncFilesystem()
 			ev.Detail = "CHECKPOINT flushed delta WAL"
 		}
 	case 1: // HOOK_AFTER_START_FROM_POINT
@@ -503,6 +505,9 @@ func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, req *vxpgpb.JsonPa
 
 	cStart := time.Now()
 	lsn, err := runCheckpoint(pctx, cfg.Password)
+	if err == nil {
+		syncFilesystem()
+	}
 	ckptMs := float64(time.Since(cStart).Microseconds()) / 1000.0
 	durMs := float64(time.Since(start).Microseconds()) / 1000.0
 
