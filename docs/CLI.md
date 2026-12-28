@@ -35,18 +35,18 @@ Complete command and flag reference for `vxpg`. Run `node dist/cli.js help` (or 
 
 | Command | Description |
 |---|---|
-| `vxpg move <branch> [--to <worker>] [--held-still-ms 50]` | Zero-disconnect live multi-worker migration (`machine.move()` + `moving()` stream) |
-| `vxpg failover <branch> [--to <worker>] [--from-point <pointId>]` | Cross-worker failover from pinned Point while preserving active TLS `Parse`/`Bind` sessions |
-| `vxpg compact <branch> [--no-safety-point] [--to <worker>]` | Zero-downtime lineage compaction rebasing a deep CoW branch onto a fresh depth-1 base disk before hitting `virtax_host.ko` `MOST_LAYERS=64` |
+| `vxpg move <branch> [--to <worker>] [--held-still-ms 50]` | Zero-disconnect live multi-worker migration (`machine.move()` + `moving()` stream) with pre-cutover stateful eBPF policy handoff |
+| `vxpg failover <branch> [--to <worker>] [--from-point <pointId>]` | Cross-worker failover from pinned Point or RPO = 0 synchronous WAL-disk replay (`pg_receivewal --synchronous`) keeping active TLS `Parse`/`Bind` sessions alive |
+| `vxpg compact <branch> [--no-safety-point] [--to <worker>]` | Zero-downtime VM-to-VM binary `pg_basebackup` lineage compaction rebasing deep CoW branches (`58→1`) onto a fresh depth-1 base disk while preserving roles, GRANTs, multi-DB, and open TLS sessions |
 | `vxpg deploy [--image ghcr.io/gifarz/vxpg/controlplane:latest] [--hostname <dns>] [--public-port-range ports] [--wakes] [--json]` | Deploy `vxpg` itself as a VirtaX microVM with detached SQLite WAL `Disk`, VirtaX Secret Store, Bearer auth, and optional Ingress `--wakes` |
 
 ## Telemetry, Proofs & Benchmarks
 
 | Command | Description |
 |---|---|
-| `vxpg host-events [name]` / `vxpg host-probe <name>` | Inspect `WhoIs`-verified hook events or exercise `Hosted/Call` (`vxpg-host` to `vxpg-guest`) |
-| `vxpg cow-telemetry [name]` | Query live worker `vxpg-host /cow-telemetry` (`/proc/meminfo`, `/proc/vmstat`, per-VMM `minflt`/RSS, `/dev/virtax-control` ABI v2 `HELD`/`REGIONS`/`HOLDS`, and active CO-RE eBPF TCX stats) |
+| `vxpg host-events [name]` / `vxpg host-probe <name>` | Query authenticated host-admin listener (`:9465` + Bearer token) for `WhoIs`-verified hook events or `Hosted/Call` guest probes (guest `169.254.169.254` returns `403` for admin routes) |
+| `vxpg cow-telemetry [name]` | Query authenticated worker host-admin `/cow-telemetry` (`/proc/meminfo`, `/proc/vmstat`, per-VMM `minflt`/RSS, `/dev/virtax-control` ABI v2 `HELD`/`REGIONS`/`HOLDS`, and stateful CO-RE eBPF TCX stats) |
 | `vxpg demo [--keep]` | Run the 7-stage narrated showcase end-to-end |
 | `vxpg bench [--runs 3] [--out bench-results.json]` | Run reproducible micro-benchmarks (`n=3`) |
-| `vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--ext-trials 5] [--only-exp-l] [--clients 8] [--moves 5] [--failovers 3] [--memory 1024] [--shared-buffers 320MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--skip-cow-extension] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.21.json]` | Run the full 13-experiment proof harness (`Exp A–M v2`) or standalone 2-worker active-load `Exp L` stress proof (`--only-exp-l`) |
-| `npm run verify:evidence` | Offline strict verifier recomputing medians, ratios, invariants, and byte-for-byte `docs/` ↔ `site/` mirrors |
+| `vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--ext-trials 5] [--only-density50] [--only-exp-l] [--clients 8] [--moves 100] [--failovers 20] [--memory 1024] [--shared-buffers 320MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--skip-cow-extension] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.25-ci-l1.json]` | Run the full 14-experiment proof harness (`Exp A–N`), standalone 50-branch density (`--only-density50`), or standalone 2-worker active-load RPO = 0 torture proof (`--only-exp-l`) |
+| `./try [--prove] [--keep]` / `npm run verify:evidence` | `./try` runs one-command Ubuntu KVM bootstrap + eBPF + tests + live demo; `npm run verify:evidence` verifies all 14 proofs and 7 byte-for-byte `docs/` ↔ `site/` mirrors offline |

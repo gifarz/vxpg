@@ -48,7 +48,7 @@ function verifyBench(path) {
   return raw;
 }
 
-function verifyProof(path, { requireMultiWorker = true, requireV2Features = false } = {}) {
+function verifyProof(path, { requireMultiWorker = true, requireV2Features = false, requireV3Features = false } = {}) {
   assert(existsSync(path), `${path}: required proof artifact is missing`);
   if (!existsSync(path)) return "";
   const raw = readFileSync(path, "utf8");
@@ -471,13 +471,59 @@ function verifyProof(path, { requireMultiWorker = true, requireV2Features = fals
           cmp.appdbRowsVerified === true,
         `${path}: Exp M v2 liveCompaction assertion failed`,
       );
+
+      if (requireV3Features) {
+        assert(
+          p.visibilityMapPagesSet > 0 &&
+            p.indexOnlyScanHeapFetches === 0 &&
+            p.sharedCatalogBuffersScanned > 0 &&
+            p.indexPagesScanned > 0 &&
+            p.opensslReseeds > 0,
+          `${path}: Exp M v3 PG17 C extension assertions (VM, IOS=0, shared catalog, B-tree, OpenSSL) failed`,
+        );
+        assert(
+          ap.guestMetadataAdminBlocked?.tapPolicyStatus403 === true &&
+            ap.guestMetadataAdminBlocked?.probeStatus403 === true &&
+            ap.guestMetadataAdminBlocked?.eventsStatus403 === true &&
+            ap.guestMetadataAdminBlocked?.cowTelemetryStatus403 === true &&
+            ap.guestMetadataAdminBlocked?.identityStatus200NoSecretLeak === true,
+          `${path}: Exp M v3 guest 169.254.169.254 admin lockdown assertion failed`,
+        );
+        assert(
+          ap.policyUdpDropped === true &&
+            ap.policyIcmpDropped === true &&
+            ap.policyIpv4FragDropped === true &&
+            ap.policySpoofedSrcDropped === true &&
+            ap.policyUnsolicitedPort5432Dropped === true &&
+            ap.inboundPgConntrackPassed === true &&
+            ap.policyDroppedNonTcpDelta >= 1 &&
+            ap.policyDroppedFragDelta >= 1 &&
+            ap.policyDroppedSpoofDelta >= 1 &&
+            ap.policyDroppedConntrackDelta >= 1 &&
+            m.ebpfTap.statefulFirewall === true &&
+            m.ebpfTap.totalPolicyDroppedNonTcp >= 1 &&
+            m.ebpfTap.totalPolicyDroppedFrag >= 1 &&
+            m.ebpfTap.totalPolicyDroppedSpoof >= 1 &&
+            m.ebpfTap.totalPolicyDroppedConntrack >= 1,
+          `${path}: Exp M v3 stateful default-deny eBPF TCX firewall assertions failed`,
+        );
+        assert(
+          cmp.compactionMethod === "pg_basebackup-vm2vm" &&
+            cmp.previousCowDepth >= 50 &&
+            cmp.postCompactGenerationsReached >= 65 &&
+            cmp.customRoleAndGrantsPreserved === true &&
+            cmp.transferredBytes > 0 &&
+            cmp.kernelLayersBefore > cmp.kernelLayersAfter,
+          `${path}: Exp M v3 live VM-to-VM binary pg_basebackup compaction (58->1->65) assertion failed`,
+        );
+      }
     }
   }
 
   const m = data.cowExtensionAndPrng;
   const l = data.multiWorkerMoveAndFailover;
   const v2Tag = requireV2Features
-    ? `, n=${m.trialsCount} checksums=on, 32MB/appdb 0-read + ${m.pressureAndMultiDb.buffersSkippedEvicted} evicted-skipped, /dev/virtax-control ABI v${m.virtaxControl.abiVersion} (${m.virtaxControl.dedupRatio}x), per-VM TCX_DROP=+${m.ebpfActivePolicy.policyDroppedPacketsDelta} (attr=${m.ebpfTap.attributedIfaces}), compact ${m.liveCompaction.previousCowDepth}->${m.liveCompaction.newCowDepth}`
+    ? `, n=${m.trialsCount} checksums=on, 32MB/appdb 0-read + ${m.pressureAndMultiDb.buffersSkippedEvicted} evicted-skipped${requireV3Features ? ` + VM=${m.pressureAndMultiDb.visibilityMapPagesSet} IOS_fetches=0 + ssl=${m.pressureAndMultiDb.opensslReseeds}` : ""}, /dev/virtax-control ABI v${m.virtaxControl.abiVersion} (${m.virtaxControl.dedupRatio}x), per-VM TCX_DROP=+${m.ebpfActivePolicy.policyDroppedPacketsDelta}${requireV3Features ? " (stateful nonTcp+frag+spoof+conntrack + 169.254 403)" : ""} (attr=${m.ebpfTap.attributedIfaces}), compact ${m.liveCompaction.previousCowDepth}->${m.liveCompaction.newCowDepth}${requireV3Features ? `->${m.liveCompaction.postCompactGenerationsReached} (${m.liveCompaction.compactionMethod})` : ""}`
     : "";
   console.log(
     `[OK]   ${path} (${totalPassed}/${totalChecks} inv, ${cwf.medianSpeedupVsDumpRestore}x vs pg_dump, ${wsb.medianFirstQuerySpeedup}x warm, ${data.cowMemoryDensity.memorySavingsPct}% post-scan RAM, PrepareCapture ${data.twoPhaseCaptureAB.medianTwoPhaseHookMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseHookMs}ms, TLS ${data.multiplexedTlsContinuity.clientCount}/${data.multiplexedTlsContinuity.clientCount} + ${data.multiplexedTlsContinuity.cancelLatencyMs}ms cancel, SIGKILL ${data.liveSigkillRecovery.scenarios.length}/${data.liveSigkillRecovery.scenarios.length}, shadow gate OK, bisect #11/16 in 4 forks, Parse/Bind 0 drops, ${l?.liveMove ? `2w move ${l.liveMove.durationMs}ms + fo ${l.workerFailover.failoverMs}ms` : "1w CI"}, vxpg_cow ${m.extensionScrub.scrubElapsedMs}ms vs VACUUM ${m.vacuumFreeze.scrubElapsedMs}ms (${m.prepareSpeedupVsVacuum}x, amcheck=0${v2Tag}), eBPF TCX ${m.ebpfTap.totalIfacesSeen ?? m.ebpfTap.attachedIfaces} TAPs / ${m.ebpfTap.totalPgPackets} pg pkts / ${m.ebpfTap.totalPgTcpRst} RST, sha256=${sha256(raw)})`,
@@ -485,7 +531,37 @@ function verifyProof(path, { requireMultiWorker = true, requireV2Features = fals
   return raw;
 }
 
-function verifyExpLStress(path, { minClients = 8, minMoves = 5, minFailovers = 3 } = {}) {
+function verifyDensity50(path) {
+  assert(existsSync(path), `${path}: required 50-branch density artifact is missing`);
+  if (!existsSync(path)) return "";
+  const raw = readFileSync(path, "utf8");
+  const data = JSON.parse(raw);
+  assert(typeof data.commit === "string" && data.commit.length >= 7, `${path}: missing commit provenance`);
+  const d = data.highDensityBranches;
+  assert(Boolean(d) && d.allPassed === true, `${path}: highDensityBranches.allPassed must be true`);
+  assert(d.branchCount >= 50 && d.verifiedBranches === d.branchCount, `${path}: expected >=50 verified branches`);
+  assert(d.totalVirtualMemoryMiB === d.branchCount * d.guestMemoryMiB, `${path}: totalVirtualMemoryMiB mismatch`);
+  const vc = d.virtaxControlAfterScan;
+  assert(
+    Boolean(vc?.available) && vc.abiVersion === 2 && vc.mostLayers === 64 && vc.heldRegions >= d.branchCount,
+    `${path}: /dev/virtax-control ABI v2 check failed`,
+  );
+  const expPerBranch = round(vc.heldInMemoryMiB / d.branchCount, 2);
+  const expSavedPct = round((1 - vc.heldInMemoryMiB / d.totalVirtualMemoryMiB) * 100, 1);
+  const expDedup = round(d.totalVirtualMemoryMiB / vc.heldInMemoryMiB, 2);
+  assert(d.perBranchPhysicalMiB === expPerBranch, `${path}: perBranchPhysicalMiB ${d.perBranchPhysicalMiB} != ${expPerBranch}`);
+  assert(d.ramSavingsPctVsVirtual === expSavedPct, `${path}: ramSavingsPctVsVirtual ${d.ramSavingsPctVsVirtual} != ${expSavedPct}`);
+  assert(vc.dedupRatio === expDedup && vc.dedupRatio >= 10, `${path}: dedupRatio ${vc.dedupRatio} != ${expDedup} (expected >=10x)`);
+  console.log(
+    `[OK]   ${path} (${d.verifiedBranches}/${d.branchCount} branches, ${d.totalVirtualMemoryMiB} MiB virtual -> ${vc.heldInMemoryMiB} MiB /dev/virtax-control HELD = ${d.perBranchPhysicalMiB} MiB/branch, ${vc.dedupRatio}x kernel dedup, ${d.ramSavingsPctVsVirtual}% RAM saved, boot=${d.bootAllMs}ms, scan=${d.scanAllMs}ms, sha256=${sha256(raw)})`,
+  );
+  return raw;
+}
+
+function verifyExpLStress(
+  path,
+  { minClients = 8, minMoves = 5, minFailovers = 3, requireRpo0 = false, requirePolicyPersisted = false } = {},
+) {
   assert(existsSync(path), `${path}: required 2-worker Exp L stress artifact is missing`);
   if (!existsSync(path)) return "";
   const raw = readFileSync(path, "utf8");
@@ -515,8 +591,33 @@ function verifyExpLStress(path, { minClients = 8, minMoves = 5, minFailovers = 3
       l.virtaxControlWorkers.every((w) => w.available === true && w.abiVersion === 2 && w.mostLayers === 64),
     `${path}: expected /dev/virtax-control ABI v2 telemetry from both workers`,
   );
+  if (requireRpo0) {
+    let ackedSum = 0;
+    let lostSum = 0;
+    for (const r of l.failoverRuns) {
+      assert(r.walReplayMode === "sync-wal-disk-rpo0", `${path} fo ${r.run}: expected sync-wal-disk-rpo0`);
+      assert(r.rpoSeconds === 0, `${path} fo ${r.run}: expected rpoSeconds === 0, got ${r.rpoSeconds}`);
+      assert(r.walSegmentsReplayed >= 1, `${path} fo ${r.run}: expected walSegmentsReplayed >= 1`);
+      assert(r.postPointAckedCommits >= 12 && r.postPointLostCommits === 0, `${path} fo ${r.run}: post-Point RPO=0 check failed`);
+      ackedSum += r.postPointAckedCommits;
+      lostSum += r.postPointLostCommits;
+    }
+    assert(l.totalPostPointAckedCommits === ackedSum && l.totalPostPointLostCommits === 0 && lostSum === 0, `${path}: aggregate RPO=0 post-Point count mismatch`);
+    const walDurs = l.failoverRuns.map((r) => r.walReplayMs);
+    assert(l.medianWalReplayMs === Math.round(median(walDurs)), `${path}: medianWalReplayMs mismatch`);
+  }
+  if (requirePolicyPersisted) {
+    assert(
+      l.policyPersistedAll === true &&
+        l.moveRuns.every((r) => r.policyPersisted === true) &&
+        l.failoverRuns.every((r) => r.policyPersisted === true),
+      `${path}: expected stateful eBPF policy persisted across every move & failover`,
+    );
+  }
+  const rpoTag = requireRpo0 ? `, RPO=0 sync-wal-disk (${l.totalPostPointAckedCommits}/${l.totalPostPointAckedCommits} post-Point txns, 0 lost, walReplay med=${l.medianWalReplayMs}ms)` : "";
+  const polTag = requirePolicyPersisted ? ", eBPF policy persisted 100%" : "";
   console.log(
-    `[OK]   ${path} (${l.movesCount}x move med=${l.medianMoveMs}ms [${l.minMoveMs}-${l.maxMoveMs}ms], ${l.failoversCount}x failover med=${l.medianFailoverMs}ms, ${l.activeClients}/${l.activeClients} TLS writers, ${l.totalCommittedTxns} txns / 0 failed / 0 lost / 0 drops, sum=${l.actualLedgerSum}, amcheck=0, 2x /dev/virtax-control ABI v2, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (${l.movesCount}x move med=${l.medianMoveMs}ms [${l.minMoveMs}-${l.maxMoveMs}ms], ${l.failoversCount}x failover med=${l.medianFailoverMs}ms${rpoTag}${polTag}, ${l.activeClients}/${l.activeClients} TLS writers, ${l.totalCommittedTxns} move-txns / 0 failed / 0 lost / 0 drops, sum=${l.actualLedgerSum}, amcheck=0, 2x /dev/virtax-control ABI v2, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
   );
   return raw;
 }
@@ -529,25 +630,36 @@ function verifyMirror(docsPath, sitePath, docsRaw) {
   console.log(`[OK]   mirror ${sitePath} === ${docsPath} (byte-for-byte)`);
 }
 
-// 1. Public GitHub Actions ubuntu-26.04 L1 KVM CI proof & bench (VirtaX 0.1.23, Exp A-K + Exp M v2)
-const benchCi = resolve("docs/bench-results-virtax-0.1.23-ci-l1.json");
-const proofCi = resolve("docs/proof-virtax-0.1.23-ci-l1.json");
+// 1. Public GitHub Actions ubuntu-26.04 L1 KVM CI proof & bench (VirtaX 0.1.25, Exp A-K + Exp M v3, Run 52314427994)
+const benchCi = resolve("docs/bench-results-virtax-0.1.25-ci-l1.json");
+const proofCi = resolve("docs/proof-virtax-0.1.25-ci-l1.json");
 const benchCiRaw = verifyBench(benchCi);
-const proofCiRaw = verifyProof(proofCi, { requireMultiWorker: false, requireV2Features: true });
+const proofCiRaw = verifyProof(proofCi, { requireMultiWorker: false, requireV2Features: true, requireV3Features: true });
 verifyMirror(benchCi, resolve("site/bench-results-ci-l1.json"), benchCiRaw);
 verifyMirror(proofCi, resolve("site/proof-results-ci-l1.json"), proofCiRaw);
 
-// 2. Public GitHub Actions 2-Worker NVMe-oF TCP Exp L proof (VirtaX 0.1.23, 2x move + 1x failover, 4 TLS writers, Run 52129371585)
+// 2. Public GitHub Actions 50-Branch Warm CoW Density Proof (VirtaX 0.1.24, 25.6 GiB virtual on 15 GiB L1 KVM, Run 52197367008)
+const density50 = resolve("docs/proof-density50-virtax-0.1.24-ci-l1.json");
+const density50Raw = verifyDensity50(density50);
+verifyMirror(density50, resolve("site/proof-density50-ci-l1.json"), density50Raw);
+
+// 3. Public GitHub Actions 2-Worker NVMe-oF TCP Exp L proof (VirtaX 0.1.23, 2x move + 1x failover, 4 TLS writers, Run 52129371585)
 const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.23.json");
 const proofExpLCiRaw = verifyExpLStress(proofExpLCi, { minClients: 4, minMoves: 2, minFailovers: 1 });
 verifyMirror(proofExpLCi, resolve("site/proof-exp-l-2worker-ci.json"), proofExpLCiRaw);
 
-// 3. Self-hosted Active-Load 2-Worker NVMe-oF TCP Exp L stress proof (VirtaX 0.1.23, 5x move + 3x failover, 8 TLS writers)
-const proofExpL = resolve("docs/proof-exp-l-2worker-0.1.23.json");
-const proofExpLRaw = verifyExpLStress(proofExpL, { minClients: 8, minMoves: 5, minFailovers: 3 });
+// 4. Active-Load 2-Worker NVMe-oF TCP RPO=0 Torture Proof (VirtaX 0.1.24, 100x live move + 20x RPO=0 hard-kill failover, 8 TLS writers)
+const proofExpL = resolve("docs/proof-exp-l-2worker-0.1.24.json");
+const proofExpLRaw = verifyExpLStress(proofExpL, {
+  minClients: 8,
+  minMoves: 100,
+  minFailovers: 20,
+  requireRpo0: true,
+  requirePolicyPersisted: true,
+});
 verifyMirror(proofExpL, resolve("site/proof-exp-l-2worker.json"), proofExpLRaw);
 
-// 4. 2-Worker NVMe-oF TCP 450k-row / 12-branch proof & benchmark (Exp A-M, 76/76 invariants)
+// 5. 2-Worker NVMe-oF TCP 450k-row / 12-branch proof & benchmark (VirtaX 0.1.21, Exp A-M, 76/76 invariants)
 const bench2w = resolve("docs/bench-results-virtax-0.1.21-l3.json");
 const proof2w = resolve("docs/proof-virtax-0.1.21.json");
 const bench2wRaw = verifyBench(bench2w);
