@@ -1,6 +1,6 @@
 FROM postgres:17-alpine AS build
 
-RUN apk add --no-cache build-base clang llvm make openssl-dev
+RUN apk add --no-cache build-base clang llvm make openssl-dev krb5-dev
 
 WORKDIR /src/vxpg_cow
 COPY Makefile vxpg_cow.control vxpg_cow--0.1.sql vxpg_cow.c ./
