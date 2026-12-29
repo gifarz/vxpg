@@ -495,7 +495,7 @@ func buildAdminMux(st *hostState, ep adminEndpoints) *http.ServeMux {
 		_, _ = w.Write(respBytes)
 	}))
 
-	hibGateBaseURL := strings.TrimSuffix(ep.TapPolicyURL, "/tap-policy") + "/hibernate-gate"
+	hibGateBaseURL := strings.TrimSuffix(strings.TrimSuffix(ep.TapPolicyURL, "/policy"), "/tap-policy") + "/hibernate-gate"
 	mux.HandleFunc("GET /hibernate-gate", requireAdminAuth(ep.AdminToken, func(w http.ResponseWriter, r *http.Request) {
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, hibGateBaseURL, nil)
 		if err != nil {

@@ -1182,16 +1182,18 @@ export async function hibernateBranch(
   }
   if (guestIp) {
     branch.lastGuestIp = guestIp;
-    await armHostHibernateGate(
-      {
-        branch: branchName,
-        machineId: branch.machineId,
-        peerMachineIds,
-        serverIp: guestIp,
-        serverPort: 5432,
-      },
-      branch.workerNode,
-    ).catch(() => undefined);
+    if (peerMachineIds.length > 0) {
+      await armHostHibernateGate(
+        {
+          branch: branchName,
+          machineId: branch.machineId,
+          peerMachineIds,
+          serverIp: guestIp,
+          serverPort: 5432,
+        },
+        branch.workerNode,
+      ).catch(() => undefined);
+    }
   }
   try {
     const arrival = await client.machine.hibernate(branch.machineId as MachineId, { wait: true });
@@ -1600,6 +1602,7 @@ export async function disarmHostHibernateGate(
 export async function getHostHibernateGateStatus(workerNode?: string): Promise<{
   ok?: boolean;
   attachedIfaces?: number;
+  armedServers?: Array<{ branch: string; serverIp: string; clientIfindex: number; serverPort: number }>;
   activeConns?: number;
   kernelKeepalivesAnswered?: number;
   wakePacketsSeen?: number;
@@ -3375,6 +3378,12 @@ export async function destroyBranch(
   branchName: string,
 ): Promise<void> {
   const branch = store.requireBranch(branchName);
+  if (branch.lastGuestIp) {
+    await disarmHostHibernateGate(
+      { branch: branchName, serverIp: branch.lastGuestIp, serverPort: 5432 },
+      branch.workerNode,
+    ).catch(() => undefined);
+  }
   if (branch.syncWal) {
     await disableSyncWal(client, store, branchName).catch(() => undefined);
   }

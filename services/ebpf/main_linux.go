@@ -303,30 +303,6 @@ func (d *probeDaemon) runHibernateWakeRingReader(ctx context.Context) {
 	}
 }
 
-func (d *probeDaemon) lookupTapMACLocked(machineID, guestIP string) ([6]byte, bool) {
-	var zero [6]byte
-	if d.tapMacMap == nil {
-		return zero, false
-	}
-	targetIP := strings.TrimSpace(guestIP)
-	if targetIP == "" && machineID != "" {
-		targetIP = d.machineToIP[machineID]
-	}
-	for _, entry := range d.lastSnapshot.Interfaces {
-		if (machineID != "" && entry.MachineID == machineID) || (targetIP != "" && entry.GuestIP == targetIP) {
-			var mac64 uint64
-			if err := d.tapMacMap.Lookup(entry.IfIndex, &mac64); err == nil && mac64 != 0 {
-				var buf [8]byte
-				binary.NativeEndian.PutUint64(buf[:], mac64)
-				var mac [6]byte
-				copy(mac[:], buf[:6])
-				return mac, true
-			}
-		}
-	}
-	return zero, false
-}
-
 func fnv32aBranchHash(s string) uint32 {
 	var h uint32 = 2166136261
 	for i := 0; i < len(s); i++ {
@@ -936,8 +912,9 @@ func main() {
 			if bHash == 0 && req.Branch != "" {
 				bHash = fnv32aBranchHash(req.Branch)
 			}
-			// Scope hibernated_servers to exact peer client TAP ifindices on this virtax network
-			// when peerMachineIds are provided; otherwise fall back to wildcard clientIfindex=0.
+			// Scope hibernated_servers strictly to resolved peer client TAP ifindices on this
+			// virtax network so isolated branches sharing 10.64.0.2 never collide.
+			// Only fall back to wildcard clientIfindex=0 when explicitly requested.
 			var targetIfindices []uint32
 			if len(req.PeerMachineIDs) > 0 {
 				daemon.syncAttachments()
@@ -957,7 +934,16 @@ func main() {
 				daemon.mu.Unlock()
 			}
 			if len(targetIfindices) == 0 {
-				targetIfindices = []uint32{0}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":              true,
+					"action":          "arm-server",
+					"branch":          req.Branch,
+					"serverIp":        req.ServerIP,
+					"clientIfindices": []uint32{},
+					"skipped":         "no peer client TAPs resolved on this network",
+				})
+				return
 			}
 			sval := HibServerVal{Active: 1, BranchHash: bHash}
 			for _, cliIdx := range targetIfindices {

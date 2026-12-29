@@ -27,6 +27,7 @@ import {
   DEFAULT_PG_PASSWORD,
   destroyBranch,
   disableSyncWal,
+  disarmHostHibernateGate,
   enableSyncWal,
   ensureBaseTemplate,
   extractArrived,
@@ -3601,8 +3602,9 @@ sleep 600`;
     if (phaseRightAfterHib !== "hibernated") {
       throw new Error(`Expected ${pgBr.machineId} phase="hibernated", got "${phaseRightAfterHib}"`);
     }
+    const armedStatus = await getHostHibernateGateStatus(pgBr.workerNode).catch(() => null);
     console.log(
-      `  [Exp O] Real virtax PG17 VM ${pgBr.machineId} (${pgIp}) HIBERNATED in ${hibRes.durationMs}ms; keeping psql TCP port ${clientPortBefore} alive for ${keepaliveSleepSec}s via eBPF TCX keepalive offload...`,
+      `  [Exp O] Real virtax PG17 VM ${pgBr.machineId} (${pgIp}) HIBERNATED in ${hibRes.durationMs}ms; armedServers=${JSON.stringify(armedStatus?.armedServers ?? [])} activeConns=${armedStatus?.activeConns ?? 0}; keeping psql TCP port ${clientPortBefore} alive for ${keepaliveSleepSec}s via eBPF TCX keepalive offload...`,
     );
 
     // Step 3: Sleep > TCP_KEEPIDLE(1s) + 3*TCP_KEEPINTVL(1s) = 4s while PG VM stays hibernated at 0 RAM/CPU!
@@ -3705,6 +3707,9 @@ sleep 600`;
       responseAfterWake: step2,
     };
   } finally {
+    await disarmHostHibernateGate({ branch: branchName, serverIp: pgIp, serverPort: 5432 }, pgBr.workerNode).catch(
+      () => undefined,
+    );
     await proxy.close().catch(() => undefined);
     await removeMachineQuiet(client, cliVm.id);
     await destroyBranch(client, store, branchName).catch(() => undefined);
