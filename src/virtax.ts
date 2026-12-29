@@ -1162,6 +1162,7 @@ export async function hibernateBranch(
   // Resolve the branch VM's guest IP before hibernation so we can arm the kernel eBPF
   // TCX keepalive offload + BPF_MAP_TYPE_RINGBUF wake gate on the host worker.
   let guestIp = branch.lastGuestIp;
+  let peerMachineIds: string[] = [];
   try {
     const m = await client.machine.get(branch.machineId as MachineId);
     const devIp = m.devices?.find((d): d is Extract<typeof d, { kind: "net" }> => d.kind === "net")?.ip;
@@ -1169,11 +1170,12 @@ export async function hibernateBranch(
   } catch {
     // optional
   }
-  if (!guestIp && typeof client.network?.members === "function") {
+  if (typeof client.network?.members === "function") {
     try {
       const members = await client.network.members(branch.networkId as NetworkId);
       const found = members.find((mem) => mem.machine === branch.machineId)?.ip;
-      if (found) guestIp = found;
+      if (!guestIp && found) guestIp = found;
+      peerMachineIds = members.filter((mem) => mem.machine !== branch.machineId).map((mem) => mem.machine);
     } catch {
       // optional
     }
@@ -1181,7 +1183,13 @@ export async function hibernateBranch(
   if (guestIp) {
     branch.lastGuestIp = guestIp;
     await armHostHibernateGate(
-      { branch: branchName, machineId: branch.machineId, serverIp: guestIp, serverPort: 5432 },
+      {
+        branch: branchName,
+        machineId: branch.machineId,
+        peerMachineIds,
+        serverIp: guestIp,
+        serverPort: 5432,
+      },
       branch.workerNode,
     ).catch(() => undefined);
   }
@@ -1552,7 +1560,7 @@ async function tapProbeFetchJson<T = unknown>(
 }
 
 export async function armHostHibernateGate(
-  params: { branch: string; machineId?: string; serverIp: string; serverMac?: string; serverPort?: number },
+  params: { branch: string; machineId?: string; peerMachineIds?: string[]; serverIp: string; serverMac?: string; serverPort?: number },
   workerNode?: string,
 ): Promise<unknown> {
   return tapProbeFetchJson("/hibernate-gate", {
@@ -1561,6 +1569,7 @@ export async function armHostHibernateGate(
       action: "arm-server",
       branch: params.branch,
       ...(params.machineId ? { machineId: params.machineId } : {}),
+      ...(params.peerMachineIds && params.peerMachineIds.length > 0 ? { peerMachineIds: params.peerMachineIds } : {}),
       serverIp: params.serverIp,
       ...(params.serverMac ? { serverMac: params.serverMac } : {}),
       serverPort: params.serverPort ?? 5432,
@@ -2901,9 +2910,9 @@ export async function failoverBranch(
     }
 
     let promotedViaWire = false;
-    let deferredStandbyCleanupMachineId: string | undefined;
     if (typeof client.machine.tunnel === "function") {
       try {
+        const tDial0 = Date.now();
         const wireConn = await openBackendConnection(
           client,
           replacement.id,
@@ -2912,19 +2921,24 @@ export async function failoverBranch(
           branch.password,
           { application_name: "vxpg-promote" },
         );
+        const dialMs = Date.now() - tDial0;
         try {
           // Critical cutover path: promote hot standby in-place (synchronous_standby_names=''
           // was already written at standby boot; primary_conninfo/primary_slot_name are ignored
-          // once standby.signal is removed and cleaned up asynchronously after route swap).
+          // once standby.signal is removed and overwritten cleanly when tryAutoRearmSyncWal runs).
+          const tProm0 = Date.now();
           const pRes = await wireConn.querySimple("SELECT pg_promote(true, 30)::text;");
+          const promoteSqlMs = Date.now() - tProm0;
           const pVal = pRes.rows[0]?.[0]?.trim();
           if (pRes.error || (pVal !== "t" && pVal !== "true")) {
             throw new Error(`pg_promote wire error: ${pRes.error ?? `out="${pVal ?? ""}"`}`);
           }
           // Single wire round-trip to verify writable primary, capture LSN, and bump vxpg_cow fork epoch.
+          const tVer0 = Date.now();
           const vRes = await wireConn.querySimple(
             "SELECT pg_is_in_recovery()::text || '|' || pg_current_wal_lsn()::text || '|' || CASE WHEN EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'vxpg_bump_fork_epoch') THEN vxpg_bump_fork_epoch()::text ELSE '0' END;",
           );
+          const verifySqlMs = Date.now() - tVer0;
           const postOut = vRes.rows[0]?.[0]?.trim() ?? "";
           const [inRec, promotedLsn] = postOut.split("|");
           if (vRes.error || (inRec !== "f" && inRec !== "false")) {
@@ -2932,11 +2946,20 @@ export async function failoverBranch(
           }
           if (promotedLsn) lsn = promotedLsn;
           promotedViaWire = true;
-          deferredStandbyCleanupMachineId = replacement.id;
+          if (process.env.VXPG_VERBOSE === "1") {
+            console.log(
+              `[vxpg:failover] hot-standby wire promote ${replacement.id}: dial=${dialMs}ms pg_promote=${promoteSqlMs}ms verify=${verifySqlMs}ms`,
+            );
+          }
         } finally {
           await wireConn.close().catch(() => undefined);
         }
       } catch (wireErr) {
+        if (process.env.VXPG_VERBOSE === "1") {
+          console.log(
+            `[vxpg:failover] hot-standby wire promote fell back to exec: ${wireErr instanceof Error ? wireErr.message : String(wireErr)}`,
+          );
+        }
         // Fallback to single machine.exec if direct PG tunnel is unavailable (e.g. unit-test fake clients).
         if (typeof client.machine.exec !== "function") throw wireErr;
       }
@@ -2992,38 +3015,10 @@ export async function failoverBranch(
         );
       }
       if (promotedLsn) lsn = promotedLsn;
-      deferredStandbyCleanupMachineId = replacement.id;
     }
 
     walReplayMs = Date.now() - walReplayT0;
     walReplayMode = "hot-standby-sync-rpo0";
-    // Schedule post-cutover ALTER SYSTEM cleanup after route swap so fsyncs never add to failover downtime.
-    if (deferredStandbyCleanupMachineId) {
-      void (async () => {
-        if (typeof client.machine.tunnel === "function") {
-          try {
-            const c = await openBackendConnection(
-              client,
-              deferredStandbyCleanupMachineId!,
-              "postgres",
-              "postgres",
-              branch.password,
-              { application_name: "vxpg-post-promote" },
-            );
-            try {
-              await c.querySimple("ALTER SYSTEM SET synchronous_standby_names = '';");
-              await c.querySimple("ALTER SYSTEM RESET primary_conninfo;");
-              await c.querySimple("ALTER SYSTEM RESET primary_slot_name;");
-              await c.querySimple("SELECT pg_reload_conf();");
-            } finally {
-              await c.close().catch(() => undefined);
-            }
-          } catch {
-            // non-fatal background hygiene
-          }
-        }
-      })();
-    }
   } else {
     const point = (await client.point.get(effectivePointId as PointId)) as OciPoint;
     const bootSrc = point.disks["boot"] ?? Object.values(point.disks)[0];

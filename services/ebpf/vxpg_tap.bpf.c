@@ -156,11 +156,13 @@ struct hib_conn_val_t {
 	__u64 wake_packets_seen;
 };
 
-/* 12 bytes (4-byte aligned): hibernated VM server key (IPv4 + optional MAC + port). */
+/* 12 bytes (4-byte aligned): hibernated VM server key (IPv4 + client TAP ifindex + port).
+ * client_ifindex == 0 is wildcard; non-zero scopes strictly to peer VMs on the same virtax Network. */
 struct hib_server_key_t {
-	__u32 server_ip;    /* network byte order */
-	__u8 server_mac[6]; /* target VM MAC (00:00:00:00:00:00 = wildcard MAC) */
-	__u16 server_port;  /* network byte order (e.g. htons(5432)) */
+	__u32 server_ip;      /* network byte order */
+	__u32 client_ifindex; /* peer client TAP ifindex (0 = wildcard) */
+	__u16 server_port;    /* network byte order (e.g. htons(5432)) */
+	__u16 pad;
 };
 
 /* 8 bytes: hibernated server state. */
@@ -287,16 +289,16 @@ csum_fold_32(__u32 csum)
 }
 
 static __always_inline struct hib_server_val_t *
-vxpg_hib_lookup_server(__be32 server_ip, const __u8 *server_mac, __be16 server_port)
+vxpg_hib_lookup_server(__be32 server_ip, __u32 client_ifindex, __be16 server_port)
 {
 	struct hib_server_key_t sk = {};
 	sk.server_ip = server_ip;
+	sk.client_ifindex = client_ifindex;
 	sk.server_port = server_port;
-	__builtin_memcpy(sk.server_mac, server_mac, ETH_ALEN);
 	struct hib_server_val_t *hs = bpf_map_lookup_elem(&hibernated_servers, &sk);
 	if (hs)
 		return hs;
-	__builtin_memset(sk.server_mac, 0, ETH_ALEN);
+	sk.client_ifindex = 0;
 	return bpf_map_lookup_elem(&hibernated_servers, &sk);
 }
 
@@ -615,7 +617,7 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 				hkey.server_port = tcp->dest;
 				hkey.pad = key;
 
-				struct hib_server_val_t *hs = vxpg_hib_lookup_server(ipv4_daddr_be, eth_dst_mac, tcp->dest);
+				struct hib_server_val_t *hs = vxpg_hib_lookup_server(ipv4_daddr_be, key, tcp->dest);
 				if (hs && hs->active) {
 					struct hib_conn_val_t *hval = bpf_map_lookup_elem(&hibernated_conns, &hkey);
 					if (hval) {
@@ -667,7 +669,7 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 					}
 				}
 			} else if (is_egress && sport == VXPG_PG_PORT) {
-				struct hib_server_val_t *hs = vxpg_hib_lookup_server(ipv4_saddr_be, eth_src_mac, tcp->source);
+				struct hib_server_val_t *hs = vxpg_hib_lookup_server(ipv4_saddr_be, key, tcp->source);
 				if (!hs || !hs->active) {
 					struct hib_conn_key_t hkey = {};
 					hkey.client_ip = ipv4_daddr_be;

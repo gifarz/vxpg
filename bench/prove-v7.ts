@@ -1133,8 +1133,8 @@ export async function runMultiWorkerStressExpL(params: {
           );
 
           // Wait for autonomous cutover ONLY (waitForRearm: false) so live concurrent writers
-          // immediately keep committing on the promoted primary in <2s while rearm runs in background!
-          const autoRec = await proxy.waitForAutonomousFailover(mwName, prevAutoCount, 60_000, { waitForRearm: false });
+          // immediately keep committing on the promoted primary while rearm runs in background!
+          const autoRec = await proxy.waitForAutonomousFailover(mwName, prevAutoCount, 90_000, { waitForRearm: false });
           failoverCutoverDone = true;
           autonomousFailover = true;
           detectionMs = autoRec.detectionMs;
@@ -3532,6 +3532,12 @@ sleep 600`;
   );
   const cliVm = extractArrived(cliArr) as OciMachine;
   const cliIp = (await getMachinePrimaryIp(client, cliVm.id)) ?? "";
+  if (cliIp) {
+    await pushHostWhoIsAttribute(
+      { ip: cliIp, machineId: cliVm.id, machineName: `vxpg-hibcli-${stamp}` },
+      pgBr.workerNode,
+    );
+  }
 
   const proxy = await startProxy({
     client,

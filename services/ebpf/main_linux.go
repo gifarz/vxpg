@@ -758,10 +758,10 @@ func main() {
 		armedList := make([]map[string]any, 0, len(daemon.armedServers))
 		for sk, bn := range daemon.armedServers {
 			armedList = append(armedList, map[string]any{
-				"branch":     bn,
-				"serverIp":   FormatIPv4FromBPF(sk.ServerIP),
-				"serverMac":  FormatMACFromBPF(sk.ServerMAC),
-				"serverPort": Ntohs16(sk.ServerPort),
+				"branch":        bn,
+				"serverIp":      FormatIPv4FromBPF(sk.ServerIP),
+				"clientIfindex": sk.ClientIfIndex,
+				"serverPort":    Ntohs16(sk.ServerPort),
 			})
 		}
 		daemon.mu.Unlock()
@@ -815,19 +815,20 @@ func main() {
 	})
 	mux.HandleFunc("POST /hibernate-gate", requireProbeAuth(tok, func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Action     string `json:"action"` // "attach" | "detach" | "register" | "unregister" | "arm-server" | "disarm-server"
-			IfName     string `json:"ifname"`
-			Branch     string `json:"branch"`
-			MachineID  string `json:"machineId"`
-			ClientIP   string `json:"clientIp"`
-			ServerIP   string `json:"serverIp"`
-			ServerMAC  string `json:"serverMac"`
-			ClientPort uint16 `json:"clientPort"`
-			ServerPort uint16 `json:"serverPort"`
-			RcvNxt     uint32 `json:"rcvNxt"`
-			SndNxt     uint32 `json:"sndNxt"`
-			RcvWnd     uint16 `json:"rcvWnd"`
-			BranchHash uint32 `json:"branchHash"`
+			Action         string   `json:"action"` // "attach" | "detach" | "register" | "unregister" | "arm-server" | "disarm-server"
+			IfName         string   `json:"ifname"`
+			Branch         string   `json:"branch"`
+			MachineID      string   `json:"machineId"`
+			PeerMachineIDs []string `json:"peerMachineIds"`
+			ClientIP       string   `json:"clientIp"`
+			ServerIP       string   `json:"serverIp"`
+			ServerMAC      string   `json:"serverMac"`
+			ClientPort     uint16   `json:"clientPort"`
+			ServerPort     uint16   `json:"serverPort"`
+			RcvNxt         uint32   `json:"rcvNxt"`
+			SndNxt         uint32   `json:"sndNxt"`
+			RcvWnd         uint16   `json:"rcvWnd"`
+			BranchHash     uint32   `json:"branchHash"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -931,32 +932,48 @@ func main() {
 			if port == 0 {
 				port = 5432
 			}
-			var mac [6]byte
-			if parsedMac, ok := ParseMACToBPF(req.ServerMAC); ok {
-				mac = parsedMac
-			} else {
-				daemon.syncAttachments()
-				daemon.collectSnapshot()
-				daemon.mu.Lock()
-				if autoMac, ok := daemon.lookupTapMACLocked(req.MachineID, req.ServerIP); ok {
-					mac = autoMac
-				}
-				daemon.mu.Unlock()
-			}
 			bHash := req.BranchHash
 			if bHash == 0 && req.Branch != "" {
 				bHash = fnv32aBranchHash(req.Branch)
 			}
-			skey := HibServerKey{
-				ServerIP:   srvIP,
-				ServerMAC:  mac,
-				ServerPort: Htons16(port),
+			// Scope hibernated_servers to exact peer client TAP ifindices on this virtax network
+			// when peerMachineIds are provided; otherwise fall back to wildcard clientIfindex=0.
+			var targetIfindices []uint32
+			if len(req.PeerMachineIDs) > 0 {
+				daemon.syncAttachments()
+				daemon.collectSnapshot()
+				peerSet := make(map[string]struct{}, len(req.PeerMachineIDs))
+				for _, pid := range req.PeerMachineIDs {
+					if pid != "" && pid != req.MachineID {
+						peerSet[pid] = struct{}{}
+					}
+				}
+				daemon.mu.Lock()
+				for _, ifc := range daemon.lastSnapshot.Interfaces {
+					if _, ok := peerSet[ifc.MachineID]; ok && ifc.IfIndex > 0 {
+						targetIfindices = append(targetIfindices, ifc.IfIndex)
+					}
+				}
+				daemon.mu.Unlock()
+			}
+			if len(targetIfindices) == 0 {
+				targetIfindices = []uint32{0}
 			}
 			sval := HibServerVal{Active: 1, BranchHash: bHash}
-			if err := daemon.hibServersMap.Put(skey, sval); err != nil {
-				w.WriteHeader(http.StatusInternalServerError)
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
-				return
+			for _, cliIdx := range targetIfindices {
+				skey := HibServerKey{
+					ServerIP:      srvIP,
+					ClientIfIndex: cliIdx,
+					ServerPort:    Htons16(port),
+				}
+				if err := daemon.hibServersMap.Put(skey, sval); err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+					return
+				}
+				daemon.mu.Lock()
+				daemon.armedServers[skey] = req.Branch
+				daemon.mu.Unlock()
 			}
 			// Reset wake_notified on existing tracked conns to this server so next SQL triggers a fresh ringbuf wake.
 			if daemon.hibConnsMap != nil {
@@ -971,20 +988,19 @@ func main() {
 				}
 			}
 			daemon.mu.Lock()
-			daemon.armedServers[skey] = req.Branch
 			if req.Branch != "" && bHash != 0 {
 				daemon.branchHashToName[bHash] = req.Branch
 			}
 			daemon.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok":         true,
-				"action":     "arm-server",
-				"branch":     req.Branch,
-				"serverIp":   req.ServerIP,
-				"serverMac":  FormatMACFromBPF(mac),
-				"serverPort": port,
-				"branchHash": bHash,
+				"ok":              true,
+				"action":          "arm-server",
+				"branch":          req.Branch,
+				"serverIp":        req.ServerIP,
+				"clientIfindices": targetIfindices,
+				"serverPort":      port,
+				"branchHash":      bHash,
 			})
 		case "disarm-server":
 			if daemon.hibServersMap != nil {
@@ -1005,11 +1021,7 @@ func main() {
 				}
 				daemon.mu.Unlock()
 				if srvIP != 0 {
-					var zeroMac [6]byte
-					_ = daemon.hibServersMap.Delete(HibServerKey{ServerIP: srvIP, ServerMAC: zeroMac, ServerPort: portBE})
-					if parsedMac, ok := ParseMACToBPF(req.ServerMAC); ok {
-						_ = daemon.hibServersMap.Delete(HibServerKey{ServerIP: srvIP, ServerMAC: parsedMac, ServerPort: portBE})
-					}
+					_ = daemon.hibServersMap.Delete(HibServerKey{ServerIP: srvIP, ClientIfIndex: 0, ServerPort: portBE})
 				}
 			}
 			w.Header().Set("Content-Type", "application/json")

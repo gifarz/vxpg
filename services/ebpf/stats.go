@@ -76,9 +76,10 @@ type HibConnVal struct {
 
 // HibServerKey matches struct hib_server_key_t in vxpg_tap.bpf.c (12 bytes).
 type HibServerKey struct {
-	ServerIP   uint32
-	ServerMAC  [6]byte
-	ServerPort uint16
+	ServerIP      uint32
+	ClientIfIndex uint32
+	ServerPort    uint16
+	Pad           uint16
 }
 
 // HibServerVal matches struct hib_server_val_t in vxpg_tap.bpf.c (8 bytes).
