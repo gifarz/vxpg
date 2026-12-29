@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>vxpg · CoW-Branchable RPO 0 PostgreSQL 17 on Stock virtax</title>
-  <meta name="description" content="Branchable RPO 0 PostgreSQL 17 on unmodified stock virtax 0.1.26: unified 3/3 green GHA CI (50 live branches with 1,957 MiB active put_away, 3x real kill -9 virtax-vmm autonomous hot-standby failover, kernel eBPF hibernated TCP keepalive gate, zero-ANALYZE vxpg_cow.so, auth-time mmap/atfork CSPRNG, Netlink stateful TCX firewall, and 58 to 1 to 65 binary compaction)." />
+  <meta name="description" content="Branchable RPO 0 PostgreSQL 17 on unmodified stock virtax 0.1.26: unified 3/3 green GHA CI (50 live branches at 14.02x RAM dedup + 1,879 MiB active put_away, 3x mid-write real kill -9 autonomous RPO 0 failover, live real-VM eBPF hibernated TCP keepalive gate, zero-ANALYZE vxpg_cow.so, auth-time mmap/atfork CSPRNG, Netlink stateful TCX firewall, and 58 to 1 to 65 binary compaction)." />
   <meta property="og:title" content="vxpg · CoW-Branchable RPO 0 PostgreSQL 17 on Stock virtax" />
-  <meta property="og:description" content="Unified 3/3 green stock virtax 0.1.26 CI: 50 live branches (1,957 MiB active put_away, 12.7x RAM dedup), 3x real kill -9 autonomous RPO 0 failover, kernel eBPF hibernated TCP keepalive gate, zero-ANALYZE vxpg_cow.so, and 10/10 zero-collision cross-fork SCRAM nonces." />
+  <meta property="og:description" content="Unified 3/3 green stock virtax 0.1.26 CI: 50 live branches (1,879 MiB active put_away, 14.02x RAM dedup), 3x mid-write real kill -9 autonomous RPO 0 failover (8–32 ms detect, 130/130 commits), live real-VM eBPF hibernated TCP keepalive gate, and zero-ANALYZE vxpg_cow.so." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://vxpg.pages.dev/" />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
@@ -52,53 +52,53 @@
 
   <main id="main">
     <section class="container hero">
-      <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>Unified 3/3 Green Stock virtax 0.1.26 CI · Real kill -9 Autonomous Failover · Active put_away</span>
+      <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>Unified 3/3 Green Stock virtax 0.1.26 CI · Mid-Write kill -9 RPO 0 · Live-VM eBPF Keepalive</span>
       <h1 class="heading-1 hero-title">Branch PostgreSQL like Git.<br/>Survive kill -9 at RPO zero.</h1>
-      <p class="body-3 hero-sub">PostgreSQL 17 co-designed with unmodified stock <code class="ic">virtax 0.1.26</code> (zero VMM or kernel patches): survives real OS <code class="ic">kill -9 virtax-vmm</code> via autonomous hot-standby RPO 0 failover, answers hibernated TCP keepalives in kernel eBPF (<code class="ic">0.57 ms</code> ringbuf wake), eliminates 90–95% of read-only CoW memory copy-ups with zero-ANALYZE <code class="ic">vxpg_cow.so</code> and auth-time <code class="ic">mmap/atfork</code> CSPRNG reseeding, and runs 50 live 512 MiB branches on 15 GiB RAM with <code class="ic">1,957 MiB</code> actively paged through <code class="ic">put_away</code>.</p>
+      <p class="body-3 hero-sub">PostgreSQL 17 co-designed with unmodified stock <code class="ic">virtax 0.1.26</code> (zero VMM or kernel patches): survives mid-write OS <code class="ic">kill -9 virtax-vmm</code> via autonomous hot-standby RPO 0 failover (<code class="ic">8–32 ms</code> detect, <code class="ic">130/130</code> commits), answers TCP keepalives for <strong>live hibernated PG17 microVMs</strong> in kernel eBPF (<code class="ic">5</code> ACKs, <code class="ic">14.49 ms</code> ringbuf wake, zero proxy in TCP data path), eliminates 90–95% of read-only CoW memory copy-ups with zero-ANALYZE <code class="ic">vxpg_cow.so</code>, and runs 50 live 512 MiB branches at <code class="ic">14.02×</code> RAM dedup with <code class="ic">1,879 MiB</code> actively paged via <code class="ic">put_away</code>.</p>
       <div class="hero-actions">
-        <a class="btn btn-primary button-md" href="https://github.com/gifarz/vxpg/actions/runs/52475539662" target="_blank" rel="noopener">View 3/3 green 0.1.26 CI</a>
+        <a class="btn btn-primary button-md" href="https://github.com/gifarz/vxpg/actions/runs/52521926403" target="_blank" rel="noopener">View 3/3 green 0.1.26 CI</a>
         <a class="btn btn-ghost button-md" href="#demo-video">Watch demo video</a>
         <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
-      <p class="caption-4 hero-proof">15 live proofs (Exp A through O) · 3/3 green 0.1.26 GHA run 52475539662 · 82 unit tests + live PG17 CI · 0 VMM/kernel patches</p>
+      <p class="caption-4 hero-proof">15 live proofs (Exp A through O) · 3/3 green 0.1.26 GHA run 52521926403 · 83 unit tests + live PG17 CI · 0 VMM/kernel patches</p>
 
       <div class="showcase" role="region" aria-label="Live virtax execution preview">
         <div class="showcase-grid">
           <div class="showcase-pane">
             <div class="pane-bar">
               <div class="pane-tabs" role="tablist" aria-label="Terminal stages">
-                <button class="pane-tab caption-3" type="button" role="tab" aria-selected="true" data-showcase-tab="fork">Real kill -9 Autonomous RPO 0</button>
+                <button class="pane-tab caption-3" type="button" role="tab" aria-selected="true" data-showcase-tab="fork">Mid-Write kill -9 RPO 0</button>
                 <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="wake">50 Branches + vxpg_cow</button>
-                <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="whois">eBPF Gate + 58→1→65</button>
+                <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="whois">Live-VM eBPF Gate + 58→1→65</button>
               </div>
               <div class="pane-actions">
-                <span class="caption-5 t-dim pane-meta">stock virtax 0.1.26 · cbae369</span>
+                <span class="caption-5 t-dim pane-meta">stock virtax 0.1.26 · 55b801a</span>
                 <button class="copy-btn caption-5" id="showcase-copy-btn" type="button">Copy</button>
               </div>
             </div>
             <pre class="terminal-body" data-showcase-panel="fork"><span class="t-dim">$</span> node dist/cli.js prove --only-exp-l --clients 4 --moves 5 --failovers 3 --kill-vmm-cmd ./scripts/kill-worker-vmm.sh
 
-<span class="t-info">━━━ Public GHA 0.1.26 2-Worker Real kill -9 + Autonomous RPO=0 (Run 52475539662) ━━━</span>
-Live moves:  <span class="t-ok">5/5</span>   · median=<span class="t-ok">692 ms</span> (640–1,055 ms) · 20 live txns
-OS SIGKILL:  <span class="t-ok">3/3</span>   · kill -9 virtax-vmm (pid 5734/5970/5833) · <span class="t-ok">autonomousFailover=true</span>
-Hot-Standby: <span class="t-ok">3/3</span>   · median=<span class="t-ok">8,912 ms</span> (pg_promote 8,826 ms) · <span class="t-ok">3/3 autoRearm=true</span>
-Post-Point:  <span class="t-ok">36/36</span> commits survived · <span class="t-ok">0 lost</span> · 4/4 TLS <span class="t-ok">0 drops</span> · <span class="t-ok">amcheck=0</span>
+<span class="t-info">━━━ Public GHA 0.1.26 2-Worker Mid-Write kill -9 + RPO=0 (Run 52521926403) ━━━</span>
+Live moves:  <span class="t-ok">5/5</span>     · median=<span class="t-ok">750 ms</span> (468–1,125 ms) · 21 live txns
+Mid-Write:   <span class="t-ok">3/3</span>     · kill -9 virtax-vmm (pid 5774/5994/5890) · 4 active writers
+Autonomous:  <span class="t-ok">8–32 ms</span> · pg_promote med=<span class="t-ok">9,670 ms</span> · <span class="t-ok">3/3 autoRearm=true</span>
+Post-Point:  <span class="t-ok">130/130</span> commits survived · <span class="t-ok">0 lost</span> · 4/4 TLS <span class="t-ok">0 drops</span> · <span class="t-ok">amcheck=0</span>
 Torture 2w:  <span class="t-ok">100× move</span> (386 ms) + <span class="t-ok">20× RPO=0</span> (240/240 post-Pt · 0 lost)</pre>
 
             <pre class="terminal-body hidden" data-showcase-panel="wake"><span class="t-dim">$</span> node dist/cli.js prove-density50 --count 50 --rows 200000 --memory 512
-<span class="t-ok">[0.1.26]</span> 50×512 MiB (<span class="t-ok">25.6 GiB</span> virtual) on 15 GiB L1 KVM · keep=2GiB · <span class="t-ok">50/50</span> scans OK
-<span class="t-ok">[ioctl]</span>  HELD RAM=<span class="t-ok">2,016.5 MiB</span> (<span class="t-ok">12.7×</span> · <span class="t-ok">92.1%</span>) · active put_away=<span class="t-ok">1,957.4 MiB</span>
+<span class="t-ok">[0.1.26]</span> 50×512 MiB (<span class="t-ok">25.6 GiB</span> virtual) on 15 GiB L1 KVM · keep=1850MiB · <span class="t-ok">50/50</span> OK
+<span class="t-ok">[ioctl]</span>  HELD RAM=<span class="t-ok">1,825.8 MiB</span> (<span class="t-ok">14.02×</span> · <span class="t-ok">92.9%</span>) · active put_away=<span class="t-ok">1,879.2 MiB</span>
 
 <span class="t-dim">$</span> node dist/cli.js branch main dev --freeze  <span class="t-dim"># Exp M v4 · n=5, checksums=on</span>
-<span class="t-ok">[cow.so]</span> scrub=<span class="t-ok">81.92 ms</span> vs 371.5 ms (<span class="t-ok">4.54×</span>) · -89.8% Private_Dirty · <span class="t-ok">8.39×</span> scan
+<span class="t-ok">[cow.so]</span> scrub=<span class="t-ok">73.73 ms</span> vs 333.8 ms (<span class="t-ok">4.53×</span>) · -89.5% Private_Dirty · <span class="t-ok">8.66×</span> scan
 <span class="t-ok">[zero-A]</span> relallvisible=<span class="t-ok">1,072</span> (no ANALYZE) · <span class="t-ok">IOS Heap Fetches=0</span> · <span class="t-ok">10/10</span> SCRAM nonces (0 coll)</pre>
 
-            <pre class="terminal-body hidden" data-showcase-panel="whois"><span class="t-dim">$</span> ./scripts/prove-ebpf-hibernate-gate.sh   <span class="t-dim"># Exp O · kernel TCP keepalive + ringbuf</span>
-<span class="t-ok">[ebpf-gate]</span> <span class="t-ok">4</span> kernel TCP keepalive ACKs via bpf_redirect · <span class="t-ok">0.57 ms</span> ringbuf wake · query OK
-<span class="t-ok">[firewall]</span>  Netlink 0ms (70 attaches) · IPv4+IPv6 anti-spoof · <span class="t-ok">169.254 403</span> · <span class="t-ok">TCX_DROP +7</span>
+            <pre class="terminal-body hidden" data-showcase-panel="whois"><span class="t-dim">$</span> node dist/cli.js prove-hibernate-gate   <span class="t-dim"># Exp O · REAL hibernated virtax PG17 VM</span>
+<span class="t-ok">[ebpf-vm]</span> real PG17 hibernated (337 ms) · <span class="t-ok">5</span> kernel ACKs via bpf_redirect · port <span class="t-ok">54146→54146</span>
+<span class="t-ok">[ringbuf]</span> wake detect=<span class="t-ok">14.49 ms</span> · query delivered in <span class="t-ok">502.7 ms</span> (0 proxy in TCP path)
 
 <span class="t-dim">$</span> node dist/cli.js compact main   <span class="t-dim"># VM-to-VM binary pg_basebackup + /*+ vxpg_fork */</span>
-<span class="t-ok">[compact]</span>  depth <span class="t-ok">58 → 1 → 65</span> in <span class="t-ok">4,204 ms</span> · layers <span class="t-ok">29 → 4</span> · <span class="t-ok">work_mem=17MB</span> · offload <span class="t-ok">1,232 ms</span></pre>
+<span class="t-ok">[compact]</span> depth <span class="t-ok">58 → 1 → 65</span> in <span class="t-ok">4,508 ms</span> · layers <span class="t-ok">29 → 4</span> · <span class="t-ok">work_mem=17MB</span> · offload <span class="t-ok">1,184 ms</span></pre>
           </div>
 
           <div class="showcase-pane">
@@ -154,20 +154,20 @@ Torture 2w:  <span class="t-ok">100× move</span> (386 ms) + <span class="t-ok">
     <section class="container metric-section reveal" aria-label="Verified benchmark highlights">
       <div class="grid-4">
         <div class="card card-hover">
-          <div class="heading-4 metric-val metric-accent">50 Branches · 1,957 MiB Put Away</div>
-          <p class="caption-2 metric-label">25.6 GiB virtual on 15 GiB L1 KVM (virtax 0.1.26 put_away: 2,017 MiB RAM = 12.7× dedup, 92.1% saved + 1,957 MiB actively paged)</p>
+          <div class="heading-4 metric-val metric-accent">50 Branches · 14.02× Dedup</div>
+          <p class="caption-2 metric-label">25.6 GiB virtual on 15 GiB L1 KVM (virtax 0.1.26 put_away: 1,826 MiB RAM = 36.5 MiB/br, 92.9% saved + 1,879 MiB actively paged)</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">3/3 kill -9 · Autonomous RPO 0</div>
-          <p class="caption-2 metric-label">Real OS kill -9 virtax-vmm detected autonomously by proxy (0 lost commits, 0 TLS drops, 3/3 auto-rearm) + 100× move / 20× RPO 0 torture</p>
+          <div class="heading-4 metric-val">3/3 Mid-Write kill -9 · RPO 0</div>
+          <p class="caption-2 metric-label">4 active TLS writers across kill -9 virtax-vmm (8–32 ms detect, 130/130 commits survived, 0 drops, 3/3 auto-rearm) + 100×/20× torture</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">81.9 ms · Zero-ANALYZE IOS</div>
-          <p class="caption-2 metric-label">vxpg_cow.so in-place relallvisible (Heap Fetches 0 without VACUUM or ANALYZE) + mmap/atfork CSPRNG (10/10 SCRAM nonces, 0 collisions)</p>
+          <div class="heading-4 metric-val">5 Kernel ACKs · Real Hibernated VM</div>
+          <p class="caption-2 metric-label">Live-VM eBPF keepalive offload on hibernated PG17 (port 54146→54146, 14.49 ms ringbuf wake, 502.7 ms query, 0 proxy in TCP path)</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">4 Kernel ACKs · 58→1→65</div>
-          <p class="caption-2 metric-label">eBPF hibernated TCP keepalive offload (0.57 ms ringbuf wake) + Netlink TCX_DROP (+7) + live pg_basebackup preserving work_mem=17MB</p>
+          <div class="heading-4 metric-val">73.7 ms · Zero-ANALYZE IOS</div>
+          <p class="caption-2 metric-label">vxpg_cow.so in-place relallvisible (Heap Fetches 0 without VACUUM/ANALYZE) + mmap/atfork CSPRNG (10/10 SCRAM nonces) + 58→1→65 compact</p>
         </div>
       </div>
     </section>
@@ -176,13 +176,13 @@ Torture 2w:  <span class="t-ok">100× move</span> (386 ms) + <span class="t-ok">
       <div class="section-head">
         <span class="caption-3 badge badge-accent">Live walkthrough · 1080p</span>
         <h2 class="heading-2">Watch vxpg live on stock virtax 0.1.26</h2>
-        <p class="body-3 section-sub">Narrated engineering demo covering unified 3/3 green stock <code class="ic">virtax 0.1.26</code> CI: real OS <code class="ic">kill -9 virtax-vmm</code> autonomous hot-standby RPO 0 failover, 50 branch warm CoW density with <code class="ic">1,957 MiB</code> active <code class="ic">put_away</code> paging, kernel eBPF hibernated TCP keepalive offload (<code class="ic">0.57 ms</code> ringbuf wake), zero-ANALYZE <code class="ic">vxpg_cow.so</code> + auth-time <code class="ic">mmap/atfork</code> CSPRNG, Netlink stateful <code class="ic">TCX_DROP</code>, and live <code class="ic">pg_basebackup</code> compaction across 65 generations.</p>
+        <p class="body-3 section-sub">Narrated engineering demo covering unified 3/3 green stock <code class="ic">virtax 0.1.26</code> CI: mid-write OS <code class="ic">kill -9 virtax-vmm</code> autonomous hot-standby RPO 0 failover (<code class="ic">8–32 ms</code> detect, <code class="ic">130/130</code> commits), live real-VM eBPF hibernated TCP keepalive offload (<code class="ic">5</code> ACKs, port <code class="ic">54146→54146</code>, <code class="ic">502.7 ms</code> wake query), 50-branch warm CoW density (<code class="ic">14.02×</code> dedup + <code class="ic">1,879 MiB</code> active <code class="ic">put_away</code>), zero-ANALYZE <code class="ic">vxpg_cow.so</code> + auth-time <code class="ic">mmap/atfork</code> CSPRNG, Netlink stateful <code class="ic">TCX_DROP</code>, and live <code class="ic">pg_basebackup</code> compaction across 65 generations.</p>
       </div>
       <div class="card" style="padding:12px">
         <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg live virtax 0.1.26 engineering demo video">
           <source src="vxpg-demo.mp4" type="video/mp4" />
-          <source src="https://github.com/gifarz/vxpg/releases/download/v1.3.0/vxpg-demo.mp4" type="video/mp4" />
-          Your browser does not support embedded MP4 playback. <a class="doc-link" href="https://github.com/gifarz/vxpg/releases/download/v1.3.0/vxpg-demo.mp4" target="_blank" rel="noopener">Download vxpg-demo.mp4</a>.
+          <source src="https://github.com/gifarz/vxpg/releases/download/v1.4.0/vxpg-demo.mp4" type="video/mp4" />
+          Your browser does not support embedded MP4 playback. <a class="doc-link" href="https://github.com/gifarz/vxpg/releases/download/v1.4.0/vxpg-demo.mp4" target="_blank" rel="noopener">Download vxpg-demo.mp4</a>.
         </video>
       </div>
     </section>
@@ -214,8 +214,8 @@ Torture 2w:  <span class="t-ok">100× move</span> (386 ms) + <span class="t-ok">
               <path d="M96 128l22 22 42-46"/>
             </svg>
           </span>
-          <h3 class="title-1" style="margin-bottom:8px">Netlink eBPF firewall &amp; hibernated TCP gate</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Attaches via <code class="ic">NETLINK_ROUTE</code> at 0 ms (70 live attaches), enforces IPv4 + IPv6 anti-spoofing and <code class="ic">pg_conntrack</code> default-deny <code class="ic">TCX_DROP</code> alongside a <code class="ic">403</code>-locked <code class="ic">169.254.169.254</code> boundary, and answers hibernated TCP keepalives directly in kernel via <code class="ic">bpf_redirect()</code> (4 ACKs, 0.57 ms ringbuf wake).</p>
+          <h3 class="title-1" style="margin-bottom:8px">Netlink eBPF firewall &amp; live-VM hibernated TCP gate</h3>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Attaches via <code class="ic">NETLINK_ROUTE</code> at 0 ms (70 live attaches), enforces IPv4 + IPv6 anti-spoofing and <code class="ic">pg_conntrack</code> default-deny <code class="ic">TCX_DROP</code> alongside a <code class="ic">403</code>-locked <code class="ic">169.254.169.254</code> boundary, and answers TCP keepalives for <strong>live hibernated PG17 microVMs</strong> via <code class="ic">bpf_redirect()</code> (5 ACKs, 14.49 ms ringbuf wake, port 54146→54146).</p>
         </article>
         <article class="card card-hover">
           <span class="icon-tile" aria-hidden="true">
@@ -236,7 +236,7 @@ Torture 2w:  <span class="t-ok">100× move</span> (386 ms) + <span class="t-ok">
             </svg>
           </span>
           <h3 class="title-1" style="margin-bottom:8px">Binary pg_basebackup compaction &amp; ABI v2</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Reads exact <code class="ic">/dev/virtax-control</code> <code class="ic">HELD</code>/<code class="ic">REGIONS</code>/<code class="ic">HOLDS</code> ioctls (<code class="ic">MOST_LAYERS = 64</code>) and compacts deep branches live via VM-to-VM binary <code class="ic">pg_basebackup</code> (proven <code class="ic">58→1→65</code> in 4.20 s, preserving roles, GRANTs, user <code class="ic">work_mem=17MB</code> GUC, multi-DB, and open TLS sessions).</p>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Reads exact <code class="ic">/dev/virtax-control</code> <code class="ic">HELD</code>/<code class="ic">REGIONS</code>/<code class="ic">HOLDS</code> ioctls (<code class="ic">MOST_LAYERS = 64</code>) and compacts deep branches live via VM-to-VM binary <code class="ic">pg_basebackup</code> (proven <code class="ic">58→1→65</code> in 4.51 s, preserving roles, GRANTs, user <code class="ic">work_mem=17MB</code> GUC, multi-DB, and open TLS sessions).</p>
         </article>
       </div>
     </section>
@@ -247,7 +247,7 @@ Torture 2w:  <span class="t-ok">100× move</span> (386 ms) + <span class="t-ok">
         <span class="tagline-word">should</span>
         <span class="tagline-word">fork</span>
         <span class="tagline-word">at</span>
-        <span class="tagline-word">thirteen</span>
+        <span class="tagline-word">fourteen</span>
         <span class="tagline-word">times</span>
         <span class="tagline-word">memory</span>
         <span class="tagline-word">density,</span>
@@ -271,7 +271,7 @@ Torture 2w:  <span class="t-ok">100× move</span> (386 ms) + <span class="t-ok">
       <div class="section-head">
         <span class="caption-3 badge">Three steps</span>
         <h2 class="heading-2">Verify offline in 60 seconds or run live on stock virtax</h2>
-        <p class="body-3 section-sub">Four permanent public images (<code class="ic">guest</code>, <code class="ic">host</code>, <code class="ic">controlplane</code>, and <code class="ic">pg17</code> with <code class="ic">vxpg_cow.so</code>) are published on GitHub Container Registry pinned to commit <code class="ic">cbae369</code>.</p>
+        <p class="body-3 section-sub">Four permanent public images (<code class="ic">guest</code>, <code class="ic">host</code>, <code class="ic">controlplane</code>, and <code class="ic">pg17</code> with <code class="ic">vxpg_cow.so</code>) are published on GitHub Container Registry pinned to commit <code class="ic">55b801a</code>.</p>
       </div>
       <div class="grid-3">
         <article class="card card-hover">
@@ -282,7 +282,7 @@ Torture 2w:  <span class="t-ok">100× move</span> (386 ms) + <span class="t-ok">
         <article class="card card-hover">
           <span class="step-num caption-3">02</span>
           <h3 class="title-1" style="margin-bottom:8px">Register pinned services</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Paste <code class="ic">cluster/services.snippet.toml</code> (<code class="ic">cbae369</code>) into <code class="ic">cluster.toml</code>, run <code class="ic">virtax-install up</code>, and start <code class="ic">vxpg-tap-probe</code> for Netlink eBPF TCX and ABI v2 ioctls.</p>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Paste <code class="ic">cluster/services.snippet.toml</code> (<code class="ic">55b801a</code>) into <code class="ic">cluster.toml</code>, run <code class="ic">virtax-install up</code>, and start <code class="ic">vxpg-tap-probe</code> for Netlink eBPF TCX and ABI v2 ioctls.</p>
         </article>
         <article class="card card-hover">
           <span class="step-num caption-3">03</span>
@@ -296,98 +296,98 @@ Torture 2w:  <span class="t-ok">100× move</span> (386 ms) + <span class="t-ok">
       <div class="section-head">
         <span class="caption-3 badge">Measured evidence · Unified 3/3 Green Stock virtax 0.1.26 CI</span>
         <h2 class="heading-2">All 15 live proofs verified in one green 0.1.26 run</h2>
-        <p class="body-3 section-sub">Synchronized artifacts verified in unified 3/3 green public GitHub Actions stock <code class="ic">virtax 0.1.26</code> run <a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/52475539662" target="_blank" rel="noopener">52475539662</a> (commit <code class="ic">cbae369</code>: L1 KVM + eBPF keepalive gate + 50-branch active <code class="ic">put_away</code> + 2-worker real <code class="ic">kill -9</code> autonomous failover), plus 0.1.24 13.07× density (<a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/52197367008" target="_blank" rel="noopener">52197367008</a>) and our 100× move / 20× RPO 0 torture run. <a class="doc-link" href="bench-results-ci-l1.json">0.1.26 Bench JSON</a> · <a class="doc-link" href="proof-results-ci-l1.json">0.1.26 Proof v4 JSON</a> · <a class="doc-link" href="proof-ebpf-hibernate-gate-ci.json">Exp O eBPF Gate JSON</a> · <a class="doc-link" href="proof-density50-ci-l1.json">0.1.26 50-Br Density JSON</a> · <a class="doc-link" href="proof-exp-l-2worker-ci.json">0.1.26 GHA 2w Autonomous JSON</a> · <a class="doc-link" href="proof-exp-l-2worker.json">100× Move + 20× RPO 0 JSON</a> · <a class="doc-link" href="proof-results.json">2w 450k Proof JSON</a>.</p>
+        <p class="body-3 section-sub">Synchronized artifacts verified in unified 3/3 green public GitHub Actions stock <code class="ic">virtax 0.1.26</code> run <a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/52521926403" target="_blank" rel="noopener">52521926403</a> (commit <code class="ic">55b801a</code>: L1 KVM + live real-VM eBPF keepalive gate + 50-branch active <code class="ic">put_away</code> + 2-worker mid-write real <code class="ic">kill -9</code> autonomous failover), plus 0.1.24 13.07× density (<a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/52197367008" target="_blank" rel="noopener">52197367008</a>) and our 100× move / 20× RPO 0 torture run. <a class="doc-link" href="bench-results-ci-l1.json">0.1.26 Bench JSON</a> · <a class="doc-link" href="proof-results-ci-l1.json">0.1.26 Proof v4 JSON</a> · <a class="doc-link" href="proof-ebpf-hibernate-gate-ci.json">Live-VM Exp O JSON</a> · <a class="doc-link" href="proof-density50-ci-l1.json">0.1.26 50-Br Density JSON</a> · <a class="doc-link" href="proof-exp-l-2worker-ci.json">0.1.26 GHA 2w Mid-Write JSON</a> · <a class="doc-link" href="proof-exp-l-2worker.json">100× Move + 20× RPO 0 JSON</a> · <a class="doc-link" href="proof-results.json">2w 450k Proof JSON</a>.</p>
       </div>
       <div class="card" style="margin-bottom:24px">
         <div class="grid-3">
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp N · 50-branch active put_away</div>
-            <div class="title-1" style="margin-bottom:8px">50/50 · 2,017 MiB RAM · 1,957 MiB Put Away</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">50 simultaneous 512 MiB branches (25.6 GiB virtual on 15 GiB RAM, 200k rows) on <code class="ic">virtax 0.1.26</code> (<code class="ic">put_away=25GiB</code>, <code class="ic">keep=2GiB</code>): 2,016.5 MiB RAM (<strong>12.7× dedup, 92.1% saved</strong>) + <strong>1,957.4 MiB actively paged</strong> to disk and faulted back cleanly across 50/50 scans.</p>
+            <div class="title-1" style="margin-bottom:8px">50/50 · 1,826 MiB RAM · 1,879 MiB Put Away</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">50 simultaneous 512 MiB branches (25.6 GiB virtual on 15 GiB RAM, 200k rows) on <code class="ic">virtax 0.1.26</code> (<code class="ic">put_away=25GiB</code>, <code class="ic">keep=1850MiB</code>): 1,825.8 MiB RAM (<strong>14.02× dedup, 92.9% saved</strong>) + <strong>1,879.2 MiB actively paged</strong> to disk and faulted back cleanly across 50/50 scans.</p>
           </div>
           <div class="card-inner">
-            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp L · Real kill -9 + Autonomous RPO 0</div>
-            <div class="title-1" style="margin-bottom:8px">692 ms move · 3/3 kill -9 autonomous</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Public 0.1.26 GHA: 5× move (692 ms) + 3× real OS <code class="ic">kill -9 virtax-vmm</code> (pid 5734/5970/5833) detected autonomously (<code class="ic">pg_promote</code> 8,912 ms med, 36/36 post-Pt commits, 3/3 <code class="ic">autoRearm</code>, 8/8 eBPF, 0 drops, <code class="ic">amcheck=0</code>); plus 100× move / 20× RPO 0 torture (854 txns, 0 lost).</p>
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp L · Mid-Write kill -9 + Autonomous RPO 0</div>
+            <div class="title-1" style="margin-bottom:8px">750 ms move · 8–32 ms detect · 130/130 txns</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Public 0.1.26 GHA: 5× move (750 ms) + 3× mid-write real OS <code class="ic">kill -9 virtax-vmm</code> (pid 5774/5994/5890) under 4 active writers (<code class="ic">8–32 ms</code> detect, <code class="ic">pg_promote</code> 9,670 ms med, 130/130 post-Pt commits, 3/3 <code class="ic">autoRearm</code>, 8/8 eBPF, 0 drops, <code class="ic">amcheck=0</code>); plus 100×/20× torture (854 txns, 0 lost).</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp M v4 · Zero-ANALYZE vxpg_cow &amp; CSPRNG</div>
-            <div class="title-1" style="margin-bottom:8px">81.9 ms · IOS 0 · 10/10 SCRAM nonces</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0"><code class="ic">data_checksums=on</code> (n=5): 81.92 ms vs 371.52 ms (4.54×, -89.8% Private Dirty, 8.39× scan, 0 <code class="ic">amcheck</code>); in-place <code class="ic">relallvisible=1,072</code> → <code class="ic">Heap Fetches: 0</code> without <code class="ic">ANALYZE</code>; <code class="ic">mmap/atfork</code> CSPRNG: 24 auth reseeds + 10/10 SCRAM nonces (0 collisions).</p>
+            <div class="title-1" style="margin-bottom:8px">73.7 ms · IOS 0 · 10/10 SCRAM nonces</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0"><code class="ic">data_checksums=on</code> (n=5): 73.73 ms vs 333.82 ms (4.53×, -89.5% Private Dirty, 8.66× scan, 0 <code class="ic">amcheck</code>); in-place <code class="ic">relallvisible=1,072</code> → <code class="ic">Heap Fetches: 0</code> without <code class="ic">ANALYZE</code>; <code class="ic">mmap/atfork</code> CSPRNG: 24 auth reseeds + 10/10 SCRAM nonces (0 collisions).</p>
           </div>
         </div>
         <div class="grid-3" style="margin-top:16px">
           <div class="card-inner">
-            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp O + M · Kernel Keepalive Gate &amp; Netlink</div>
-            <div class="title-1" style="margin-bottom:8px">4 kernel ACKs · 0.57 ms wake · TCX +7</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0"><code class="ic">vxpg_tcx_hibernate_gate</code> answered 4 kernel TCP keepalive probes via <code class="ic">bpf_redirect()</code> and emitted a 0.57 ms ringbuf wake; Netlink 0 ms attach (70 attaches) + IPv4/IPv6 anti-spoof + <code class="ic">169.254</code> 403 (5/5) + single-TAP <code class="ic">TCX_DROP +7</code> (0 PG RST).</p>
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp O + M · Live-VM Keepalive Gate &amp; Netlink</div>
+            <div class="title-1" style="margin-bottom:8px">5 kernel ACKs · 54146→54146 · TCX +7</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Real hibernated PG17 VM (337 ms): <code class="ic">vxpg_tcx_ingress</code> answered 5 keepalives via <code class="ic">bpf_redirect()</code> and woke via ringbuf (14.49 ms detect, 502.7 ms query on same TCP port, 0 proxy in path); Netlink 0 ms (70 attaches) + IPv6 anti-spoof + <code class="ic">169.254</code> 403 + <code class="ic">TCX_DROP +7</code>.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp M v4 · Binary compact &amp; /*+ vxpg_fork */</div>
             <div class="title-1" style="margin-bottom:8px">Depth 58→1→65 · GUC + offload OK</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Streamed 65.3 MB VM-to-VM <code class="ic">pg_basebackup</code> in 4.20 s (layers 29 → 4, zero mock fallback) preserving roles, GRANTs, user <code class="ic">work_mem=17MB</code>, <code class="ic">postgres+appdb</code>, and 0 TLS drops — plus live <code class="ic">/*+ vxpg_fork */</code> offload in 1,232 ms.</p>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Streamed 65.3 MB VM-to-VM <code class="ic">pg_basebackup</code> in 4.51 s (layers 29 → 4, zero mock fallback) preserving roles, GRANTs, user <code class="ic">work_mem=17MB</code>, <code class="ic">postgres+appdb</code>, and 0 TLS drops — plus live <code class="ic">/*+ vxpg_fork */</code> offload in 1,184 ms.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp A, B, C &amp; D · Load, Cache &amp; Prepare</div>
-            <div class="title-1" style="margin-bottom:8px">3.57× / 7.80× · 4.59× warm · 18 ms hook</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">L1 under-load fork 38/38 inv (3.57× med; 2w 212.7 MiB 76/76 inv, 7.80×); warm 1st query 130.4 ms (0 reads, 4.59×; repeats 14.45 vs 11.24 ms); 4-br 96.5% RAM saved; <code class="ic">PrepareCapture</code> hook 18 ms vs 3,504 ms (194.7×, e2e 8.91 s vs 4.36 s).</p>
+            <div class="title-1" style="margin-bottom:8px">2.79× / 7.80× · 4.06× warm · 71 ms hook</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">L1 under-load fork 38/38 inv (2.79× med; 2w 212.7 MiB 76/76 inv, 7.80×); warm 1st query 108.4 ms (0 reads, 4.06×; repeats 14.81 vs 10.06 ms); <code class="ic">PrepareCapture</code> hook 71 ms vs 3,204 ms (45.1×, e2e 9.06 s vs 4.98 s).</p>
           </div>
         </div>
         <div class="grid-3" style="margin-top:16px">
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp E + K · TLS + Parse/Bind + Cancel</div>
-            <div class="title-1" style="margin-bottom:8px">4/4 &amp; Parse/Bind · 0 drops · 48 ms</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">4 persistent <code class="ic">sslmode=require</code> sessions plus named <code class="ic">vxpg_live_stmt</code> and <code class="ic">SET TimeZone</code> survived Hibernate→Wake and Promote (1,386 ms) with 0 drops, 48 ms <code class="ic">CancelRequest</code>, and fail-closed drain.</p>
+            <div class="title-1" style="margin-bottom:8px">4/4 &amp; Parse/Bind · 0 drops · 49 ms</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">4 persistent <code class="ic">sslmode=require</code> sessions plus named <code class="ic">vxpg_live_stmt</code> and <code class="ic">SET TimeZone</code> survived Hibernate→Wake and Promote (1,143 ms) with 0 drops, 49 ms <code class="ic">CancelRequest</code>, and fail-closed drain.</p>
           </div>
           <div class="card-inner">
-            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp G + J · Cross-turn shadow &amp; isolation</div>
+            <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp G + J · Isolated shadow &amp; security</div>
             <div class="title-1" style="margin-bottom:8px">64q safe · broken blocked · 13/13 sec</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Decrypted TLS shadowing with cross-turn prepared-statement tracking passed safe candidate (64q, 0 div) and blocked broken migration (10× <code class="ic">42703</code> + 10× SHA-256); per-branch isolation, Secret Store passwords, and API 401/200/403 all pass.</p>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Decrypted TLS shadowing with per-client isolated prepared statements passed safe candidate (64q, 0 div) and blocked broken migration (10× <code class="ic">42703</code> + 10× SHA-256); per-branch isolation, Secret Store passwords, and API 401/200/403 all pass.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp F + H · SIGKILL WAL &amp; O(log N) bisect</div>
-            <div class="title-1" style="margin-bottom:8px">3/3 live kill · #11/16 in 3.33 s</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">3/3 live OS <code class="ic">kill -9</code> scenarios (including Secret Store rotation) reconciled in 32 to 173 ms with 0 leaks (plus 10-kill CI chaos matrix); O(log N) CoW Point bisection isolated Point 11 of 16 in 4 forks (3.33 s, 0 leaks).</p>
+            <div class="title-1" style="margin-bottom:8px">3/3 live kill · #11/16 in 2.87 s</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">3/3 live OS <code class="ic">kill -9</code> scenarios (including Secret Store rotation) reconciled in 21 to 153 ms with 0 leaks (plus 10-kill CI chaos matrix); O(log N) CoW Point bisection isolated Point 11 of 16 in 4 forks (2.87 s, 0 leaks).</p>
           </div>
         </div>
       </div>
       <div class="card">
-        <div class="caption-3" style="color:var(--ink-3);margin-bottom:14px">GitHub Actions ubuntu-26.04 L1 KVM micro-benchmarks (n=3, stock virtax 0.1.26, run 52475539662)</div>
+        <div class="caption-3" style="color:var(--ink-3);margin-bottom:14px">GitHub Actions ubuntu-26.04 L1 KVM micro-benchmarks (n=3, stock virtax 0.1.26, run 52521926403)</div>
         <div class="bench-list">
           <div class="bench-row">
             <span class="body-5">Cold OCI Postgres boot</span>
             <div class="bench-track"><div class="bench-fill" style="width:100%"></div></div>
-            <span class="bench-ms body-4">2,997 ms</span>
+            <span class="bench-ms body-4">2,527 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Wake-on-Connect (TLS psql)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:17.6%"></div></div>
-            <span class="bench-ms body-4 metric-accent">527 ms</span>
-          </div>
-          <div class="bench-row">
-            <span class="body-5">Warm pinned template</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:15.7%"></div></div>
-            <span class="bench-ms body-4 metric-accent">471 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:18.9%"></div></div>
+            <span class="bench-ms body-4 metric-accent">477 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Hibernate (CHECKPOINT + sync)</span>
-            <div class="bench-track"><div class="bench-fill" style="width:15.3%"></div></div>
-            <span class="bench-ms body-4">459 ms</span>
+            <div class="bench-track"><div class="bench-fill" style="width:18.6%"></div></div>
+            <span class="bench-ms body-4">470 ms</span>
+          </div>
+          <div class="bench-row">
+            <span class="body-5">Warm pinned template</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:15.4%"></div></div>
+            <span class="bench-ms body-4 metric-accent">390 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Idle template branch fork</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:14.3%"></div></div>
-            <span class="bench-ms body-4 metric-accent">429 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:13.8%"></div></div>
+            <span class="bench-ms body-4 metric-accent">348 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Wake (API to running)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:11.8%"></div></div>
-            <span class="bench-ms body-4 metric-accent">354 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:12.9%"></div></div>
+            <span class="bench-ms body-4 metric-accent">325 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Point capture (CHECKPOINT + sync)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:7.0%"></div></div>
-            <span class="bench-ms body-4 metric-accent">211 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:9.9%"></div></div>
+            <span class="bench-ms body-4 metric-accent">249 ms</span>
           </div>
         </div>
       </div>
@@ -399,13 +399,13 @@ Torture 2w:  <span class="t-ok">100× move</span> (386 ms) + <span class="t-ok">
           <div>
             <span class="badge badge-warn caption-3" style="margin-bottom:16px">PostgreSQL 17 C extension + kernel CoW</span>
             <h2 class="heading-4" style="margin-bottom:16px">Zero-ANALYZE hint-bit scrubbing &amp; auth-time CSPRNG</h2>
-            <p class="body-3" style="color:var(--ink-3);margin:0">Unfrozen PostgreSQL tuple hint bits (<code class="ic">HEAP_XMIN_COMMITTED</code>) dirty 5,715 of 5,715 heap pages on the first read-only scan of every CoW fork, faulting +51.92 MiB of <code class="ic">Private_Dirty</code> RAM per fork. <code class="ic">vxpg_cow.so</code> pins resident pages atomically under <code class="ic">BufMappingPartitionLock</code> (0 disk reads), settles hint bits + Visibility Map + in-place <code class="ic">pg_class.relallvisible</code> (<code class="ic">Index Only Scan Heap Fetches: 0</code> without <code class="ic">VACUUM</code> or <code class="ic">ANALYZE</code>), and reseeds PostgreSQL + OpenSSL DRBG via <code class="ic">/dev/shm/vxpg_fork_epoch</code> + <code class="ic">pthread_atfork()</code> before SCRAM/TLS handshakes (81.92 ms, n=5 <code class="ic">data_checksums=on</code>, 4.54× faster than <code class="ic">VACUUM FREEZE</code>, 8.39× faster scan, 0 <code class="ic">amcheck</code> errors).</p>
+            <p class="body-3" style="color:var(--ink-3);margin:0">Unfrozen PostgreSQL tuple hint bits (<code class="ic">HEAP_XMIN_COMMITTED</code>) dirty 5,715 of 5,715 heap pages on the first read-only scan of every CoW fork, faulting +52.02 MiB of <code class="ic">Private_Dirty</code> RAM per fork. <code class="ic">vxpg_cow.so</code> pins resident pages atomically under <code class="ic">BufMappingPartitionLock</code> (0 disk reads), settles hint bits + Visibility Map + in-place <code class="ic">pg_class.relallvisible</code> (<code class="ic">Index Only Scan Heap Fetches: 0</code> without <code class="ic">VACUUM</code> or <code class="ic">ANALYZE</code>), and reseeds PostgreSQL + OpenSSL DRBG via <code class="ic">/dev/shm/vxpg_fork_epoch</code> + <code class="ic">pthread_atfork()</code> before SCRAM/TLS handshakes (73.73 ms, n=5 <code class="ic">data_checksums=on</code>, 4.53× faster than <code class="ic">VACUUM FREEZE</code>, 8.66× faster scan, 0 <code class="ic">amcheck</code> errors).</p>
           </div>
           <div class="code-box" style="margin:0">
-            <div class="code-head caption-4"><span>Exp M v4 · Live L1 KVM CI (virtax 0.1.26 · n=5 · cbae369)</span></div>
-            <pre>Unfrozen       scrub=0 ms      dirtied=5,715  +51.92 MiB (3,984 ms)
-VACUUM FREEZE  scrub=371.52ms  dirtied=0      prepare=437 ms
-vxpg_cow.so    scrub=81.92 ms  dirtied=0      prepare=175 ms · -89.8% · 8.39x
+            <div class="code-head caption-4"><span>Exp M v4 · Live L1 KVM CI (virtax 0.1.26 · n=5 · 55b801a)</span></div>
+            <pre>Unfrozen       scrub=0 ms      dirtied=5,715  +52.02 MiB (3,401 ms)
+VACUUM FREEZE  scrub=333.82ms  dirtied=0      prepare=397 ms
+vxpg_cow.so    scrub=73.73 ms  dirtied=0      prepare=150 ms · -89.5% · 8.66x
 zero-ANALYZE: relallvisible=1,072 · IOS=0 · 24 atfork reseeds · 10/10 SCRAM</pre>
           </div>
         </div>
@@ -419,8 +419,8 @@ zero-ANALYZE: relallvisible=1,072 · IOS=0 · 24 atfork reseeds · 10/10 SCRAM</
       </div>
       <div class="faq-list">
         <details class="faq-item">
-          <summary class="title-2">How does vxpg survive real OS kill -9 virtax-vmm autonomously at RPO zero?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6"><code class="ic">enableSyncWal({ mode: "hot-standby" })</code> runs a warm PG17 <code class="ic">hot_standby = on</code> microVM on the surviving worker (<code class="ic">synchronous_commit = on</code>, <code class="ic">wal_retrieve_retry_interval = 50ms</code>). <code class="ic">startProxy({ autoFailover: { enabled: true } })</code> monitors primary phase, worker health, and live 8-byte PG <code class="ic">SSLRequest</code> tunnel liveness. When <code class="ic">kill -9 virtax-vmm</code> kills the primary (proven 3/3 times on <code class="ic">virtax 0.1.26</code>, pids 5734/5970/5833), the proxy autonomously executes single-tunnel <code class="ic">SELECT pg_promote(true, 30)</code> in-place (8,912 ms median on nested 2-worker GHA KVM, 0 lost commits, 0 dropped TLS sessions) and automatically re-arms a fresh standby on the surviving worker.</p>
+          <summary class="title-2">How does vxpg survive mid-write OS kill -9 virtax-vmm autonomously at RPO zero?<span class="faq-plus">+</span></summary>
+          <p class="faq-body body-6"><code class="ic">enableSyncWal({ mode: "hot-standby" })</code> runs a warm PG17 <code class="ic">hot_standby = on</code> microVM on the surviving worker (<code class="ic">synchronous_commit = on</code>, <code class="ic">wal_retrieve_retry_interval = 50ms</code>). <code class="ic">startProxy({ autoFailover: { enabled: true } })</code> monitors primary phase, worker health, and live 8-byte PG <code class="ic">SSLRequest</code> tunnel liveness. When <code class="ic">kill -9 virtax-vmm</code> kills the primary mid-write under 4 active concurrent TLS writers (proven 3/3 times on <code class="ic">virtax 0.1.26</code>, pids 5774/5994/5890), the proxy detects death in 8–32 ms, autonomously executes single-tunnel <code class="ic">SELECT pg_promote(true, 30)</code> in-place (9,670 ms median on nested 2-worker GHA KVM, 130/130 post-Point commits survived, 0 lost, 0 dropped TLS sessions), and automatically re-arms a fresh standby on the surviving worker.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">How does vxpg_cow.so enable natural Index Only Scans without VACUUM or ANALYZE?<span class="faq-plus">+</span></summary>
@@ -428,15 +428,15 @@ zero-ANALYZE: relallvisible=1,072 · IOS=0 · 24 atfork reseeds · 10/10 SCRAM</
         </details>
         <details class="faq-item">
           <summary class="title-2">How are guests locked down from tampering with host services or eBPF rules?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">On <code class="ic">169.254.169.254:80</code>, <code class="ic">vxpg-host</code> exposes strictly <code class="ic">/health</code>, sanitized <code class="ic">/identity</code>, and WhoIs-scoped <code class="ic">/event</code>, returning <code class="ic">403</code> to guests on <code class="ic">/tap-policy</code>, <code class="ic">/probe</code>, <code class="ic">/events</code>, and <code class="ic">/cow-telemetry</code> (moved to Bearer-authenticated host admin listener <code class="ic">:9465</code>). <code class="ic">vxpg_tap.bpf.c</code> attaches at 0 ms via <code class="ic">NETLINK_ROUTE</code>, enforces IPv4 + IPv6 anti-spoofing and <code class="ic">pg_conntrack</code> default-deny drops on UDP, ICMP, IPv4 fragments, IPv6 extension headers, and unsolicited port 5432 packets, and persists policy across every <code class="ic">move()</code> and <code class="ic">failover()</code>.</p>
+          <p class="faq-body body-6">On <code class="ic">169.254.169.254:80</code>, <code class="ic">vxpg-host</code> exposes strictly <code class="ic">/health</code>, sanitized <code class="ic">/identity</code>, and WhoIs-scoped <code class="ic">/event</code>, returning <code class="ic">403</code> to guests on <code class="ic">/tap-policy</code>, <code class="ic">/hibernate-gate</code>, <code class="ic">/probe</code>, <code class="ic">/events</code>, and <code class="ic">/cow-telemetry</code> (moved to Bearer-authenticated host admin listener <code class="ic">:9465</code>). <code class="ic">vxpg_tap.bpf.c</code> attaches at 0 ms via <code class="ic">NETLINK_ROUTE</code>, enforces IPv4 + IPv6 anti-spoofing and <code class="ic">pg_conntrack</code> default-deny drops on UDP, ICMP, IPv4 fragments, IPv6 extension headers, and unsolicited port 5432 packets, and persists policy across every <code class="ic">move()</code> and <code class="ic">failover()</code>.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">How does vxpg handle virtax's 64-layer CoW ceiling without losing user GUCs or TLS clients?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6"><code class="ic">vxpg compact</code> reads live kernel layer depth via <code class="ic">/dev/virtax-control</code> ABI v2 (<code class="ic">MOST_LAYERS = 64</code>) and streams a binary VM-to-VM <code class="ic">pg_basebackup -Fp -Xs</code> onto a fresh depth-1 VM over the branch's isolated <code class="ic">virtax</code> network with zero Node.js buffering and zero hardcoded CLI GUC overwrites. Proven live from depth 58 → 1 and continued to generation 65 in 4,204 ms (65.3 MB, kernel layers 29 → 4), preserving custom roles, GRANTs, user <code class="ic">work_mem=17MB</code>, <code class="ic">postgres</code> + <code class="ic">appdb</code>, and open TLS Extended Query clients (0 drops).</p>
+          <p class="faq-body body-6"><code class="ic">vxpg compact</code> reads live kernel layer depth via <code class="ic">/dev/virtax-control</code> ABI v2 (<code class="ic">MOST_LAYERS = 64</code>) and streams a binary VM-to-VM <code class="ic">pg_basebackup -Fp -Xs</code> onto a fresh depth-1 VM over the branch's isolated <code class="ic">virtax</code> network with zero Node.js buffering and zero hardcoded CLI GUC overwrites. Proven live from depth 58 → 1 and continued to generation 65 in 4,508 ms (65.3 MB, kernel layers 29 → 4), preserving custom roles, GRANTs, user <code class="ic">work_mem=17MB</code>, <code class="ic">postgres</code> + <code class="ic">appdb</code>, and open TLS Extended Query clients (0 drops).</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">Do open psql connections and prepared statements survive Hibernate, Live Move, Failover, and Promote?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">Yes. The multiplexed proxy terminates TLS (<code class="ic">sslmode=require</code>), authenticates with SCRAM-SHA-256, tracks named <code class="ic">Parse</code>/<code class="ic">Bind</code> prepared statements and session <code class="ic">SET</code> GUCs, auto-pins sessions using <code class="ic">CREATE TEMP</code>, <code class="ic">LISTEN</code>, or advisory locks until <code class="ic">DISCARD ALL</code>, fails closed in <code class="ic">acquireDrain()</code>, and rehydrates prepared state across Wake, 100× Move, real <code class="ic">kill -9</code> Autonomous Failover, and Promote with 0 dropped connections.</p>
+          <p class="faq-body body-6">Yes. The multiplexed proxy terminates TLS (<code class="ic">sslmode=require</code>), authenticates with SCRAM-SHA-256, tracks named <code class="ic">Parse</code>/<code class="ic">Bind</code> prepared statements and session <code class="ic">SET</code> GUCs, auto-pins sessions using <code class="ic">CREATE TEMP</code>, <code class="ic">LISTEN</code>, or advisory locks until <code class="ic">DISCARD ALL</code>, fails closed in <code class="ic">acquireDrain()</code>, and rehydrates prepared state across Wake, 100× Move, mid-write real <code class="ic">kill -9</code> Autonomous Failover, and Promote with 0 dropped connections — and direct VM-to-VM connections survive hibernation in-kernel via eBPF keepalive offload + ringbuf wake (Exp O).</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">Does rollback guarantee zero data loss?<span class="faq-plus">+</span></summary>
@@ -447,7 +447,7 @@ zero-ANALYZE: relallvisible=1,072 · IOS=0 · 24 atfork reseeds · 10/10 SCRAM</
 
     <section class="container section section-sep reveal" style="text-align:center;display:flex;flex-direction:column;align-items:center;gap:24px">
       <h2 class="heading-2" style="max-width:680px">Verify all 15 proofs offline in 60 seconds or inspect unified 3/3 green 0.1.26 CI</h2>
-      <p class="body-3 section-sub" style="max-width:680px">Open source under the MIT license on 100% unmodified stock <code class="ic">virtax 0.1.26</code> with four pinned GHCR images (<code class="ic">cbae369</code>), 82 unit tests + live PG17 CI, and 9 verified JSON receipts.</p>
+      <p class="body-3 section-sub" style="max-width:680px">Open source under the MIT license on 100% unmodified stock <code class="ic">virtax 0.1.26</code> with four pinned GHCR images (<code class="ic">55b801a</code>), 83 unit tests + live PG17 CI, and 9 verified JSON receipts.</p>
       <div class="hero-actions" style="justify-content:center">
         <a class="btn btn-primary button-md" href="https://github.com/gifarz/vxpg" target="_blank" rel="noopener">Explore GitHub repo</a>
         <a class="btn btn-ghost button-md" href="/tutorial">Start tutorial</a>

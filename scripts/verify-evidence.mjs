@@ -571,13 +571,17 @@ function verifyEbpfHibernateGate(path) {
   const raw = readFileSync(path, "utf8");
   const d = JSON.parse(raw);
   assert(d.allPassed === true, `${path}: allPassed must be true`);
+  assert(d.realVirtaxVm === true, `${path}: expected realVirtaxVm === true`);
+  assert(d.sameClientPort === true && d.clientPortBefore > 0 && d.clientPortBefore === d.clientPortAfter, `${path}: expected sameClientPort === true (got ${d.clientPortBefore} -> ${d.clientPortAfter})`);
+  assert(d.vmPhaseDuringKeepalives === "hibernated", `${path}: expected vmPhaseDuringKeepalives === "hibernated", got ${d.vmPhaseDuringKeepalives}`);
+  assert(d.vmPhaseAfterWake === "running", `${path}: expected vmPhaseAfterWake === "running", got ${d.vmPhaseAfterWake}`);
   assert(d.kernelKeepalivesAnswered >= 3, `${path}: expected >= 3 kernel keepalives answered, got ${d.kernelKeepalivesAnswered}`);
-  assert(d.tcpKeepaliveThresholdSurvived === true, `${path}: expected tcpKeepaliveThresholdSurvived === true`);
   assert(d.wakeEventsTotal >= 1, `${path}: expected wakeEventsTotal >= 1`);
+  assert(d.proxyRingbufWakes >= 1, `${path}: expected proxyRingbufWakes >= 1, got ${d.proxyRingbufWakes}`);
   assert(typeof d.ringbufWakeDetectMs === "number" && d.ringbufWakeDetectMs < 50, `${path}: unexpected ringbufWakeDetectMs ${d.ringbufWakeDetectMs}`);
   assert(d.queryDeliveredOnRetransmitAfterWake === true, `${path}: expected queryDeliveredOnRetransmitAfterWake === true`);
   console.log(
-    `[OK]   ${path} (kernelKeepalivesAnswered=${d.kernelKeepalivesAnswered}, wakeEvents=${d.wakeEventsTotal}, ringbufWakeDetectMs=${d.ringbufWakeDetectMs}ms, queryDeliveredAfterWake=true, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (realVirtaxVm=true, port=${d.clientPortBefore}->${d.clientPortAfter}, phase=${d.vmPhaseDuringKeepalives}->${d.vmPhaseAfterWake}, kernelKeepalivesAnswered=${d.kernelKeepalivesAnswered}, wakeEvents=${d.wakeEventsTotal}, proxyRingbufWakes=${d.proxyRingbufWakes}, ringbufWakeDetectMs=${d.ringbufWakeDetectMs}ms, endToEndWakeQueryMs=${d.endToEndWakeQueryMs}ms, sha256=${sha256(raw)})`,
   );
   return raw;
 }
@@ -676,6 +680,18 @@ function verifyExpLStress(
           r.killMethod === "os-sigkill-virtax-vmm" && typeof r.killedVmmPid === "number" && r.killedVmmPid > 0 && r.autonomousFailover === true,
           `${path} fo ${r.run}: expected real os-sigkill-virtax-vmm + autonomousFailover`,
         );
+        assert(
+          typeof r.detectionMs === "number" && r.detectionMs >= 0 && r.detectionMs < 5000,
+          `${path} fo ${r.run}: expected realistic detectionMs < 5000ms (got ${r.detectionMs})`,
+        );
+        assert(
+          typeof r.killToDetectMs === "number" && r.killToDetectMs >= 0 && r.killToDetectMs < 5000,
+          `${path} fo ${r.run}: expected killToDetectMs < 5000ms (got ${r.killToDetectMs})`,
+        );
+        assert(
+          r.activeWritersDuringKill >= 4 && r.commitsBeforeKill >= 4 && r.commitsAfterKill >= 4,
+          `${path} fo ${r.run}: expected mid-write concurrent kill proof (writers>=4, pre>=4, post>=4; got ${r.activeWritersDuringKill}/${r.commitsBeforeKill}/${r.commitsAfterKill})`,
+        );
       }
       assert(r.postPointAckedCommits >= 12 && r.postPointLostCommits === 0, `${path} fo ${r.run}: post-Point RPO=0 check failed`);
       ackedSum += r.postPointAckedCommits;
@@ -711,8 +727,8 @@ function verifyMirror(docsPath, sitePath, docsRaw) {
   console.log(`[OK]   mirror ${sitePath} === ${docsPath} (byte-for-byte)`);
 }
 
-// 1. Unified Public GitHub Actions Stock virtax 0.1.26 Run 52475539662 (ALL 3 JOBS GREEN @ cbae369):
-//    1a. L1 KVM Full Proof & Bench (Exp A-K + Exp M v4) + Exp O eBPF Hibernated TCP Keepalive Gate
+// 1. Unified Public GitHub Actions Stock virtax 0.1.26 Run 52521926403 (ALL 3 JOBS GREEN @ 55b801a):
+//    1a. L1 KVM Full Proof & Bench (Exp A-K + Exp M v4) + Live Real-VM Exp O eBPF Hibernated TCP Keepalive Gate
 const benchCi = resolve("docs/bench-results-virtax-0.1.26-ci-l1.json");
 const proofCi = resolve("docs/proof-virtax-0.1.26-ci-l1.json");
 const ebpfHibCi = resolve("docs/proof-ebpf-hibernate-gate-0.1.26-ci.json");

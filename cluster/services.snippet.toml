@@ -1,19 +1,19 @@
 # Add these blocks to your virtax cluster.toml, then run: ./virtax-install up cluster.toml
-# Pinned to verified commit tag cbae369caf5ebf4a4a988b4631990767ca9378ff on GHCR
-# (host digest:         sha256:ab9c9016ade4effc7b21b8976e221ff2a647a20dabaa951fccca5a6819cc3723)
-# (guest digest:        sha256:4897dddada5bd8e578dbf6785acc66d35ae00bb5356fb0c5cac91fd7a9b76940)
-# (controlplane digest: sha256:b4ea394437342eafddb58df1d9e3d33394cf3dcb1ca8873c5a81459034b18de7)
-# (pg17 C-ext digest:   sha256:6473215805a5686c7e0c25128de77865c89eb68dc4930926f59cf0adc19b92de)
+# Pinned to verified commit tag 55b801a9cc38d0abf6fb71feb2ba17efe6195a0a on GHCR
+# (host digest:         sha256:36f3a1d9d86cea5d6c3b4af3e2c7935066cf3a82e194749f32f97bf6e1de8d90)
+# (guest digest:        sha256:e015f8222e4330fed2f345cc12c23dce883664b183fa67b65f9512afb7c772d6)
+# (controlplane digest: sha256:1a3976cbf2375272870ce487b516d0d3c4d4485fdcb1afc0ab4f1b9800e74694)
+# (pg17 C-ext digest:   sha256:639ed29032850b4899d1464d52d8a70b38427345475e40bb9eb788823f646716)
 # Rolling ":latest" tags are also published by CI on every push to main.
 
 [[cluster.host_services]]
 name = "vxpg-host"
 at = "169.254.169.254"
-image = "ghcr.io/gifarz/vxpg/host:cbae369caf5ebf4a4a988b4631990767ca9378ff"
+image = "ghcr.io/gifarz/vxpg/host:55b801a9cc38d0abf6fb71feb2ba17efe6195a0a"
 config = { service = "vxpg-host", version = "0.8.0", adminListen = "127.0.0.1:9465" }
 
 [[cluster.guest_services]]
 name = "vxpg-guest"
-image = "ghcr.io/gifarz/vxpg/guest:cbae369caf5ebf4a4a988b4631990767ca9378ff"
+image = "ghcr.io/gifarz/vxpg/guest:55b801a9cc38d0abf6fb71feb2ba17efe6195a0a"
 command = ["/vxpg-guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]
