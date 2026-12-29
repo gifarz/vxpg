@@ -3839,8 +3839,15 @@ export async function runLiveBranchMergeProof(params: {
       SELECT g, 'user_' || g, 1000 FROM generate_series(1, 200) g;
     `);
     await psqlMain(`VACUUM (FREEZE, ANALYZE) accounts;`);
+    // In PostgreSQL 9.4+ / 17, VACUUM (FREEZE) sets HEAP_XMIN_FROZEN while preserving the
+    // forensic t_xmin value and advancing pg_class.relfrozenxid past all frozen tuples
+    // (so age(xmin) >= age(relfrozenxid), or legacy xmin <= 2).
     const frozenSample = Number(
-      (await psqlMain(`SELECT count(*) FROM accounts WHERE id BETWEEN 1 AND 25 AND xmin::text::bigint <= 2;`)).trim(),
+      (
+        await psqlMain(
+          `SELECT count(*) FROM accounts a, (SELECT relfrozenxid FROM pg_class WHERE relname = 'accounts') c WHERE a.id BETWEEN 1 AND 25 AND (a.xmin::text::bigint <= 2 OR age(a.xmin) >= age(c.relfrozenxid));`,
+        )
+      ).trim(),
     );
     const frozenRowsVerifiedPreFork = frozenSample === 25;
     const mainSlotsBefore = Number((await psqlMain(`SELECT count(*) FROM pg_replication_slots;`)).trim());
