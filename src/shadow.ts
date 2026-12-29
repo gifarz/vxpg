@@ -91,6 +91,8 @@ export interface ShadowStep {
 }
 
 export interface ShadowTurn {
+  /** Primary client ID so concurrent clients sharing a shadow backend never collide on prepared statement names (e.g. pgx lrupsc_1_0). */
+  clientId?: number;
   user: string;
   database: string;
   steps: ShadowStep[];
@@ -189,6 +191,42 @@ export function summarizeLatencies(values: number[]): LatencySummary {
     max: Number(sorted[sorted.length - 1]!.toFixed(2)),
     mean: Number((sum / sorted.length).toFixed(2)),
   };
+}
+
+function namespaceStmtName(clientId: number | undefined, stmtName: string): string {
+  if (!stmtName || clientId === undefined) return stmtName;
+  return `__vxs_${clientId}_${stmtName}`;
+}
+
+function buildPgFrame(type: string, payload: Buffer): Buffer {
+  const out = Buffer.alloc(1 + 4 + payload.length);
+  out[0] = type.charCodeAt(0);
+  out.writeInt32BE(4 + payload.length, 1);
+  payload.copy(out, 5);
+  return out;
+}
+
+function rewriteParseFrame(frame: PgFrame, newStmtName: string): Buffer {
+  const nul = frame.payload.indexOf(0);
+  if (nul === -1) return Buffer.from(frame.raw);
+  const rest = frame.payload.subarray(nul); // includes leading NUL + query + params
+  return buildPgFrame("P", Buffer.concat([Buffer.from(newStmtName, "utf8"), rest]));
+}
+
+function rewriteBindFrame(frame: PgFrame, newStmtName: string): Buffer {
+  const pNul = frame.payload.indexOf(0);
+  const sNul = pNul !== -1 ? frame.payload.indexOf(0, pNul + 1) : -1;
+  if (pNul === -1 || sNul === -1) return Buffer.from(frame.raw);
+  const portalWithNul = frame.payload.subarray(0, pNul + 1);
+  const rest = frame.payload.subarray(sNul); // includes NUL + formats/params
+  return buildPgFrame("B", Buffer.concat([portalWithNul, Buffer.from(newStmtName, "utf8"), rest]));
+}
+
+function rewriteNamedStmtOpFrame(frame: PgFrame, newStmtName: string): Buffer {
+  // Describe ('D') or Close ('C') with target byte 'S' (0x53)
+  if (frame.payload.length < 2 || frame.payload[0] !== 0x53) return Buffer.from(frame.raw);
+  const payload = Buffer.concat([Buffer.from([0x53]), Buffer.from(newStmtName, "utf8"), Buffer.from([0])]);
+  return buildPgFrame(frame.type, payload);
 }
 
 export class ShadowSession {
@@ -353,12 +391,33 @@ export class ShadowSession {
     conn: PgBackendConnection,
     step: ShadowStep,
     turnPrepared?: Record<string, Buffer>,
+    clientId?: number,
   ): Promise<Buffer[]> {
     let defined = this.backendPreparedStmts.get(conn);
     if (!defined) {
       defined = new Map();
       this.backendPreparedStmts.set(conn, defined);
     }
+
+    const rehydrateOnShadow = async (nsName: string, origName: string): Promise<void> => {
+      const rawSrc = turnPrepared?.[origName];
+      if (!rawSrc) return;
+      const { frames: pFrames } = extractPgMessages(rawSrc);
+      const parseRaw = pFrames[0]?.type === "P" ? rewriteParseFrame(pFrames[0], nsName) : Buffer.from(rawSrc);
+      const prev = defined!.get(nsName);
+      if (prev && prev.equals(parseRaw)) return;
+      if (prev) {
+        await conn.write(encodeCloseStatement(nsName));
+      }
+      await conn.write(parseRaw);
+      await conn.write(encodeSync());
+      while (true) {
+        const rf = await conn.readFrame();
+        if (!rf) throw new Error("Candidate shadow backend closed during Parse rehydration");
+        if (rf.type === "Z") break;
+      }
+      defined!.set(nsName, parseRaw);
+    };
 
     const outFrames: Buffer[] = [];
     for (const rawBuf of step.frames) {
@@ -371,70 +430,90 @@ export class ShadowSession {
         if (f.type === "P") {
           const nul = f.payload.indexOf(0);
           if (nul > 0) {
-            const stmtName = f.payload.toString("utf8", 0, nul);
-            const prev = defined.get(stmtName);
-            if (prev && prev.equals(f.raw)) {
-              // Already parsed identically on this shadow backend — skip duplicate Parse to avoid 42P05.
+            const origName = f.payload.toString("utf8", 0, nul);
+            const nsName = namespaceStmtName(clientId, origName);
+            const rewritten = nsName === origName ? Buffer.from(f.raw) : rewriteParseFrame(f, nsName);
+            const prev = defined.get(nsName);
+            if (prev && prev.equals(rewritten)) {
+              // Already parsed identically for this client on this shadow backend — skip duplicate Parse to avoid 42P05.
               continue;
             }
             if (prev) {
-              // Statement name reused with different SQL: close old statement first so Parse succeeds.
-              outFrames.push(encodeCloseStatement(stmtName));
+              // Statement name reused with different SQL by the same client: close old statement first so Parse succeeds.
+              outFrames.push(encodeCloseStatement(nsName));
             }
-            defined.set(stmtName, Buffer.from(f.raw));
+            defined.set(nsName, rewritten);
+            outFrames.push(rewritten);
+          } else {
+            outFrames.push(f.raw);
           }
-          outFrames.push(f.raw);
         } else if (f.type === "B") {
           const pNul = f.payload.indexOf(0);
           const sNul = pNul !== -1 ? f.payload.indexOf(0, pNul + 1) : -1;
           if (pNul !== -1 && sNul > pNul + 1) {
-            const stmtName = f.payload.toString("utf8", pNul + 1, sNul);
-            if (!defined.has(stmtName) && turnPrepared?.[stmtName]) {
-              const parseRaw = Buffer.from(turnPrepared[stmtName]!);
-              // Parse statement on the shadow backend ahead of Bind so cross-turn drivers never hit 26000.
-              await conn.write(parseRaw);
-              await conn.write(encodeSync());
-              while (true) {
-                const rf = await conn.readFrame();
-                if (!rf) throw new Error("Candidate shadow backend closed during Parse rehydration");
-                if (rf.type === "Z") break;
-              }
-              defined.set(stmtName, parseRaw);
-            }
+            const origName = f.payload.toString("utf8", pNul + 1, sNul);
+            const nsName = namespaceStmtName(clientId, origName);
+            await rehydrateOnShadow(nsName, origName);
+            outFrames.push(nsName === origName ? f.raw : rewriteBindFrame(f, nsName));
+          } else {
+            outFrames.push(f.raw);
           }
-          outFrames.push(f.raw);
         } else if (f.type === "D" && f.payload.length >= 2 && f.payload[0] === 0x53) {
           const nul = f.payload.indexOf(0, 1);
           if (nul > 1) {
-            const stmtName = f.payload.toString("utf8", 1, nul);
-            if (!defined.has(stmtName) && turnPrepared?.[stmtName]) {
-              const parseRaw = Buffer.from(turnPrepared[stmtName]!);
-              await conn.write(parseRaw);
-              await conn.write(encodeSync());
-              while (true) {
-                const rf = await conn.readFrame();
-                if (!rf) throw new Error("Candidate shadow backend closed during Describe Parse rehydration");
-                if (rf.type === "Z") break;
-              }
-              defined.set(stmtName, parseRaw);
-            }
+            const origName = f.payload.toString("utf8", 1, nul);
+            const nsName = namespaceStmtName(clientId, origName);
+            await rehydrateOnShadow(nsName, origName);
+            outFrames.push(nsName === origName ? f.raw : rewriteNamedStmtOpFrame(f, nsName));
+          } else {
+            outFrames.push(f.raw);
           }
-          outFrames.push(f.raw);
         } else if (f.type === "C" && f.payload.length >= 2 && f.payload[0] === 0x53) {
           const nul = f.payload.indexOf(0, 1);
           if (nul > 1) {
-            defined.delete(f.payload.toString("utf8", 1, nul));
+            const origName = f.payload.toString("utf8", 1, nul);
+            const nsName = namespaceStmtName(clientId, origName);
+            defined.delete(nsName);
+            outFrames.push(nsName === origName ? f.raw : rewriteNamedStmtOpFrame(f, nsName));
+          } else {
+            outFrames.push(f.raw);
           }
-          outFrames.push(f.raw);
         } else if (f.type === "Q") {
           const sql = f.payload.toString("utf8").replace(/\0+$/, "").trim();
           if (/^(?:DISCARD\s+ALL|DEALLOCATE\s+(?:PREPARE\s+)?ALL)\s*;?$/i.test(sql)) {
-            defined.clear();
+            if (clientId !== undefined) {
+              // Only close this client's namespaced statements so sibling clients' prepared statements stay intact.
+              const prefix = `__vxs_${clientId}_`;
+              for (const k of Array.from(defined.keys())) {
+                if (k.startsWith(prefix)) {
+                  await conn.write(encodeCloseStatement(k));
+                  await conn.write(encodeSync());
+                  while (true) {
+                    const rf = await conn.readFrame();
+                    if (!rf || rf.type === "Z") break;
+                  }
+                  defined.delete(k);
+                }
+              }
+              // Emit a 0-row PostgreSQL EmptyQueryResponse (';') so ReadyForQuery matches DISCARD ALL's 0 DataRows.
+              outFrames.push(encodeSimpleQuery(";"));
+            } else {
+              defined.clear();
+              outFrames.push(f.raw);
+            }
           } else {
             const m = /^DEALLOCATE\s+(?:PREPARE\s+)?("[^"]+"|[a-zA-Z_][a-zA-Z0-9_$]*)\s*;?$/i.exec(sql);
-            if (m) defined.delete(m[1]!.replace(/^"|"$/g, ""));
+            if (m) {
+              const origName = m[1]!.replace(/^"|"$/g, "");
+              const nsName = namespaceStmtName(clientId, origName);
+              defined.delete(nsName);
+              outFrames.push(
+                nsName === origName ? f.raw : encodeSimpleQuery(`DEALLOCATE PREPARE "${nsName.replace(/"/g, '""')}";`),
+              );
+            } else {
+              outFrames.push(f.raw);
+            }
           }
-          outFrames.push(f.raw);
         } else {
           outFrames.push(f.raw);
         }
@@ -454,6 +533,7 @@ export class ShadowSession {
     conn: PgBackendConnection,
     step: ShadowStep,
     turnPrepared?: Record<string, Buffer>,
+    clientId?: number,
   ): Promise<{
     shadowMs: number;
     shadowSqlState: string | null;
@@ -462,7 +542,7 @@ export class ShadowSession {
     shadowDataHash: string;
     txStatus: "I" | "T" | "E";
   }> {
-    const framesToSend = await this.ensurePreparedStatements(conn, step, turnPrepared);
+    const framesToSend = await this.ensurePreparedStatements(conn, step, turnPrepared, clientId);
     const t0 = performance.now();
     for (const buf of framesToSend) {
       await conn.write(buf);
@@ -531,7 +611,7 @@ export class ShadowSession {
       const step = turn.steps[i]!;
       let res: Awaited<ReturnType<ShadowSession["replayStep"]>>;
       try {
-        res = await this.replayStep(conn, step, turn.preparedStmts);
+        res = await this.replayStep(conn, step, turn.preparedStmts, turn.clientId);
       } catch (err) {
         // Retry once on step 0 if the idle shadow connection closed between turns.
         this.backends.delete(`${turn.user}:${turn.database}`);
@@ -540,7 +620,7 @@ export class ShadowSession {
         if (i === 0) {
           try {
             conn = await this.getOrOpenBackend(turn.user, turn.database);
-            res = await this.replayStep(conn, step, turn.preparedStmts);
+            res = await this.replayStep(conn, step, turn.preparedStmts, turn.clientId);
           } catch (retryErr) {
             const msg = retryErr instanceof Error ? retryErr.message : String(retryErr);
             this.replayedQueries++;

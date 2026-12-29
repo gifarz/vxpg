@@ -346,7 +346,7 @@ func buildGuestMux(st *hostState) *http.ServeMux {
 			"error": fmt.Sprintf("endpoint %s %s is disabled on guest metadata listener 169.254.169.254:80; use the authenticated host-only admin listener", r.Method, r.URL.Path),
 		})
 	}
-	for _, p := range []string{"/tap-policy", "/probe", "/events", "/cow-telemetry", "/metrics", "/attribute"} {
+	for _, p := range []string{"/tap-policy", "/hibernate-gate", "/hibernate-gate/stream", "/probe", "/events", "/cow-telemetry", "/metrics", "/attribute"} {
 		mux.HandleFunc(p, denyGuestAdmin)
 	}
 
@@ -474,6 +474,53 @@ func buildAdminMux(st *hostState, ep adminEndpoints) *http.ServeMux {
 			}
 		}
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, ep.TapPolicyURL, strings.NewReader(string(body)))
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if ep.TapAdminToken != "" {
+			req.Header.Set("Authorization", "Bearer "+ep.TapAdminToken)
+		}
+		client := &http.Client{Timeout: 2 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		defer resp.Body.Close()
+		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(respBytes)
+	}))
+
+	hibGateBaseURL := strings.TrimSuffix(ep.TapPolicyURL, "/tap-policy") + "/hibernate-gate"
+	mux.HandleFunc("GET /hibernate-gate", requireAdminAuth(ep.AdminToken, func(w http.ResponseWriter, r *http.Request) {
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, hibGateBaseURL, nil)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		client := &http.Client{Timeout: 2 * time.Second}
+		resp, err := client.Do(req)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		defer resp.Body.Close()
+		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<18))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(respBytes)
+	}))
+	mux.HandleFunc("POST /hibernate-gate", requireAdminAuth(ep.AdminToken, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, hibGateBaseURL, strings.NewReader(string(body)))
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
 			return

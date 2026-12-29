@@ -241,8 +241,19 @@ function makeShadowMockClient(handler: QueryHandler, password = "vxpg") {
               } else if (/^ROLLBACK\b/i.test(sql)) {
                 inTx = false;
                 reply(Buffer.concat([encodeCommandComplete("ROLLBACK"), encodeReadyForQuery("I")]));
+              } else if (sql === "" || sql === ";") {
+                reply(Buffer.concat([encodePgFrame("I", Buffer.alloc(0)), encodeReadyForQuery("I")]));
               } else if (/^DISCARD ALL\b/i.test(sql)) {
+                preparedOnBackend.clear();
                 reply(Buffer.concat([encodeCommandComplete("DISCARD ALL"), encodeReadyForQuery("I")]));
+              } else if (/^DEALLOCATE\b/i.test(sql)) {
+                const m = /^DEALLOCATE\s+(?:PREPARE\s+)?("[^"]+"|[a-zA-Z_][a-zA-Z0-9_$]*)/i.exec(sql);
+                if (m && m[1]!.toUpperCase() === "ALL") {
+                  preparedOnBackend.clear();
+                } else if (m) {
+                  preparedOnBackend.delete(m[1]!.replace(/^"|"$/g, ""));
+                }
+                reply(Buffer.concat([encodeCommandComplete("DEALLOCATE"), encodeReadyForQuery("I")]));
               } else {
                 void (async () => {
                   const res = await handler(machineId, sql);
@@ -760,6 +771,57 @@ describe("TLS+SCRAM Wire-Level Traffic Shadowing & Promote Gate", () => {
       expect(report!.checksumDivergences).toBe(0);
     } finally {
       tlsClient.close();
+    }
+  });
+
+  it("isolates concurrent clients using identical statement names (lrupsc_1_0) with different SQL on shared shadow backend", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vxpg-shadow-multicli-"));
+    tempDirs.push(dir);
+    const store = new StateStore(join(dir, "state.db"));
+    setupBranches(store, [
+      { name: "main", machineId: "mch_main", parentBranch: null },
+      { name: "cand-multi", machineId: "mch_multi", parentBranch: "main" },
+    ]);
+
+    const mock = makeShadowMockClient(async (_machineId, sql) => ({ rows: [`out:${sql}`] }));
+    const proxy = await startProxy({ client: mock.client, store, pgPort: 0, uiPort: 0, reaperIntervalMs: 60_000 });
+    proxies.push(proxy);
+
+    const cliA = await openTlsClient(proxy.pgPort, "main");
+    const cliB = await openTlsClient(proxy.pgPort, "main");
+    try {
+      await proxy.startShadow("main", "cand-multi");
+
+      const parseA = encodePgFrame("P", Buffer.concat([Buffer.from("lrupsc_1_0\0SELECT 'alpha'\0", "utf8"), Buffer.alloc(2)]));
+      const parseB = encodePgFrame("P", Buffer.concat([Buffer.from("lrupsc_1_0\0SELECT 'beta'\0", "utf8"), Buffer.alloc(2)]));
+      const bindSameName = encodePgFrame("B", Buffer.concat([Buffer.from("\0lrupsc_1_0\0", "utf8"), Buffer.alloc(6)]));
+      const execFrame = encodePgFrame("E", Buffer.concat([Buffer.from([0]), Buffer.alloc(4)]));
+      const syncFrame = encodePgFrame("S", Buffer.alloc(0));
+
+      // Both clients prepare "lrupsc_1_0" with DIFFERENT SQL on the same user:database!
+      const a1 = await cliA.sendRaw(Buffer.concat([parseA, bindSameName, execFrame, syncFrame]));
+      expect(a1.rows).toEqual(["out:SELECT 'alpha'"]);
+      const b1 = await cliB.sendRaw(Buffer.concat([parseB, bindSameName, execFrame, syncFrame]));
+      expect(b1.rows).toEqual(["out:SELECT 'beta'"]);
+
+      // Now interleave cross-turn Bind("lrupsc_1_0") WITHOUT Parse — must never collide on shadow!
+      const a2 = await cliA.sendRaw(Buffer.concat([bindSameName, execFrame, syncFrame]));
+      expect(a2.rows).toEqual(["out:SELECT 'alpha'"]);
+      const b2 = await cliB.sendRaw(Buffer.concat([bindSameName, execFrame, syncFrame]));
+      expect(b2.rows).toEqual(["out:SELECT 'beta'"]);
+
+      // Client A runs DISCARD ALL — must not wipe Client B's prepared statement on the shared shadow backend!
+      await cliA.query("DISCARD ALL;");
+      const b3 = await cliB.sendRaw(Buffer.concat([bindSameName, execFrame, syncFrame]));
+      expect(b3.rows).toEqual(["out:SELECT 'beta'"]);
+
+      const report = await proxy.drainShadow("main");
+      expect(report!.replayedQueries).toBe(6);
+      expect(report!.errorDivergences).toBe(0);
+      expect(report!.checksumDivergences).toBe(0);
+    } finally {
+      cliA.close();
+      cliB.close();
     }
   });
 });

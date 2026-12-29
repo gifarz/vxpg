@@ -25,6 +25,10 @@ func TestAggregatePerCPUAndBuildSnapshot(t *testing.T) {
 	if Ntohs16(Htons16(5432)) != 5432 {
 		t.Fatalf("Htons16/Ntohs16 roundtrip failed for 5432")
 	}
+	macBytes, okMac := ParseMACToBPF("02:aa:bb:cc:dd:ee")
+	if !okMac || FormatMACFromBPF(macBytes) != "02:aa:bb:cc:dd:ee" {
+		t.Fatalf("MAC roundtrip failed: ok=%v got=%q", okMac, FormatMACFromBPF(macBytes))
+	}
 	perCPU := []TapStats{
 		{
 			PgRxBytes: 1200, PgTxBytes: 800, PgPackets: 10, PgTcpRstCount: 0,
@@ -210,6 +214,14 @@ func TestCompiledBpfObjectSpecWhenPresent(t *testing.T) {
 	hm := spec.Maps["hibernated_conns"]
 	if hm == nil || hm.Type != ebpf.Hash || hm.KeySize != 16 || hm.ValueSize != 32 {
 		t.Fatalf("unexpected hibernated_conns map spec: %+v", hm)
+	}
+	hs := spec.Maps["hibernated_servers"]
+	if hs == nil || hs.Type != ebpf.Hash || hs.KeySize != 12 || hs.ValueSize != 8 {
+		t.Fatalf("unexpected hibernated_servers map spec: %+v", hs)
+	}
+	tm := spec.Maps["tap_mac"]
+	if tm == nil || tm.Type != ebpf.Hash || tm.KeySize != 4 || tm.ValueSize != 8 {
+		t.Fatalf("unexpected tap_mac map spec: %+v", tm)
 	}
 	rm := spec.Maps["hib_wake_events"]
 	if rm == nil || rm.Type != ebpf.RingBuf {

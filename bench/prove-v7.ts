@@ -31,7 +31,9 @@ import {
   ensureBaseTemplate,
   extractArrived,
   forkBranch,
+  getHostHibernateGateStatus,
   getMachinePrimaryIp,
+  hibernateBranch,
   HOST_SERVICE_URL,
   pushHostWhoIsAttribute,
   queryHostCowTelemetry,
@@ -141,11 +143,16 @@ export interface MultiWorkerFailoverRun {
   killedVmmPid?: number;
   autonomousFailover?: boolean;
   detectionMs?: number;
+  killToDetectMs?: number;
   failoverMs: number;
   rpoSeconds: number;
   walReplayMode?: "hot-standby-sync-rpo0" | "sync-wal-disk-rpo0" | "point-only";
   walReplayMs?: number;
   walSegmentsReplayed?: number;
+  activeWritersDuringKill?: number;
+  commitsBeforeKill?: number;
+  inFlightInterruptedDuringKill?: number;
+  commitsAfterKill?: number;
   postPointAckedCommits?: number;
   postPointLostCommits?: number;
   policyPersisted?: boolean;
@@ -747,12 +754,16 @@ class LiveTlsExtendedPgClient {
   async simpleQuery(sql: string): Promise<string[]> {
     this.tlsSock.write(encodeSimpleQuery(sql));
     const rows: string[] = [];
+    let errText: string | null = null;
     while (true) {
       const f = await this.nextFrame();
       if (!f) throw new Error("EOF during simpleQuery");
-      if (f.type === "E") throw new Error(f.payload.toString("utf8"));
+      if (f.type === "E") errText = f.payload.toString("utf8");
       if (f.type === "D") rows.push(decodeRowCells(f.payload).join("|"));
-      if (f.type === "Z") return rows;
+      if (f.type === "Z") {
+        if (errText) throw new Error(errText);
+        return rows;
+      }
     }
   }
 
@@ -1021,6 +1032,27 @@ export async function runMultiWorkerStressExpL(params: {
       let killedVmmPid: number | undefined;
       let autonomousFailover = false;
       let detectionMs: number | undefined;
+      let killToDetectMs: number | undefined;
+      let activeWritersDuringKill = 0;
+      let commitsBeforeKill = 0;
+      let inFlightInterruptedDuringKill = 0;
+      let commitsAfterKill = 0;
+      let fo: {
+        fromWorker: string;
+        toWorker: string;
+        oldMachineId: string;
+        newMachineId: string;
+        pointId: string;
+        failoverMs: number;
+        rpoSeconds: number;
+        walReplayMode?: "hot-standby-sync-rpo0" | "sync-wal-disk-rpo0" | "point-only";
+        walReplayMs?: number;
+        walSegmentsReplayed?: number;
+        policyPersisted?: boolean;
+        rearmed?: boolean;
+        rearmStandbyWorker?: string;
+        rearmMs?: number;
+      };
 
       if (useRpo0) {
         // Arm a synchronous hot-standby microVM on the SURVIVING worker on failover #1
@@ -1035,27 +1067,61 @@ export async function runMultiWorkerStressExpL(params: {
           pointIdForFo = curBr.syncWal.baselinePointId ?? curBr.sourcePointId ?? "hot-standby";
         }
 
-        // Write live committed transactions AFTER the baseline Point (must ALL survive primary death!).
-        const postWrites = 12;
-        for (let w = 0; w < postWrites; w++) {
-          const cli = clients[w % clients.length]!;
-          const a = (w % activeClientsCount) * 10 + 1;
-          const b = (w % activeClientsCount) * 10 + 2;
-          const rows = await cli.simpleQuery(
-            `BEGIN; UPDATE mw_accounts SET balance = balance - 1 WHERE id = ${a}; UPDATE mw_accounts SET balance = balance + 1 WHERE id = ${b}; INSERT INTO mw_commits (worker_slot) VALUES (${1000 * f + w}) RETURNING id::text; COMMIT;`,
-          );
-          const idNum = Number(rows[0] ?? 0);
-          if (idNum > 0) postPointAckedIds.push(idNum);
-        }
-
         if (killVmmCmd) {
-          // Execute REAL OS SIGKILL (kill -9) directly against the live virtax-vmm process on the primary worker!
+          // Run ALL active TLS clients in a continuous concurrent write loop ACROSS the exact
+          // OS kill -9 virtax-vmm window (not between commits!). Every acknowledged commit
+          // before, during, and after kill -9 must survive with RPO=0 and 0 dropped TLS clients.
+          activeWritersDuringKill = clients.length;
+          let killFired = false;
+          let failoverCutoverDone = false;
+          let stopFoWriters = false;
+          let foSeq = 0;
+
+          const prevAutoCount = proxy.getAutonomousFailovers().filter((r) => r.branch === mwName).length;
+          const foWriterTasks = clients.map((cli, idx) =>
+            (async () => {
+              const a = idx * 10 + 1;
+              const b = idx * 10 + 2;
+              while (!stopFoWriters && !cli.closed) {
+                const slot = 1000 * f + ++foSeq;
+                try {
+                  const rows = await cli.simpleQuery(
+                    `BEGIN; UPDATE mw_accounts SET balance = balance - 1 WHERE id = ${a}; UPDATE mw_accounts SET balance = balance + 1 WHERE id = ${b}; INSERT INTO mw_commits (worker_slot) VALUES (${slot}) RETURNING id::text; COMMIT;`,
+                  );
+                  const idNum = Number(rows[0] ?? 0);
+                  if (idNum > 0) {
+                    postPointAckedIds.push(idNum);
+                    if (!killFired) commitsBeforeKill++;
+                    else if (failoverCutoverDone) commitsAfterKill++;
+                  }
+                } catch {
+                  // Expected for an in-flight transaction on the exact microsecond virtax-vmm receives SIGKILL.
+                  // The proxy sends PG 08006 + ReadyForQuery('I') while keeping the TLS socket open!
+                  inFlightInterruptedDuringKill++;
+                  await new Promise((r) => setTimeout(r, 150));
+                }
+                await new Promise((r) => setTimeout(r, 15));
+              }
+            })(),
+          );
+
+          // Wait until concurrent writers have actively committed >= 8 transactions before firing SIGKILL.
+          const preDeadline = Date.now() + 15_000;
+          while (commitsBeforeKill < Math.max(4, clients.length * 2) && Date.now() < preDeadline) {
+            await new Promise((r) => setTimeout(r, 50));
+          }
+
+          // Execute REAL OS SIGKILL (kill -9) directly against the live virtax-vmm process MID-WRITE!
+          const killSentAtMs = Date.now();
+          killFired = true;
           const resolvedKill = killVmmCmd
             .replaceAll("{worker}", curWorker)
             .replaceAll("{machineId}", curBr.machineId);
           const { stdout: killOut, stderr: killErr } = await execFileAsync("bash", ["-c", resolvedKill], { timeout: 20_000 });
           const pidMatch = killOut.match(/KILLED_PID=(\d+)/);
           if (!pidMatch) {
+            stopFoWriters = true;
+            await Promise.all(foWriterTasks);
             throw new Error(
               `kill-vmm-cmd did not report KILLED_PID=... (stdout="${killOut.trim()}", stderr="${killErr.trim()}")`,
             );
@@ -1063,10 +1129,65 @@ export async function runMultiWorkerStressExpL(params: {
           killedVmmPid = Number(pidMatch[1]);
           killMethod = "os-sigkill-virtax-vmm";
           console.log(
-            `  [Exp L] failover ${f}/${failoversCount}: sent OS SIGKILL to virtax-vmm pid=${killedVmmPid} on ${curWorker} (${curBr.machineId}), awaiting autonomous proxy failover...`,
+            `  [Exp L] failover ${f}/${failoversCount}: sent OS SIGKILL to virtax-vmm pid=${killedVmmPid} on ${curWorker} (${curBr.machineId}) MID-WRITE (${commitsBeforeKill} pre-kill commits, ${activeWritersDuringKill} active writers)...`,
           );
+
+          // Wait for autonomous cutover ONLY (waitForRearm: false) so live concurrent writers
+          // immediately keep committing on the promoted primary in <2s while rearm runs in background!
+          const autoRec = await proxy.waitForAutonomousFailover(mwName, prevAutoCount, 60_000, { waitForRearm: false });
+          failoverCutoverDone = true;
+          autonomousFailover = true;
+          detectionMs = autoRec.detectionMs;
+          killToDetectMs =
+            autoRec.detectedAtMs !== undefined ? Math.max(0, autoRec.detectedAtMs - killSentAtMs) : autoRec.detectionMs;
+
+          // Let the SAME 4 open TLS writers commit >= 8 transactions on the newly promoted primary!
+          const postDeadline = Date.now() + 20_000;
+          while (commitsAfterKill < Math.max(4, clients.length * 2) && Date.now() < postDeadline) {
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          stopFoWriters = true;
+          await Promise.all(foWriterTasks);
+
+          // Now await background standby auto-rearm cleanly before the next kill -9 iteration.
+          await proxy.waitForStandbyRearm(mwName, 180_000);
+          console.log(
+            `  [Exp L] failover ${f}/${failoversCount}: AUTONOMOUS ${autoRec.fromWorker}->${autoRec.toWorker} failoverMs=${autoRec.failoverMs}ms (promote=${autoRec.promoteMs ?? "n/a"}ms, detect=${autoRec.detectionMs}ms, killToDetect=${killToDetectMs}ms, writers=${activeWritersDuringKill}, pre=${commitsBeforeKill}, inFlightRetry=${inFlightInterruptedDuringKill}, post=${commitsAfterKill}, rearmed=${autoRec.rearmed ?? false}${autoRec.rearmMs ? ` in ${autoRec.rearmMs}ms` : ""})`,
+          );
+          fo = {
+            fromWorker: autoRec.fromWorker,
+            toWorker: autoRec.toWorker,
+            oldMachineId: autoRec.oldMachineId,
+            newMachineId: autoRec.newMachineId,
+            pointId: autoRec.pointId,
+            failoverMs: autoRec.failoverMs,
+            rpoSeconds: autoRec.rpoSeconds,
+            walReplayMode: autoRec.walReplayMode,
+            walReplayMs: autoRec.promoteMs,
+            policyPersisted: autoRec.policyPersisted,
+            rearmed: autoRec.rearmed,
+            rearmStandbyWorker: autoRec.rearmStandbyWorker,
+            rearmMs: autoRec.rearmMs,
+          };
         } else {
+          // Non-killVmmCmd fallback path: write 12 post-Point commits then force-stop and fail over.
+          const postWrites = 12;
+          for (let w = 0; w < postWrites; w++) {
+            const cli = clients[w % clients.length]!;
+            const a = (w % activeClientsCount) * 10 + 1;
+            const b = (w % activeClientsCount) * 10 + 2;
+            const rows = await cli.simpleQuery(
+              `BEGIN; UPDATE mw_accounts SET balance = balance - 1 WHERE id = ${a}; UPDATE mw_accounts SET balance = balance + 1 WHERE id = ${b}; INSERT INTO mw_commits (worker_slot) VALUES (${1000 * f + w}) RETURNING id::text; COMMIT;`,
+            );
+            const idNum = Number(rows[0] ?? 0);
+            if (idNum > 0) postPointAckedIds.push(idNum);
+          }
           await client.machine.stop(curBr.machineId as MachineId, { force: true, wait: true }).catch(() => undefined);
+          fo = await proxy.failoverBranch(mwName, {
+            to: destWorker,
+            fromPointId: pointIdForFo,
+            autoRearm: f < failoversCount,
+          });
         }
       } else {
         const capPt = (await withTransientRetry(() =>
@@ -1087,57 +1208,10 @@ export async function runMultiWorkerStressExpL(params: {
           createdAt: new Date().toISOString(),
         });
         pointIdForFo = capPt.id;
-      }
-
-      // When killVmmCmd is used with autoFailover enabled on the proxy, wait for the proxy's
-      // AUTONOMOUS health supervisor to detect the VMM SIGKILL and promote the hot standby with
-      // ZERO manual proxy.failoverBranch() calls!
-      let fo: {
-        fromWorker: string;
-        toWorker: string;
-        oldMachineId: string;
-        newMachineId: string;
-        pointId: string;
-        failoverMs: number;
-        rpoSeconds: number;
-        walReplayMode?: "hot-standby-sync-rpo0" | "sync-wal-disk-rpo0" | "point-only";
-        walReplayMs?: number;
-        walSegmentsReplayed?: number;
-        policyPersisted?: boolean;
-        rearmed?: boolean;
-        rearmStandbyWorker?: string;
-        rearmMs?: number;
-      };
-      if (useRpo0 && killVmmCmd) {
-        const prevAutoCount = proxy.getAutonomousFailovers().filter((r) => r.branch === mwName).length;
-        // Cutover itself completes in <1-5s; allow up to 180s total so optional nested-KVM standby
-        // auto-rearm (fresh VM boot + pg_basebackup) finishes cleanly before returning the record.
-        const autoRec = await proxy.waitForAutonomousFailover(mwName, prevAutoCount, 180_000);
-        autonomousFailover = true;
-        detectionMs = autoRec.detectionMs;
-        console.log(
-          `  [Exp L] failover ${f}/${failoversCount}: AUTONOMOUS ${autoRec.fromWorker}->${autoRec.toWorker} failoverMs=${autoRec.failoverMs}ms (promote=${autoRec.promoteMs ?? "n/a"}ms, detect=${autoRec.detectionMs}ms, rearmed=${autoRec.rearmed ?? false}${autoRec.rearmMs ? ` in ${autoRec.rearmMs}ms` : ""})`,
-        );
-        fo = {
-          fromWorker: autoRec.fromWorker,
-          toWorker: autoRec.toWorker,
-          oldMachineId: autoRec.oldMachineId,
-          newMachineId: autoRec.newMachineId,
-          pointId: autoRec.pointId,
-          failoverMs: autoRec.failoverMs,
-          rpoSeconds: autoRec.rpoSeconds,
-          walReplayMode: autoRec.walReplayMode,
-          walReplayMs: autoRec.promoteMs,
-          policyPersisted: autoRec.policyPersisted,
-          rearmed: autoRec.rearmed,
-          rearmStandbyWorker: autoRec.rearmStandbyWorker,
-          rearmMs: autoRec.rearmMs,
-        };
-      } else {
         fo = await proxy.failoverBranch(mwName, {
           to: destWorker,
           fromPointId: pointIdForFo,
-          autoRearm: useRpo0 && f < failoversCount,
+          autoRearm: false,
         });
       }
       const aliveCount = clients.filter((c) => !c.closed).length;
@@ -1174,11 +1248,20 @@ export async function runMultiWorkerStressExpL(params: {
         ...(killedVmmPid !== undefined ? { killedVmmPid } : {}),
         autonomousFailover,
         ...(detectionMs !== undefined ? { detectionMs } : {}),
+        ...(killToDetectMs !== undefined ? { killToDetectMs } : {}),
         failoverMs: fo.failoverMs,
         rpoSeconds: fo.rpoSeconds,
         walReplayMode: fo.walReplayMode,
         ...(fo.walReplayMs !== undefined ? { walReplayMs: fo.walReplayMs } : {}),
         ...(fo.walSegmentsReplayed !== undefined ? { walSegmentsReplayed: fo.walSegmentsReplayed } : {}),
+        ...(activeWritersDuringKill > 0
+          ? {
+              activeWritersDuringKill,
+              commitsBeforeKill,
+              inFlightInterruptedDuringKill,
+              commitsAfterKill,
+            }
+          : {}),
         ...(useRpo0
           ? {
               postPointAckedCommits: postPointAckedIds.length,
@@ -3333,5 +3416,291 @@ export async function runHighDensityBranchesProof(params: {
     await removeMachineQuiet(client, parentVm.id);
     if (warmPt) await client.point.remove(warmPt.id).catch(() => undefined);
     await client.network.remove(net.id).catch(() => undefined);
+  }
+}
+
+export interface LiveEbpfHibernateGateProofResult {
+  allPassed: boolean;
+  realVirtaxVm: boolean;
+  branchName: string;
+  pgMachineId: string;
+  clientMachineId: string;
+  serverIp: string;
+  clientIp: string;
+  serverPort: number;
+  clientPortBefore: number;
+  clientPortAfter: number;
+  sameClientPort: boolean;
+  hibernateMs: number;
+  keepaliveSleepSec: number;
+  vmPhaseDuringKeepalives: string;
+  vmPhaseAfterWake: string;
+  kernelKeepalivesAnswered: number;
+  wakePacketsSeen: number;
+  wakeEventsTotal: number;
+  proxyRingbufWakes: number;
+  ringbufWakeDetectMs: number;
+  endToEndWakeQueryMs: number;
+  queryDeliveredOnRetransmitAfterWake: boolean;
+  responseAfterWake: string;
+}
+
+/**
+ * Experiment O (Live Real-VM eBPF Hibernated TCP Keepalive + Ringbuf Wake Gate):
+ * Proves vxpg_tcx_ingress + BPF_MAP_TYPE_RINGBUF directly against a REAL hibernated
+ * virtax PostgreSQL 17 microVM and a REAL virtax psql client microVM on the same
+ * isolated virtax Network — zero veth simulation, zero proxy in the TCP data path,
+ * and zero TCP reconnect across client.machine.hibernate() -> client.machine.wake().
+ */
+export async function runLiveEbpfHibernateGateProof(params: {
+  client: Client;
+  store: StateStore;
+  ebpfProbeUrl?: string;
+  keepaliveSleepSec?: number;
+}): Promise<LiveEbpfHibernateGateProofResult> {
+  const { client, store } = params;
+  const ebpfProbeUrl = (params.ebpfProbeUrl ?? process.env.VXPG_TAP_PROBE_URL ?? "http://127.0.0.1:9464")
+    .trim()
+    .replace(/\/+$/, "");
+  const keepaliveSleepSec = params.keepaliveSleepSec ?? 5.0;
+  const stamp = Date.now().toString(36).slice(-5);
+  const branchName = `ebpf-hib-${stamp}`;
+
+  const tpl = store.getTemplate();
+  if (!tpl) {
+    throw new Error("Warm template not initialized. Run `vxpg init` first.");
+  }
+
+  console.log(
+    `[prove-hibernate-gate] Booting real virtax PG17 branch "${branchName}" + peer psql client VM on isolated virtax Network...`,
+  );
+
+  const pgBr = await createBranchFromTemplate(client, store, branchName, {
+    autoHibernateSec: 0,
+    isolateNetwork: true,
+    allowEgress: false,
+  });
+  const pgIp = await getMachinePrimaryIp(client, pgBr.machineId as MachineId);
+  if (!pgIp) {
+    throw new Error(`Could not resolve primary guest IP for ${pgBr.machineId}`);
+  }
+  await pushHostWhoIsAttribute(
+    { ip: pgIp, machineId: pgBr.machineId, machineName: `vxpg-${branchName}` },
+    pgBr.workerNode,
+  );
+
+  const cliDisk = await withTransientRetry(() =>
+    client.disk.copy(tpl.baseDiskId as DiskId, { name: `vxpg-hibcli-${stamp}` }, { wait: true }),
+  );
+  const cliFromImg = await withTransientRetry(() => client.image.oci(cliDisk.id));
+
+  const cliEntryScript = `set -eu
+export PATH="/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+for i in $(seq 1 50); do
+  if pg_isready -h "$VXPG_PG_IP" -p 5432 -U postgres >/dev/null 2>&1; then break; fi
+  sleep 0.2
+done
+mkfifo /tmp/qin
+exec 3<>/tmp/qin
+PGPASSWORD="$VXPG_PG_PASSWORD" psql "host=$VXPG_PG_IP port=5432 user=postgres dbname=postgres keepalives=1 keepalives_idle=1 keepalives_interval=1 keepalives_count=3 sslmode=disable" -X -q -t -A <&3 >/tmp/psql.log 2>/tmp/psql.err &
+echo $! > /tmp/psql.pid
+sleep 600`;
+
+  const cliArr = await client.machine.create(
+    {
+      name: `vxpg-hibcli-${stamp}`,
+      from: cliFromImg,
+      ...(pgBr.workerNode ? { on: pgBr.workerNode as any } : {}),
+      cpus: 1,
+      memory: MiB(256),
+      command: ["/bin/sh", "-c", cliEntryScript],
+      args: [],
+      devices: [
+        client.machine.device.net({
+          name: "eth0",
+          network: pgBr.networkId as NetworkId,
+          egress: false,
+        }),
+      ],
+      env: {
+        VXPG_PG_IP: pgIp,
+        VXPG_PG_PASSWORD: pgBr.password,
+      },
+      tags: ["vxpg", "ebpf-hibernate-client"],
+    },
+    { wait: true },
+  );
+  const cliVm = extractArrived(cliArr) as OciMachine;
+  const cliIp = (await getMachinePrimaryIp(client, cliVm.id)) ?? "";
+
+  const proxy = await startProxy({
+    client,
+    store,
+    pgPort: 0,
+    uiPort: 0,
+    reaperIntervalMs: 60_000,
+    ebpfProbeUrl,
+  });
+
+  const readFileInCli = async (path: string, timeoutMs = 15_000): Promise<string> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const res = await client.machine.exec(
+          cliVm.id,
+          ["sh", "-c", `if [ -s "${path}" ]; then cat "${path}"; fi`],
+          { timeout: 10 },
+        );
+        const out = new TextDecoder().decode(res.output).trim();
+        if (out) return out;
+      } catch {
+        // retry
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return "";
+  };
+
+  try {
+    // Allow SSE subscriber + psql startup to settle.
+    await new Promise((r) => setTimeout(r, 1200));
+
+    // Step 1: Execute query over direct libpq TCP connection BEFORE hibernation.
+    await client.machine.exec(
+      cliVm.id,
+      [
+        "sh",
+        "-c",
+        `for i in $(seq 1 30); do [ -p /tmp/qin ] && break; sleep 0.2; done; printf "SELECT inet_client_port()::text || '|BEFORE_HIBERNATE' \\\\g /tmp/step1.out\\n" > /tmp/qin`,
+      ],
+      { timeout: 15 },
+    );
+    const step1 = await readFileInCli("/tmp/step1.out", 15_000);
+    if (!step1.includes("|BEFORE_HIBERNATE")) {
+      const errLog = await readFileInCli("/tmp/psql.err", 1000);
+      throw new Error(`Exp O live psql pre-hibernate query failed: step1="${step1}" err="${errLog}"`);
+    }
+    const clientPortBefore = Number(step1.split("|")[0]);
+    // Give eBPF passive tracker a brief beat so server ACK updates hibernated_conns cleanly.
+    await new Promise((r) => setTimeout(r, 300));
+
+    const beforeStats = await getHostHibernateGateStatus(pgBr.workerNode);
+    const kaBefore = beforeStats.kernelKeepalivesAnswered ?? 0;
+    const wakePktsBefore = beforeStats.wakePacketsSeen ?? 0;
+    const wakeEvsBefore = beforeStats.wakeEventsTotal ?? 0;
+
+    // Step 2: REAL client.machine.hibernate() via hibernateBranch() (arms eBPF hibernated_servers!).
+    const hibRes = await hibernateBranch(client, store, branchName);
+    const phaseRightAfterHib = (await client.machine.get(pgBr.machineId as MachineId)).phase;
+    if (phaseRightAfterHib !== "hibernated") {
+      throw new Error(`Expected ${pgBr.machineId} phase="hibernated", got "${phaseRightAfterHib}"`);
+    }
+    console.log(
+      `  [Exp O] Real virtax PG17 VM ${pgBr.machineId} (${pgIp}) HIBERNATED in ${hibRes.durationMs}ms; keeping psql TCP port ${clientPortBefore} alive for ${keepaliveSleepSec}s via eBPF TCX keepalive offload...`,
+    );
+
+    // Step 3: Sleep > TCP_KEEPIDLE(1s) + 3*TCP_KEEPINTVL(1s) = 4s while PG VM stays hibernated at 0 RAM/CPU!
+    await new Promise((r) => setTimeout(r, Math.round(keepaliveSleepSec * 1000)));
+    const vmPhaseDuringKeepalives = (await client.machine.get(pgBr.machineId as MachineId)).phase;
+    const midStats = await getHostHibernateGateStatus(pgBr.workerNode);
+    const kernelKeepalivesAnswered = Math.max(0, (midStats.kernelKeepalivesAnswered ?? 0) - kaBefore);
+
+    console.log(
+      `  [Exp O] After ${keepaliveSleepSec}s: vmPhase=${vmPhaseDuringKeepalives}, kernelKeepalivesAnswered=${kernelKeepalivesAnswered}, wakeEvents=${(midStats.wakeEventsTotal ?? 0) - wakeEvsBefore}`,
+    );
+
+    // Step 4: Send real SQL query over the EXACT SAME TCP SOCKET (zero reconnect, zero proxy in data path!).
+    // Kernel eBPF emits BPF_MAP_TYPE_RINGBUF wake event -> proxy SSE subscriber calls wakeBranch() ->
+    // TCP retransmit delivers query directly to the woken PG17 VM!
+    const beforeProxyWakes = proxy.getMetrics().totalEbpfRingbufWakes;
+    const tWake0 = performance.now();
+    await client.machine.exec(
+      cliVm.id,
+      [
+        "sh",
+        "-c",
+        `printf "SELECT inet_client_port()::text || '|WOKE_VIA_EBPF_RINGBUF' \\\\g /tmp/step2.out\\n" > /tmp/qin`,
+      ],
+      { timeout: 10 },
+    );
+
+    // Poll ringbuf detection latency concurrently with waiting for /tmp/step2.out.
+    let ringbufWakeDetectMs = -1;
+    const ringPoll = (async () => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        try {
+          const st = await getHostHibernateGateStatus(pgBr.workerNode);
+          if ((st.wakeEventsTotal ?? 0) > wakeEvsBefore) {
+            ringbufWakeDetectMs = round(performance.now() - tWake0, 2);
+            return;
+          }
+        } catch {
+          // retry
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    })();
+
+    const step2 = await readFileInCli("/tmp/step2.out", 25_000);
+    const endToEndWakeQueryMs = round(performance.now() - tWake0, 2);
+    await ringPoll;
+
+    const afterStats = await getHostHibernateGateStatus(pgBr.workerNode);
+    const vmPhaseAfterWake = (await client.machine.get(pgBr.machineId as MachineId)).phase;
+    const wakePacketsSeen = Math.max(0, (afterStats.wakePacketsSeen ?? 0) - wakePktsBefore);
+    const wakeEventsTotal = Math.max(0, (afterStats.wakeEventsTotal ?? 0) - wakeEvsBefore);
+    const proxyRingbufWakes = Math.max(0, proxy.getMetrics().totalEbpfRingbufWakes - beforeProxyWakes);
+    const clientPortAfter = step2.includes("|") ? Number(step2.split("|")[0]) : 0;
+    const sameClientPort = clientPortBefore > 0 && clientPortAfter === clientPortBefore;
+    const queryDeliveredOnRetransmitAfterWake = step2.includes("|WOKE_VIA_EBPF_RINGBUF");
+
+    if (!queryDeliveredOnRetransmitAfterWake) {
+      const errLog = await readFileInCli("/tmp/psql.err", 1000);
+      console.warn(`  [Exp O warn] step2="${step2}" psql.err="${errLog}" afterStats=${JSON.stringify(afterStats)}`);
+    }
+
+    const allPassed =
+      vmPhaseDuringKeepalives === "hibernated" &&
+      vmPhaseAfterWake === "running" &&
+      kernelKeepalivesAnswered >= 3 &&
+      wakeEventsTotal >= 1 &&
+      proxyRingbufWakes >= 1 &&
+      sameClientPort &&
+      queryDeliveredOnRetransmitAfterWake;
+
+    console.log(
+      `  -> Exp O (Live Real-VM eBPF Hibernate Gate): allPassed=${allPassed} | pgVm=${pgBr.machineId} (${vmPhaseDuringKeepalives}->${vmPhaseAfterWake}) | port=${clientPortBefore}->${clientPortAfter} (same=${sameClientPort}) | kernelKeepalives=${kernelKeepalivesAnswered} | wakeEvents=${wakeEventsTotal} (proxyWakes=${proxyRingbufWakes}, detect=${ringbufWakeDetectMs}ms, queryAfterWake=${endToEndWakeQueryMs}ms) | resp="${step2}"`,
+    );
+
+    return {
+      allPassed,
+      realVirtaxVm: true,
+      branchName,
+      pgMachineId: pgBr.machineId,
+      clientMachineId: cliVm.id,
+      serverIp: pgIp,
+      clientIp: cliIp,
+      serverPort: 5432,
+      clientPortBefore,
+      clientPortAfter,
+      sameClientPort,
+      hibernateMs: hibRes.durationMs,
+      keepaliveSleepSec,
+      vmPhaseDuringKeepalives,
+      vmPhaseAfterWake,
+      kernelKeepalivesAnswered,
+      wakePacketsSeen,
+      wakeEventsTotal,
+      proxyRingbufWakes,
+      ringbufWakeDetectMs: ringbufWakeDetectMs >= 0 ? ringbufWakeDetectMs : endToEndWakeQueryMs,
+      endToEndWakeQueryMs,
+      queryDeliveredOnRetransmitAfterWake,
+      responseAfterWake: step2,
+    };
+  } finally {
+    await proxy.close().catch(() => undefined);
+    await removeMachineQuiet(client, cliVm.id);
+    await destroyBranch(client, store, branchName).catch(() => undefined);
   }
 }

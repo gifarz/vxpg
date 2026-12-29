@@ -98,6 +98,7 @@ Usage:
   vxpg bench [--runs 3] [--out bench-results.json]
   vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--skip-cow-extension] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.21.json]
   vxpg prove-density50 [--count 50] [--memory 512] [--rows 200000] [--shared-buffers 128MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--out docs/proof-density50.json]
+  vxpg prove-hibernate-gate [--probe-url http://127.0.0.1:9464] [--sleep-sec 5] [--out docs/proof-ebpf-hibernate-gate.json]
   vxpg demo [--keep] [--local]
 `);
 }
@@ -562,6 +563,40 @@ async function main(): Promise<void> {
         writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", "utf8");
         console.log(`Saved high-density branch proof JSON to ${out}`);
         if (!density.allPassed) process.exitCode = 1;
+        break;
+      }
+
+      case "prove-hibernate-gate": {
+        const compiled = new URL("../dist-bench/bench/prove-v7.js", import.meta.url).href;
+        const mod = (await import(compiled).catch(() => import(new URL("../bench/prove-v7.ts", import.meta.url).href))) as {
+          runLiveEbpfHibernateGateProof: (p: {
+            client: typeof client;
+            store: StateStore;
+            ebpfProbeUrl?: string;
+            keepaliveSleepSec?: number;
+          }) => Promise<{ allPassed: boolean } & Record<string, unknown>>;
+        };
+        const out = typeof flags.out === "string" ? flags.out : "docs/proof-ebpf-hibernate-gate.json";
+        const ver = await client.cluster.version();
+        const provenance = await collectProvenance(client);
+        const res = await mod.runLiveEbpfHibernateGateProof({
+          client,
+          store,
+          ebpfProbeUrl: typeof flags["probe-url"] === "string" ? flags["probe-url"] : undefined,
+          keepaliveSleepSec: flags["sleep-sec"] ? Number(flags["sleep-sec"]) : 5,
+        });
+        const payload = {
+          timestamp: new Date().toISOString(),
+          commit: provenance.commit,
+          serviceImagesTag: provenance.serviceImagesTag,
+          environment: provenance.environment,
+          clusterBuild: ver.build,
+          clusterRules: ver.rules,
+          ...res,
+        };
+        writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", "utf8");
+        console.log(`Saved live real-VM eBPF hibernate gate proof JSON to ${out}`);
+        if (!res.allPassed) process.exitCode = 1;
         break;
       }
 

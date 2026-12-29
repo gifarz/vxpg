@@ -156,6 +156,19 @@ struct hib_conn_val_t {
 	__u64 wake_packets_seen;
 };
 
+/* 12 bytes (4-byte aligned): hibernated VM server key (IPv4 + optional MAC + port). */
+struct hib_server_key_t {
+	__u32 server_ip;    /* network byte order */
+	__u8 server_mac[6]; /* target VM MAC (00:00:00:00:00:00 = wildcard MAC) */
+	__u16 server_port;  /* network byte order (e.g. htons(5432)) */
+};
+
+/* 8 bytes: hibernated server state. */
+struct hib_server_val_t {
+	__u32 active;      /* 1 = VM hibernated; answer keepalives + emit ringbuf wake */
+	__u32 branch_hash; /* opaque branch identifier */
+};
+
 /* 32 bytes (8-byte aligned): BPF_MAP_TYPE_RINGBUF notification to wake hibernated VM. */
 struct hib_wake_event_t {
 	__u64 ktime_ns;
@@ -179,6 +192,13 @@ struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 1024);
 	__type(key, __u32);
+	__type(value, __u64);
+} tap_mac SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1024);
+	__type(key, __u32);
 	__type(value, struct tap_policy_t);
 } tap_policy SEC(".maps");
 
@@ -195,6 +215,13 @@ struct {
 	__type(key, struct hib_conn_key_t);
 	__type(value, struct hib_conn_val_t);
 } hibernated_conns SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 1024);
+	__type(key, struct hib_server_key_t);
+	__type(value, struct hib_server_val_t);
+} hibernated_servers SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -259,6 +286,168 @@ csum_fold_32(__u32 csum)
 	return (__sum16)~csum;
 }
 
+static __always_inline struct hib_server_val_t *
+vxpg_hib_lookup_server(__be32 server_ip, const __u8 *server_mac, __be16 server_port)
+{
+	struct hib_server_key_t sk = {};
+	sk.server_ip = server_ip;
+	sk.server_port = server_port;
+	__builtin_memcpy(sk.server_mac, server_mac, ETH_ALEN);
+	struct hib_server_val_t *hs = bpf_map_lookup_elem(&hibernated_servers, &sk);
+	if (hs)
+		return hs;
+	__builtin_memset(sk.server_mac, 0, ETH_ALEN);
+	return bpf_map_lookup_elem(&hibernated_servers, &sk);
+}
+
+static __always_inline int
+vxpg_hib_intercept_ingress(struct __sk_buff *skb,
+			   const struct hib_conn_key_t *ckey,
+			   struct hib_conn_val_t *val,
+			   __u32 branch_hash)
+{
+	if (bpf_skb_pull_data(skb, sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct tcphdr)) < 0)
+		return TCX_NEXT;
+
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end)
+		return TCX_NEXT;
+	struct iphdr *ip = (void *)(eth + 1);
+	if ((void *)(ip + 1) > data_end || ip->ihl != 5)
+		return TCX_NEXT;
+	struct tcphdr *tcp = (void *)(ip + 1);
+	if ((void *)(tcp + 1) > data_end)
+		return TCX_NEXT;
+
+	if (tcp->rst || tcp->syn)
+		return TCX_NEXT;
+
+	__u32 tcp_hdr_len = (__u32)tcp->doff * 4;
+	if (tcp_hdr_len < 20 || tcp_hdr_len > 60)
+		return TCX_NEXT;
+
+	__u32 ip_tot_len = (__u32)bpf_ntohs(ip->tot_len);
+	__u32 hdrs_len = 20 + tcp_hdr_len;
+	__u32 payload_len = (ip_tot_len > hdrs_len) ? (ip_tot_len - hdrs_len) : 0;
+	__u32 pkt_seq = bpf_ntohl(tcp->seq);
+
+	/*
+	 * RFC 1122 TCP keepalive probe (1-byte garbage at rcv_nxt - 1, or 0-byte at rcv_nxt - 1 / rcv_nxt).
+	 */
+	int is_keepalive = (tcp->ack && !tcp->fin && payload_len <= 1 &&
+			    (pkt_seq == (val->rcv_nxt - 1U) || (payload_len == 0 && pkt_seq == val->rcv_nxt)));
+	if (is_keepalive) {
+		__u32 ack_seq_ho = val->rcv_nxt;
+		__u32 snd_seq_ho = val->snd_nxt;
+		__u16 rcv_wnd_ho = val->rcv_wnd ? val->rcv_wnd : 65535;
+
+		/* Resize packet to exact 14 + 20 + 20 = 54-byte bare TCP ACK frame. */
+		if (skb->len != 54) {
+			if (bpf_skb_change_tail(skb, 54, 0) < 0)
+				return TCX_DROP;
+		}
+		if (bpf_skb_pull_data(skb, 54) < 0)
+			return TCX_DROP;
+
+		data = (void *)(long)skb->data;
+		data_end = (void *)(long)skb->data_end;
+		if ((__u8 *)data + 54 > (__u8 *)data_end)
+			return TCX_DROP;
+
+		eth = data;
+		ip = (void *)(eth + 1);
+		tcp = (void *)(ip + 1);
+
+		/* Swap L2 MAC addresses. */
+		__u8 tmp_mac[ETH_ALEN];
+		__builtin_memcpy(tmp_mac, eth->h_source, ETH_ALEN);
+		__builtin_memcpy(eth->h_source, eth->h_dest, ETH_ALEN);
+		__builtin_memcpy(eth->h_dest, tmp_mac, ETH_ALEN);
+
+		/* Swap IPv4 src/dst and rebuild 20-byte IP header + RFC 793 checksum. */
+		__be32 orig_saddr = ip->saddr;
+		__be32 orig_daddr = ip->daddr;
+		ip->ihl = 5;
+		ip->tot_len = bpf_htons(40);
+		ip->frag_off = bpf_htons(0x4000); /* DF */
+		ip->ttl = 64;
+		ip->saddr = orig_daddr;
+		ip->daddr = orig_saddr;
+		ip->check = 0;
+		__s64 ip_csum = bpf_csum_diff(0, 0, (__be32 *)ip, 20, 0);
+		if (ip_csum < 0)
+			return TCX_DROP;
+		ip->check = csum_fold_32((__u32)ip_csum);
+
+		/* Swap TCP ports, set server seq/ack/window, rebuild 20-byte TCP header + checksum. */
+		__be16 orig_sport = tcp->source;
+		__be16 orig_dport = tcp->dest;
+		tcp->source = orig_dport;
+		tcp->dest = orig_sport;
+		tcp->seq = bpf_htonl(snd_seq_ho);
+		tcp->ack_seq = bpf_htonl(ack_seq_ho);
+		tcp->doff = 5;
+		tcp->res1 = 0;
+		tcp->cwr = 0;
+		tcp->ece = 0;
+		tcp->urg = 0;
+		tcp->ack = 1;
+		tcp->psh = 0;
+		tcp->rst = 0;
+		tcp->syn = 0;
+		tcp->fin = 0;
+		tcp->window = bpf_htons(rcv_wnd_ho);
+		tcp->urg_ptr = 0;
+		tcp->check = 0;
+
+		struct {
+			__be32 saddr;
+			__be32 daddr;
+			__u8 zero;
+			__u8 proto;
+			__be16 tcp_len;
+		} pseudo = {
+			.saddr = ip->saddr,
+			.daddr = ip->daddr,
+			.zero = 0,
+			.proto = IPPROTO_TCP,
+			.tcp_len = bpf_htons(20),
+		};
+		__s64 tcp_csum = bpf_csum_diff(0, 0, (__be32 *)&pseudo, sizeof(pseudo), 0);
+		if (tcp_csum < 0)
+			return TCX_DROP;
+		tcp_csum = bpf_csum_diff(0, 0, (__be32 *)tcp, 20, (__u32)tcp_csum);
+		if (tcp_csum < 0)
+			return TCX_DROP;
+		tcp->check = csum_fold_32((__u32)tcp_csum);
+
+		__sync_fetch_and_add(&val->keepalives_answered, 1);
+		return bpf_redirect(skb->ifindex, 0);
+	}
+
+	/* Real SQL payload packet (or FIN) on a hibernated connection: signal userspace wake via ringbuf! */
+	__sync_fetch_and_add(&val->wake_packets_seen, 1);
+	if (!val->wake_notified) {
+		struct hib_wake_event_t *ev = bpf_ringbuf_reserve(&hib_wake_events, sizeof(*ev), 0);
+		if (ev) {
+			ev->ktime_ns = bpf_ktime_get_ns();
+			ev->client_ip = ckey->client_ip;
+			ev->server_ip = ckey->server_ip;
+			ev->client_port = ckey->client_port;
+			ev->server_port = ckey->server_port;
+			ev->payload_len = payload_len;
+			ev->branch_hash = branch_hash ? branch_hash : val->branch_hash;
+			ev->ifindex = skb->ifindex;
+			bpf_ringbuf_submit(ev, 0);
+			val->wake_notified = 1;
+		}
+	}
+	return TCX_DROP;
+}
+
 static __always_inline int
 account_tap_packet(struct __sk_buff *skb, int is_egress)
 {
@@ -276,6 +465,17 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 	struct ethhdr *eth = data;
 	if ((void *)(eth + 1) > data_end)
 		return enforce ? drop_with_reason(st, pkt_len, 2) : TCX_NEXT;
+
+	__u8 eth_src_mac[ETH_ALEN];
+	__u8 eth_dst_mac[ETH_ALEN];
+	__builtin_memcpy(eth_src_mac, eth->h_source, ETH_ALEN);
+	__builtin_memcpy(eth_dst_mac, eth->h_dest, ETH_ALEN);
+	if (!is_egress) {
+		__u64 mac64 = 0;
+		__builtin_memcpy(&mac64, eth_src_mac, ETH_ALEN);
+		if (mac64 != 0)
+			bpf_map_update_elem(&tap_mac, &key, &mac64, BPF_ANY);
+	}
 
 	__u16 h_proto = bpf_ntohs(eth->h_proto);
 	void *nh = (void *)(eth + 1);
@@ -297,6 +497,8 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 	int is_ipv6 = 0;
 	__u32 ipv4_saddr_be = 0;
 	__u32 ipv4_daddr_be = 0;
+	__u32 ipv4_tot_len = 0;
+	__u32 ipv4_ihl = 0;
 	__u32 ipv6_saddr[4] = {};
 	__u32 ipv6_daddr[4] = {};
 
@@ -307,6 +509,7 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 
 		ipv4_saddr_be = ip->saddr;
 		ipv4_daddr_be = ip->daddr;
+		ipv4_tot_len = (__u32)bpf_ntohs(ip->tot_len);
 
 		/* Anti-spoofing check against WhoIs-verified guest IPv4 before anything else. */
 		if (enforce && pol->expected_guest_ipv4 != 0 && ipv4_saddr_be != pol->expected_guest_ipv4)
@@ -326,6 +529,7 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 			return enforce ? drop_with_reason(st, pkt_len, 1) : TCX_NEXT;
 
 		__u32 ihl = (__u32)ip->ihl * 4;
+		ipv4_ihl = ihl;
 		if (ihl < sizeof(struct iphdr) || ihl > 60)
 			return enforce ? drop_with_reason(st, pkt_len, 2) : TCX_NEXT;
 		if ((void *)ip + ihl + sizeof(struct tcphdr) > data_end)
@@ -385,6 +589,118 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 	__u16 dport = bpf_ntohs(tcp->dest);
 	int is_rst = tcp->rst ? 1 : 0;
 	__u64 now_ns = bpf_ktime_get_ns();
+
+	/*
+	 * Live hibernated-VM TCP keepalive offload + passive sequence tracking on virtax TAPs:
+	 *   - While target PG VM is awake, passively track exact (snd_nxt, rcv_nxt, rcv_wnd)
+	 *     for every client VM <-> PG server :5432 connection scoped per client TAP ifindex.
+	 *   - Once hibernateBranch() arms hibernated_servers[(server_ip, server_mac, 5432)],
+	 *     answer RFC 1122 TCP keepalive probes in-kernel via bpf_redirect() and emit
+	 *     BPF_MAP_TYPE_RINGBUF wake events on the first SQL payload packet or new SYN.
+	 */
+	if (!is_ipv6 && ipv4_ihl == 20 && (dport == VXPG_PG_PORT || sport == VXPG_PG_PORT)) {
+		__u32 tcp_hdr_len = (__u32)tcp->doff * 4;
+		if (tcp_hdr_len >= 20 && tcp_hdr_len <= 60) {
+			__u32 hdrs_len = 20 + tcp_hdr_len;
+			__u32 payload_len = (ipv4_tot_len > hdrs_len) ? (ipv4_tot_len - hdrs_len) : 0;
+			__u32 pkt_seq = bpf_ntohl(tcp->seq);
+			__u32 pkt_ack = bpf_ntohl(tcp->ack_seq);
+			__u16 pkt_wnd = bpf_ntohs(tcp->window);
+
+			if (!is_egress && dport == VXPG_PG_PORT) {
+				struct hib_conn_key_t hkey = {};
+				hkey.client_ip = ipv4_saddr_be;
+				hkey.server_ip = ipv4_daddr_be;
+				hkey.client_port = tcp->source;
+				hkey.server_port = tcp->dest;
+				hkey.pad = key;
+
+				struct hib_server_val_t *hs = vxpg_hib_lookup_server(ipv4_daddr_be, eth_dst_mac, tcp->dest);
+				if (hs && hs->active) {
+					struct hib_conn_val_t *hval = bpf_map_lookup_elem(&hibernated_conns, &hkey);
+					if (hval) {
+						return vxpg_hib_intercept_ingress(skb, &hkey, hval, hs->branch_hash);
+					}
+					if (tcp->syn && !tcp->ack) {
+						struct hib_conn_val_t init = {};
+						init.rcv_nxt = pkt_seq + 1U;
+						init.rcv_wnd = pkt_wnd ? pkt_wnd : 65535;
+						init.active = 1;
+						init.wake_notified = 1;
+						init.branch_hash = hs->branch_hash;
+						init.wake_packets_seen = 1;
+						bpf_map_update_elem(&hibernated_conns, &hkey, &init, BPF_ANY);
+						struct hib_wake_event_t *ev = bpf_ringbuf_reserve(&hib_wake_events, sizeof(*ev), 0);
+						if (ev) {
+							ev->ktime_ns = now_ns;
+							ev->client_ip = hkey.client_ip;
+							ev->server_ip = hkey.server_ip;
+							ev->client_port = hkey.client_port;
+							ev->server_port = hkey.server_port;
+							ev->payload_len = 0;
+							ev->branch_hash = hs->branch_hash;
+							ev->ifindex = key;
+							bpf_ringbuf_submit(ev, 0);
+						}
+						return TCX_DROP;
+					}
+				} else {
+					if (is_rst) {
+						bpf_map_delete_elem(&hibernated_conns, &hkey);
+					} else {
+						struct hib_conn_val_t *hval = bpf_map_lookup_elem(&hibernated_conns, &hkey);
+						if (!hval) {
+							struct hib_conn_val_t init = {};
+							init.rcv_nxt = pkt_seq + payload_len + (tcp->syn ? 1U : 0U);
+							if (tcp->ack)
+								init.snd_nxt = pkt_ack;
+							init.rcv_wnd = pkt_wnd ? pkt_wnd : 65535;
+							init.active = 1;
+							bpf_map_update_elem(&hibernated_conns, &hkey, &init, BPF_NOEXIST);
+						} else {
+							if (payload_len > 0 || tcp->syn || hval->rcv_nxt == 0)
+								hval->rcv_nxt = pkt_seq + payload_len + (tcp->syn ? 1U : 0U);
+							if (tcp->ack && hval->snd_nxt == 0)
+								hval->snd_nxt = pkt_ack;
+							hval->wake_notified = 0;
+						}
+					}
+				}
+			} else if (is_egress && sport == VXPG_PG_PORT) {
+				struct hib_server_val_t *hs = vxpg_hib_lookup_server(ipv4_saddr_be, eth_src_mac, tcp->source);
+				if (!hs || !hs->active) {
+					struct hib_conn_key_t hkey = {};
+					hkey.client_ip = ipv4_daddr_be;
+					hkey.server_ip = ipv4_saddr_be;
+					hkey.client_port = tcp->dest;
+					hkey.server_port = tcp->source;
+					hkey.pad = key;
+
+					if (is_rst) {
+						bpf_map_delete_elem(&hibernated_conns, &hkey);
+					} else {
+						struct hib_conn_val_t *hval = bpf_map_lookup_elem(&hibernated_conns, &hkey);
+						if (!hval) {
+							struct hib_conn_val_t init = {};
+							init.snd_nxt = pkt_seq + payload_len + (tcp->syn ? 1U : 0U);
+							if (tcp->ack)
+								init.rcv_nxt = pkt_ack;
+							init.rcv_wnd = pkt_wnd ? pkt_wnd : 65535;
+							init.active = 1;
+							bpf_map_update_elem(&hibernated_conns, &hkey, &init, BPF_NOEXIST);
+						} else {
+							hval->snd_nxt = pkt_seq + payload_len + (tcp->syn ? 1U : 0U);
+							if (tcp->ack)
+								hval->rcv_nxt = pkt_ack;
+							if (pkt_wnd)
+								hval->rcv_wnd = pkt_wnd;
+							hval->wake_notified = 0;
+						}
+					}
+				}
+			}
+		}
+	}
 
 	/*
 	 * Stateful inbound PostgreSQL conntrack population on TCX egress (host -> VM).
@@ -538,130 +854,7 @@ int vxpg_tcx_hibernate_gate(struct __sk_buff *skb)
 	if (!val || !val->active)
 		return TCX_NEXT;
 
-	if (tcp->rst || tcp->syn)
-		return TCX_NEXT;
-
-	__u32 tcp_hdr_len = (__u32)tcp->doff * 4;
-	if (tcp_hdr_len < 20 || tcp_hdr_len > 60)
-		return TCX_NEXT;
-
-	__u32 ip_tot_len = (__u32)bpf_ntohs(ip->tot_len);
-	__u32 hdrs_len = 20 + tcp_hdr_len;
-	__u32 payload_len = (ip_tot_len > hdrs_len) ? (ip_tot_len - hdrs_len) : 0;
-	__u32 pkt_seq = bpf_ntohl(tcp->seq);
-
-	/*
-	 * RFC 1122 TCP keepalive probe (1-byte garbage at rcv_nxt - 1, or 0-byte at rcv_nxt - 1 / rcv_nxt).
-	 */
-	int is_keepalive = (tcp->ack && !tcp->fin && payload_len <= 1 &&
-			    (pkt_seq == (val->rcv_nxt - 1U) || (payload_len == 0 && pkt_seq == val->rcv_nxt)));
-	if (is_keepalive) {
-		__u32 ack_seq_ho = val->rcv_nxt;
-		__u32 snd_seq_ho = val->snd_nxt;
-		__u16 rcv_wnd_ho = val->rcv_wnd ? val->rcv_wnd : 65535;
-
-		/* Resize packet to exact 14 + 20 + 20 = 54-byte bare TCP ACK frame. */
-		if (skb->len != 54) {
-			if (bpf_skb_change_tail(skb, 54, 0) < 0)
-				return TCX_DROP;
-		}
-		if (bpf_skb_pull_data(skb, 54) < 0)
-			return TCX_DROP;
-
-		data = (void *)(long)skb->data;
-		data_end = (void *)(long)skb->data_end;
-		if ((__u8 *)data + 54 > (__u8 *)data_end)
-			return TCX_DROP;
-
-		eth = data;
-		ip = (void *)(eth + 1);
-		tcp = (void *)(ip + 1);
-
-		/* Swap L2 MAC addresses. */
-		__u8 tmp_mac[ETH_ALEN];
-		__builtin_memcpy(tmp_mac, eth->h_source, ETH_ALEN);
-		__builtin_memcpy(eth->h_source, eth->h_dest, ETH_ALEN);
-		__builtin_memcpy(eth->h_dest, tmp_mac, ETH_ALEN);
-
-		/* Swap IPv4 src/dst and rebuild 20-byte IP header + RFC 793 checksum. */
-		__be32 orig_saddr = ip->saddr;
-		__be32 orig_daddr = ip->daddr;
-		ip->ihl = 5;
-		ip->tot_len = bpf_htons(40);
-		ip->frag_off = bpf_htons(0x4000); /* DF */
-		ip->ttl = 64;
-		ip->saddr = orig_daddr;
-		ip->daddr = orig_saddr;
-		ip->check = 0;
-		__s64 ip_csum = bpf_csum_diff(0, 0, (__be32 *)ip, 20, 0);
-		if (ip_csum < 0)
-			return TCX_DROP;
-		ip->check = csum_fold_32((__u32)ip_csum);
-
-		/* Swap TCP ports, set server seq/ack/window, rebuild 20-byte TCP header + checksum. */
-		__be16 orig_sport = tcp->source;
-		__be16 orig_dport = tcp->dest;
-		tcp->source = orig_dport;
-		tcp->dest = orig_sport;
-		tcp->seq = bpf_htonl(snd_seq_ho);
-		tcp->ack_seq = bpf_htonl(ack_seq_ho);
-		tcp->doff = 5;
-		tcp->res1 = 0;
-		tcp->cwr = 0;
-		tcp->ece = 0;
-		tcp->urg = 0;
-		tcp->ack = 1;
-		tcp->psh = 0;
-		tcp->rst = 0;
-		tcp->syn = 0;
-		tcp->fin = 0;
-		tcp->window = bpf_htons(rcv_wnd_ho);
-		tcp->urg_ptr = 0;
-		tcp->check = 0;
-
-		struct {
-			__be32 saddr;
-			__be32 daddr;
-			__u8 zero;
-			__u8 proto;
-			__be16 tcp_len;
-		} pseudo = {
-			.saddr = ip->saddr,
-			.daddr = ip->daddr,
-			.zero = 0,
-			.proto = IPPROTO_TCP,
-			.tcp_len = bpf_htons(20),
-		};
-		__s64 tcp_csum = bpf_csum_diff(0, 0, (__be32 *)&pseudo, sizeof(pseudo), 0);
-		if (tcp_csum < 0)
-			return TCX_DROP;
-		tcp_csum = bpf_csum_diff(0, 0, (__be32 *)tcp, 20, (__u32)tcp_csum);
-		if (tcp_csum < 0)
-			return TCX_DROP;
-		tcp->check = csum_fold_32((__u32)tcp_csum);
-
-		__sync_fetch_and_add(&val->keepalives_answered, 1);
-		return bpf_redirect(skb->ifindex, 0);
-	}
-
-	/* Real SQL payload packet (or FIN) on a hibernated connection: signal userspace wake via ringbuf! */
-	__sync_fetch_and_add(&val->wake_packets_seen, 1);
-	if (!val->wake_notified) {
-		struct hib_wake_event_t *ev = bpf_ringbuf_reserve(&hib_wake_events, sizeof(*ev), 0);
-		if (ev) {
-			ev->ktime_ns = bpf_ktime_get_ns();
-			ev->client_ip = ckey.client_ip;
-			ev->server_ip = ckey.server_ip;
-			ev->client_port = ckey.client_port;
-			ev->server_port = ckey.server_port;
-			ev->payload_len = payload_len;
-			ev->branch_hash = val->branch_hash;
-			ev->ifindex = skb->ifindex;
-			bpf_ringbuf_submit(ev, 0);
-			val->wake_notified = 1;
-		}
-	}
-	return TCX_DROP;
+	return vxpg_hib_intercept_ingress(skb, &ckey, val, val->branch_hash);
 }
 
 char LICENSE[] SEC("license") = "Dual MIT/GPL";

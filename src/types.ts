@@ -51,6 +51,7 @@ export interface BranchRecord {
   createdAt: string;
   lastPhase: BranchPhase;
   lastActivityAt: string;
+  lastGuestIp?: string;
   lastLsn?: string;
   bootMs?: number;
   captureMs?: number;

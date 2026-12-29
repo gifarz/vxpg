@@ -74,6 +74,19 @@ type HibConnVal struct {
 	WakePacketsSeen    uint64
 }
 
+// HibServerKey matches struct hib_server_key_t in vxpg_tap.bpf.c (12 bytes).
+type HibServerKey struct {
+	ServerIP   uint32
+	ServerMAC  [6]byte
+	ServerPort uint16
+}
+
+// HibServerVal matches struct hib_server_val_t in vxpg_tap.bpf.c (8 bytes).
+type HibServerVal struct {
+	Active     uint32
+	BranchHash uint32
+}
+
 // HibWakeEvent matches struct hib_wake_event_t in vxpg_tap.bpf.c (32 bytes).
 type HibWakeEvent struct {
 	KtimeNs    uint64
@@ -89,6 +102,7 @@ type HibWakeEvent struct {
 type HibWakeEventRecord struct {
 	At         string `json:"at"`
 	KtimeNs    uint64 `json:"ktimeNs"`
+	Branch     string `json:"branch,omitempty"`
 	ClientIP   string `json:"clientIp"`
 	ServerIP   string `json:"serverIp"`
 	ClientPort uint16 `json:"clientPort"`
@@ -254,6 +268,29 @@ func Htons16(port uint16) uint16 {
 	var b [2]byte
 	binary.BigEndian.PutUint16(b[:], port)
 	return binary.NativeEndian.Uint16(b[:])
+}
+
+// ParseMACToBPF parses a standard colon-delimited MAC address ("02:aa:bb:cc:dd:ee") into 6 bytes.
+func ParseMACToBPF(macStr string) ([6]byte, bool) {
+	var out [6]byte
+	s := strings.TrimSpace(macStr)
+	if s == "" {
+		return out, false
+	}
+	hw, err := net.ParseMAC(s)
+	if err != nil || len(hw) != 6 {
+		return out, false
+	}
+	copy(out[:], hw)
+	return out, true
+}
+
+// FormatMACFromBPF formats a 6-byte MAC address (returning "" if all zeros).
+func FormatMACFromBPF(mac [6]byte) string {
+	if (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0 {
+		return ""
+	}
+	return net.HardwareAddr(mac[:]).String()
 }
 
 // Ntohs16 converts a network-byte-order uint16 from a BPF ringbuf/map entry into host port.

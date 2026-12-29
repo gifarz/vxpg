@@ -1,4 +1,4 @@
-name: Live VirtaX KVM + eBPF TCX Proof CI
+name: Live virtax KVM + eBPF TCX Proof CI
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ on:
         type: boolean
         default: true
       run_density50:
-        description: "Run 50-branch live warm CoW density proof (25.6 GiB virtual on 16 GiB L1 KVM with 0.1.25 put_away + overcommit=2.0)"
+        description: "Run 50-branch live warm CoW density proof (25.6 GiB virtual on 16 GiB L1 KVM with 0.1.26 put_away + overcommit=2.0)"
         required: false
         type: boolean
         default: true
@@ -49,7 +49,7 @@ concurrency:
 
 jobs:
   live-kvm-proof:
-    name: Live VirtaX L1 KVM Proof (Exp A-K, M v2 + eBPF TCX_DROP + /dev/virtax-control + Compaction)
+    name: Live virtax L1 KVM Proof (Exp A-K, M v4, Live-VM O + eBPF TCX_DROP + /dev/virtax-control + Compaction)
     if: (github.event_name == 'workflow_dispatch' && inputs.run_l1_proof == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -78,14 +78,14 @@ jobs:
           make -C services/ebpf all
           make -C services/ebpf test
 
-      - name: Bootstrap stock VirtaX cluster on live KVM runner
+      - name: Bootstrap stock virtax cluster on live KVM runner
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
         run: |
           chmod +x scripts/ci-bootstrap-virtax.sh
           ./scripts/ci-bootstrap-virtax.sh "$IMAGE_TAG" "$HOME/virtax-ci"
 
-      - name: Start CO-RE eBPF TCX + /dev/virtax-control probe on live VirtaX worker
+      - name: Start CO-RE eBPF TCX + /dev/virtax-control probe on live virtax worker
         run: |
           set -a
           source "$HOME/virtax-ci/env.sh"
@@ -115,6 +115,7 @@ jobs:
           source "$HOME/virtax-ci/env.sh"
           set +a
           export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
+          export VXPG_TAP_PROBE_URL="http://127.0.0.1:9464"
           export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 L1 KVM ($(uname -r), $(nproc) vCPU, $(free -g | awk '/Mem:/{print $2}') GiB RAM)"
           REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
 
@@ -136,9 +137,11 @@ jobs:
             --worker-mem-cmd "cat /proc/meminfo" \
             --out /tmp/ci-live-proof.json | tee /tmp/ci-live-proof.log
 
-          echo "=== Running live Linux kernel eBPF Hibernated TCP Keepalive + Ringbuf Wake Gate proof ==="
-          chmod +x scripts/prove-ebpf-hibernate-gate.sh
-          ./scripts/prove-ebpf-hibernate-gate.sh http://127.0.0.1:9464 "$VXPG_TAP_ADMIN_TOKEN" /tmp/ci-ebpf-hibernate-gate.json
+          echo "=== Running LIVE REAL-VM eBPF Hibernated TCP Keepalive + Ringbuf Wake Gate proof (Exp O) ==="
+          node dist/cli.js prove-hibernate-gate \
+            --probe-url http://127.0.0.1:9464 \
+            --sleep-sec 5 \
+            --out /tmp/ci-ebpf-hibernate-gate.json | tee /tmp/ci-ebpf-hibernate-gate.log
 
           echo "=== Live /dev/virtax-control ABI v2 snapshot ==="
           curl -fsS http://127.0.0.1:9464/virtax-control | jq .
@@ -193,9 +196,19 @@ jobs:
             .cowExtensionAndPrng.liveCompaction.forkOffloadVerified == true and
             .cowExtensionAndPrng.liveCompaction.postCompactGenerationsReached >= 65
           ' /tmp/ci-live-proof.json >/dev/null
-          jq -e '.allPassed == true and .kernelKeepalivesAnswered >= 3 and .wakeEventsTotal >= 1 and .queryDeliveredOnRetransmitAfterWake == true' /tmp/ci-ebpf-hibernate-gate.json >/dev/null
+          jq -e '
+            .allPassed == true and
+            .realVirtaxVm == true and
+            .sameClientPort == true and
+            .vmPhaseDuringKeepalives == "hibernated" and
+            .vmPhaseAfterWake == "running" and
+            .kernelKeepalivesAnswered >= 3 and
+            .wakeEventsTotal >= 1 and
+            .proxyRingbufWakes >= 1 and
+            .queryDeliveredOnRetransmitAfterWake == true
+          ' /tmp/ci-ebpf-hibernate-gate.json >/dev/null
 
-          echo "## Live VirtaX L1 KVM Proof & Benchmark Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Live virtax L1 KVM Proof & Benchmark Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Runner:** \`${VXPG_ENVIRONMENT}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Images Tag:** \`${IMAGE_TAG}\`" >> "$GITHUB_STEP_SUMMARY"
@@ -215,6 +228,7 @@ jobs:
             /tmp/ci-live-proof.json
             /tmp/ci-live-proof.log
             /tmp/ci-ebpf-hibernate-gate.json
+            /tmp/ci-ebpf-hibernate-gate.log
             /tmp/vxpg-tap-probe.log
           if-no-files-found: ignore
 
@@ -350,7 +364,7 @@ jobs:
           sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
           make -C services/ebpf all
 
-      - name: Bootstrap nested 2-worker NVMe-oF TCP VirtaX cluster
+      - name: Bootstrap nested 2-worker NVMe-oF TCP virtax cluster
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
         run: |
@@ -405,7 +419,7 @@ jobs:
             .ledgerConserved == true and
             .amcheckHeapCorruptions == 0 and
             .amcheckIndexOk == true and
-            (.failoverRuns | all(.killMethod == "os-sigkill-virtax-vmm" and .autonomousFailover == true and .walReplayMode == "hot-standby-sync-rpo0" and .rpoSeconds == 0 and (.postPointLostCommits // 0) == 0)) and
+            (.failoverRuns | all(.killMethod == "os-sigkill-virtax-vmm" and .autonomousFailover == true and .walReplayMode == "hot-standby-sync-rpo0" and .rpoSeconds == 0 and (.postPointLostCommits // 0) == 0 and (.activeWritersDuringKill // 0) >= 4 and (.commitsBeforeKill // 0) >= 4 and (.commitsAfterKill // 0) >= 4 and (.detectionMs // 999999) < 5000)) and
             (if $f > 1 then (.failoverRuns[0:-1] | all(.rearmed == true)) else true end) and
             (.virtaxControlWorkers | length >= 2)
           ' /tmp/ci-2worker-exp-l.json >/dev/null

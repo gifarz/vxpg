@@ -99,6 +99,12 @@ export interface ProxyOptions {
     autoRearm?: boolean;
   };
   /**
+   * Optional URL of vxpg-tap-probe (e.g. http://127.0.0.1:9464) to subscribe to
+   * live BPF_MAP_TYPE_RINGBUF wake events on GET /hibernate-gate/stream and wake
+   * hibernated virtax microVMs directly from kernel TCP traffic.
+   */
+  ebpfProbeUrl?: string;
+  /**
    * Transparent memory-warm CoW fork offload for /*+ vxpg_fork *\/ analytical queries
    * and read queries contending with active AccessExclusiveLock DDL (ALTER TABLE).
    */
@@ -109,6 +115,7 @@ export interface AutonomousFailoverRecord {
   branch: string;
   trigger: "health-probe" | "backend-eof";
   detectedAt: string;
+  detectedAtMs?: number;
   detectionMs?: number;
   failoverMs: number;
   promoteMs?: number;
@@ -168,7 +175,18 @@ export interface RunningProxy {
   getShadowReport(sourceBranch: string, policy?: ShadowGatePolicy): ShadowReport | null;
   listShadowReports(): ShadowReport[];
   getAutonomousFailovers(): AutonomousFailoverRecord[];
-  waitForAutonomousFailover(branchName: string, afterCount: number, timeoutMs?: number): Promise<AutonomousFailoverRecord>;
+  waitForAutonomousFailover(
+    branchName: string,
+    afterCount: number,
+    timeoutMs?: number,
+    opts?: { waitForRearm?: boolean },
+  ): Promise<AutonomousFailoverRecord>;
+  waitForStandbyRearm(branchName: string, timeoutMs?: number): Promise<{
+    rearmed: boolean;
+    rearmStandbyWorker?: string;
+    rearmMs?: number;
+    rearmDeferredReason?: string;
+  } | null>;
   getForkOffloads(): ForkOffloadRecord[];
   getMetrics(): {
     parkedConnections: Record<string, number>;
@@ -185,6 +203,7 @@ export interface RunningProxy {
     totalForkOffloads: number;
     totalCompactsPreservingClients: number;
     totalReaperDeferralsFromEbpf: number;
+    totalEbpfRingbufWakes: number;
     totalStatementsRehydrated: number;
     totalSetsRehydrated: number;
     pinnedSessions: number;
@@ -338,6 +357,15 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   const inflightWakes = new Map<string, Promise<number>>();
   const inflightHibernates = new Set<string>();
   const inflightFailovers = new Map<string, Promise<AutonomousFailoverRecord | null>>();
+  const inflightRearms = new Map<
+    string,
+    Promise<{
+      rearmed: boolean;
+      rearmStandbyWorker?: string;
+      rearmMs?: number;
+      rearmDeferredReason?: string;
+    }>
+  >();
   const consecutiveHealthFailures = new Map<string, number>();
   const autonomousFailovers: AutonomousFailoverRecord[] = [];
   const autonomousFailoverWaiters: Array<(rec: AutonomousFailoverRecord) => void> = [];
@@ -376,6 +404,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   let totalForkOffloads = 0;
   let totalCompactsPreservingClients = 0;
   let totalReaperDeferralsFromEbpf = 0;
+  let totalEbpfRingbufWakes = 0;
   let totalStatementsRehydrated = 0;
   let totalSetsRehydrated = 0;
   let pinnedSessions = 0;
@@ -953,16 +982,26 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       if (!confirmedDead) return null;
       consecutiveHealthFailures.delete(branchName);
 
-      const detectedAt = new Date().toISOString();
+      // Stop the detection clock BEFORE cutover and standby rearm so detectionMs reflects
+      // pure failure-detection latency rather than failoverMs + rearmMs.
+      const detectedAtMs = Date.now();
+      const detectionMs = Math.max(0, detectedAtMs - tDetect0);
+      const detectedAt = new Date(detectedAtMs).toISOString();
+      const prevSyncWalMode = b.syncWal.mode ?? "wal-disk";
+      const prevSyncWalSlot = b.syncWal.slotName;
+
+      // Cut over immediately (autoRearm: false) so in-flight & parked TLS clients resume
+      // writing within <1-2s without blocking on background standby re-arming.
       const res = await drainAndFailover(branchName, {
-        autoRearm: autoFailoverCfg.autoRearm === true,
+        autoRearm: false,
       });
       totalAutonomousFailovers++;
       const rec: AutonomousFailoverRecord = {
         branch: branchName,
         trigger,
         detectedAt,
-        detectionMs: Date.now() - tDetect0,
+        detectedAtMs,
+        detectionMs,
         failoverMs: res.failoverMs,
         ...(res.walReplayMs !== undefined ? { promoteMs: res.walReplayMs } : {}),
         fromWorker: res.fromWorker,
@@ -973,16 +1012,40 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         rpoSeconds: res.rpoSeconds,
         walReplayMode: res.walReplayMode,
         ...(res.policyPersisted !== undefined ? { policyPersisted: res.policyPersisted } : {}),
-        ...(res.rearmed !== undefined ? { rearmed: res.rearmed } : {}),
-        ...(res.rearmMs !== undefined ? { rearmMs: res.rearmMs } : {}),
-        ...(res.rearmStandbyWorker ? { rearmStandbyWorker: res.rearmStandbyWorker } : {}),
       };
+
+      if (autoFailoverCfg.autoRearm === true && prevSyncWalMode) {
+        const rearmTask = tryAutoRearmSyncWal(client, store, branchName, {
+          mode: prevSyncWalMode,
+          slotName: prevSyncWalSlot,
+        })
+          .then((rearm) => {
+            rec.rearmed = rearm.rearmed;
+            if (rearm.rearmMs !== undefined) rec.rearmMs = rearm.rearmMs;
+            if (rearm.rearmStandbyWorker) rec.rearmStandbyWorker = rearm.rearmStandbyWorker;
+            return rearm;
+          })
+          .catch((err) => {
+            rec.rearmed = false;
+            return {
+              rearmed: false,
+              rearmDeferredReason: err instanceof Error ? err.message : String(err),
+            };
+          })
+          .finally(() => {
+            if (inflightRearms.get(branchName) === rearmTask) {
+              inflightRearms.delete(branchName);
+            }
+          });
+        inflightRearms.set(branchName, rearmTask);
+      }
+
       autonomousFailovers.push(rec);
       emit({
         type: "autonomous-failover",
         branch: branchName,
         durationMs: rec.failoverMs,
-        detail: `Autonomous failover (${trigger}) ${rec.fromWorker} -> ${rec.toWorker} in ${rec.failoverMs} ms (promote ${rec.promoteMs ?? "n/a"} ms, RPO=${rec.rpoSeconds}s, rearmed=${rec.rearmed ?? false})`,
+        detail: `Autonomous failover (${trigger}) ${rec.fromWorker} -> ${rec.toWorker} in ${rec.failoverMs} ms (detect ${rec.detectionMs} ms, promote ${rec.promoteMs ?? "n/a"} ms, RPO=${rec.rpoSeconds}s)`,
       });
       for (const fn of autonomousFailoverWaiters.splice(0, autonomousFailoverWaiters.length)) {
         fn(rec);
@@ -1552,6 +1615,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
                     prepDict[k] = Buffer.from(v);
                   }
                   txShadowSession.enqueue({
+                    clientId,
                     user,
                     database: targetDb,
                     steps: txShadowSteps,
@@ -2099,6 +2163,69 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     : null;
   healthSupervisor?.unref?.();
 
+  // Live kernel BPF_MAP_TYPE_RINGBUF wake subscriber: listens to vxpg-tap-probe's
+  // /hibernate-gate/stream SSE feed and wakes hibernated virtax PG17 microVMs the
+  // instant a client transmits SQL over a keepalive-preserved direct TCP connection.
+  const ebpfWakeAbort = new AbortController();
+  const ebpfProbeBaseUrl = (opts.ebpfProbeUrl ?? process.env.VXPG_TAP_PROBE_URL ?? "").trim().replace(/\/+$/, "");
+  if (ebpfProbeBaseUrl) {
+    void (async () => {
+      while (!ebpfWakeAbort.signal.aborted) {
+        try {
+          const resp = await fetch(`${ebpfProbeBaseUrl}/hibernate-gate/stream`, {
+            headers: { Accept: "text/event-stream" },
+            signal: ebpfWakeAbort.signal,
+          });
+          if (!resp.ok || !resp.body) {
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          const reader = resp.body.getReader();
+          const dec = new TextDecoder();
+          let buf = "";
+          while (!ebpfWakeAbort.signal.aborted) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            let nl: number;
+            while ((nl = buf.indexOf("\n\n")) !== -1) {
+              const block = buf.slice(0, nl);
+              buf = buf.slice(nl + 2);
+              const dataLine = block
+                .split("\n")
+                .map((l) => l.trim())
+                .find((l) => l.startsWith("data:"));
+              if (!dataLine) continue;
+              try {
+                const ev = JSON.parse(dataLine.slice(5).trim()) as { branch?: string; serverIp?: string; payloadLen?: number };
+                store.reload();
+                let targetBranch = ev.branch;
+                if (!targetBranch && ev.serverIp) {
+                  const found = store.listBranches().find((b) => b.lastGuestIp === ev.serverIp && b.lastPhase === "hibernated");
+                  targetBranch = found?.name;
+                }
+                if (targetBranch && store.getBranch(targetBranch)) {
+                  totalEbpfRingbufWakes++;
+                  emit({
+                    type: "wake-start",
+                    branch: targetBranch,
+                    detail: `eBPF BPF_MAP_TYPE_RINGBUF wake trigger (${ev.payloadLen ?? 0}B payload) -> waking hibernated virtax VM`,
+                  });
+                  void ensureAwake(targetBranch).catch(() => undefined);
+                }
+              } catch {
+                // ignore malformed SSE frame
+              }
+            }
+          }
+        } catch {
+          if (ebpfWakeAbort.signal.aborted) break;
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+    })();
+  }
+
   // Built-in dashboard + REST/SSE control API.
   const readBody = async (req: import("node:http").IncomingMessage): Promise<string> => {
     const chunks: Buffer[] = [];
@@ -2453,31 +2580,63 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     getAutonomousFailovers() {
       return [...autonomousFailovers];
     },
-    waitForAutonomousFailover(branchName: string, afterCount: number, timeoutMs = 45_000) {
+    async waitForAutonomousFailover(
+      branchName: string,
+      afterCount: number,
+      timeoutMs = 45_000,
+      opts: { waitForRearm?: boolean } = {},
+    ) {
+      const waitRearm = opts.waitForRearm !== false;
       const existing = autonomousFailovers.filter((r) => r.branch === branchName);
-      if (existing.length > afterCount) {
-        return Promise.resolve(existing[existing.length - 1]!);
+      const rec =
+        existing.length > afterCount
+          ? existing[existing.length - 1]!
+          : await new Promise<AutonomousFailoverRecord>((resolve, reject) => {
+              const timer = setTimeout(() => {
+                reject(
+                  new Error(`Timed out after ${timeoutMs} ms waiting for autonomous failover on branch "${branchName}"`),
+                );
+              }, timeoutMs);
+              timer.unref?.();
+              const check = (r: AutonomousFailoverRecord) => {
+                if (r.branch !== branchName) {
+                  autonomousFailoverWaiters.push(check);
+                  return;
+                }
+                const matching = autonomousFailovers.filter((x) => x.branch === branchName);
+                if (matching.length > afterCount) {
+                  clearTimeout(timer);
+                  resolve(r);
+                } else {
+                  autonomousFailoverWaiters.push(check);
+                }
+              };
+              autonomousFailoverWaiters.push(check);
+            });
+      if (waitRearm) {
+        const pendingRearm = inflightRearms.get(branchName);
+        if (pendingRearm) {
+          await Promise.race([
+            pendingRearm,
+            new Promise<void>((r) => {
+              const t = setTimeout(r, timeoutMs);
+              t.unref?.();
+            }),
+          ]);
+        }
       }
-      return new Promise<AutonomousFailoverRecord>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          reject(new Error(`Timed out after ${timeoutMs} ms waiting for autonomous failover on branch "${branchName}"`));
-        }, timeoutMs);
-        timer.unref?.();
-        const check = (rec: AutonomousFailoverRecord) => {
-          if (rec.branch !== branchName) {
-            autonomousFailoverWaiters.push(check);
-            return;
-          }
-          const matching = autonomousFailovers.filter((r) => r.branch === branchName);
-          if (matching.length > afterCount) {
-            clearTimeout(timer);
-            resolve(rec);
-          } else {
-            autonomousFailoverWaiters.push(check);
-          }
-        };
-        autonomousFailoverWaiters.push(check);
-      });
+      return rec;
+    },
+    async waitForStandbyRearm(branchName: string, timeoutMs = 180_000) {
+      const pending = inflightRearms.get(branchName);
+      if (!pending) return null;
+      return Promise.race([
+        pending,
+        new Promise<null>((r) => {
+          const t = setTimeout(() => r(null), timeoutMs);
+          t.unref?.();
+        }),
+      ]);
     },
     getForkOffloads() {
       return [...forkOffloads];
@@ -2498,6 +2657,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         totalForkOffloads,
         totalCompactsPreservingClients,
         totalReaperDeferralsFromEbpf,
+        totalEbpfRingbufWakes,
         totalStatementsRehydrated,
         totalSetsRehydrated,
         pinnedSessions,
@@ -2506,6 +2666,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       };
     },
     async close() {
+      ebpfWakeAbort.abort();
       clearInterval(reaper);
       if (healthSupervisor) clearInterval(healthSupervisor);
       for (const src of Array.from(shadowSessions.keys())) {

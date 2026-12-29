@@ -381,6 +381,9 @@ describe("Hot-standby RPO=0 failover, auto-rearm, reconcile protection, and boun
 
       expect(rec.branch).toBe("main");
       expect(rec.trigger).toBe("health-probe");
+      expect(rec.detectionMs).toBeDefined();
+      expect(rec.detectionMs!).toBeLessThan(2000);
+      expect(rec.detectedAtMs).toBeDefined();
       expect(rec.rpoSeconds).toBe(0);
       expect(rec.walReplayMode).toBe("hot-standby-sync-rpo0");
       expect(rec.newMachineId).toBe(armed.syncWal.walMachineId);

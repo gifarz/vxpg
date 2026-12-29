@@ -900,7 +900,12 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 
 		if (kind == VXPG_RELKIND_HEAP)
 		{
+			/*
+			 * visibilitymap_set() asserts !InRecovery when WAL-logging via log_heap_visible(),
+			 * so never set VM bits on a hot standby still in recovery.
+			 */
 			bool		can_set_vm = (!is_shared &&
+									  !RecoveryInProgress() &&
 									  (rel->rd_rel->relkind == RELKIND_RELATION ||
 									   rel->rd_rel->relkind == RELKIND_MATVIEW));
 			TransactionId oldestXmin = can_set_vm ? GetOldestNonRemovableTransactionId(rel) : InvalidTransactionId;
@@ -1014,6 +1019,13 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 						if (!PageIsNew(page) && PageGetSpecialSize(page) == 0 &&
 							vxpg_heap_page_all_visible(page, buf, relid, blkno, oldestXmin, &cutoff_xid))
 						{
+							/*
+							 * PostgreSQL 17 visibilitymap_set() contract (src/backend/access/heap/visibilitymap.c):
+							 * outside recovery, callers MUST pass recptr = InvalidXLogRecPtr; when
+							 * RelationNeedsWAL(rel) is true, visibilitymap_set() internally emits
+							 * log_heap_visible() (XLOG_HEAP2_VISIBLE) and updates heap PageSetLSN()
+							 * whenever XLogHintBitIsNeeded() (data_checksums=on / wal_log_hints=on).
+							 */
 							START_CRIT_SECTION();
 							PageSetAllVisible(page);
 							MarkBufferDirty(buf);
