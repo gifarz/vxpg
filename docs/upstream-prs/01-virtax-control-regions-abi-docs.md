@@ -1,7 +1,8 @@
 # Upstream PR Draft 01 — Document `Listed.held` / `Listed.away` Unit Convention (4 KiB Pages vs Bytes) in `worker/kernel/src/abi.rs`
 
 - **Target repository:** `boxd-sh/virtax`
-- **Target file:** `worker/kernel/src/abi.rs`
+- **Filed upstream (per `CONTRIBUTING.md` "Issues, not pull requests"):** [`boxd-sh/virtax#3077`](https://github.com/boxd-sh/virtax/issues/3077)
+- **Target files:** `worker/kernel/src/abi.rs` and `worker/kernel/zig/abi.zig`
 - **Kind:** Documentation / ABI contract clarification (zero runtime behavior change)
 - **Observed on:** `virtax 0.1.24` – `0.1.26` (ABI v2, rules 14)
 
@@ -39,4 +40,4 @@ Because `Listed.size`, `Listed.held`, and `Listed.away` are adjacent `u64` field
 ## Verification
 
 - No ABI layout, ioctl number, or runtime behavior changes (`size_of::<Listed>() == 224`, `size_of::<Held>() == 40`).
-- Verified against live `virtax 0.1.26` ABI v2 (`rules = 14`) across 50 concurrent 512 MiB PostgreSQL 17 microVMs (`25,600 MiB` virtual, `1,825.83 MiB` `Held.in_memory`, `1,879.21 MiB` `Held.put_away`, `1,674.20 MiB` summed `Listed.held * 4096`).
+- Verified against live `virtax 0.1.26` ABI v2 (`rules = 14`) across 50 concurrent 512 MiB PostgreSQL 17 microVMs (`25,600 MiB` virtual, `1,824.79 MiB` `Held.in_memory`, `1,864.53 MiB` `Held.put_away`).

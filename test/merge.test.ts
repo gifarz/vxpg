@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildMergeTransactionSql,
+  buildSlotConsumeQuery,
+  buildSlotPeekQuery,
   coalesceBranchOps,
   detectMergeConflicts,
   mergeBranch,
@@ -291,6 +293,7 @@ describe("vxpg merge — parser, coalescer, conflict detector, and xmin-CAS appl
     let rehearsalCreated = 0;
     let rehearsalRemoved = 0;
     let slotConsumed = false;
+    let consumedSql = "";
     let simulateCasRace = false;
 
     const fakeClient: any = {
@@ -325,15 +328,19 @@ describe("vxpg merge — parser, coalescer, conflict detector, and xmin-CAS appl
           }
           if (sql.includes("pg_logical_slot_peek_changes")) {
             return enc(
-              JSON.stringify([
-                "BEGIN",
-                "table public.accounts: UPDATE: id[integer]:1 balance[integer]:1050",
-                "COMMIT",
-              ]),
+              JSON.stringify({
+                maxLsn: "0/1568F40",
+                lines: [
+                  "BEGIN",
+                  "table public.accounts: UPDATE: id[integer]:1 balance[integer]:1050",
+                  "COMMIT",
+                ],
+              }),
             );
           }
           if (sql.includes("pg_logical_slot_get_changes")) {
             slotConsumed = true;
+            consumedSql = sql;
             return enc(JSON.stringify({ n: 3 }));
           }
           if (sql.includes("pg_xact_commit_timestamp")) {
@@ -431,10 +438,24 @@ describe("vxpg merge — parser, coalescer, conflict detector, and xmin-CAS appl
       expect(okRes.leakedRehearsalMachines).toBe(0);
       expect(targetMutated).toBe(true);
       expect(slotConsumed).toBe(true);
+      expect(consumedSql).toContain("'0/1568F40'::pg_lsn");
+      expect(consumedSql).not.toContain("NULL, NULL");
       expect(rehearsalCreated).toBe(2);
       expect(rehearsalRemoved).toBe(2);
     } finally {
       store.close();
     }
+  });
+
+  it("pins Stage 4 slot consumption strictly to Stage 1 maxPeekedLsn (upto_lsn) and rejects invalid LSNs", () => {
+    const peekSql = buildSlotPeekQuery("vxpg_branch_delta");
+    expect(peekSql).toContain("MAX(lsn)::text");
+    expect(peekSql).toContain("pg_logical_slot_peek_changes('vxpg_branch_delta', NULL, NULL");
+
+    const consumeSql = buildSlotConsumeQuery("vxpg_branch_delta", "0/1A2B3C4");
+    expect(consumeSql).toContain("pg_logical_slot_get_changes('vxpg_branch_delta', '0/1A2B3C4'::pg_lsn, NULL");
+
+    expect(() => buildSlotConsumeQuery("vxpg_branch_delta", "0/1; DROP TABLE accounts;--")).toThrow(/Invalid PostgreSQL LSN/);
+    expect(() => buildSlotConsumeQuery("vxpg_branch_delta", "")).toThrow(/Invalid PostgreSQL LSN/);
   });
 });

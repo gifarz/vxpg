@@ -1,6 +1,7 @@
 # Upstream PR Draft 02 — Document & Improve Diagnostics for `put_away` FIEMAP `Prepared::Kept` vs `Remade::Unwritten` on First Worker Start
 
 - **Target repository:** `boxd-sh/virtax`
+- **Filed upstream (per `CONTRIBUTING.md` "Issues, not pull requests"):** [`boxd-sh/virtax#3078`](https://github.com/boxd-sh/virtax/issues/3078)
 - **Target area:** `worker/bin/src/away.rs` + `virtax-install` / `put_away` operator documentation
 - **Kind:** Operator documentation + actionable startup log diagnostic
 - **Observed on:** `virtax 0.1.26` (rules 14) on Ubuntu 26.04 (`7.0.0-1024-azure`, Standard SSD)
@@ -36,4 +37,4 @@ sudo chmod 0600 /var/lib/virtax/put-away
 
 ## Live Evidence
 
-- Verified on stock `virtax 0.1.26` (`rules = 14`): with `/var/lib/virtax/put-away` pre-zeroed (`25 GiB`, `keep = 1850MiB`, `overcommit = 2.0`), `virtax-worker` opened the file via `Prepared::Kept` in `< 10 ms` and ran 50 live 512 MiB PostgreSQL 17 microVMs (`25.6 GiB` virtual on `15 GiB` host RAM) with `1,825.83 MiB` `Held.in_memory` and `1,879.21 MiB` genuinely paged into `put_away` (`Held.put_away`).
+- Verified on stock `virtax 0.1.26` (`rules = 14`): with `/var/lib/virtax/put-away` pre-zeroed (`25 GiB`, `keep = 1850MiB`, `overcommit = 2.0`), `virtax-worker` opened the file via `Prepared::Kept` in `< 10 ms` and ran 50 live 512 MiB PostgreSQL 17 microVMs (`25.6 GiB` virtual on `15 GiB` host RAM) with `1,824.79 MiB` `Held.in_memory` and `1,864.53 MiB` genuinely paged into `put_away` (`Held.put_away`).

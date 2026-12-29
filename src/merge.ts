@@ -930,6 +930,29 @@ async function fetchTargetRowVersions(
  *    with `WHERE <pk> AND xmin::text = '<expected>'` Compare-And-Swap guards so concurrent target
  *    writes abort cleanly (SQLSTATE 40001) instead of silently overwriting.
  */
+const PG_LSN_RE = /^[0-9A-Fa-f]+\/[0-9A-Fa-f]+$/;
+
+/**
+ * Builds the Stage 1 logical slot peek query returning both the maximum peeked LSN
+ * (for Stage 4 `upto_lsn` pinning) and ordered `test_decoding` lines.
+ */
+export function buildSlotPeekQuery(slotName: string): string {
+  const safeSlot = slotName.replace(/[^a-zA-Z0-9_]/g, "_");
+  return `SELECT json_build_object('maxLsn', MAX(lsn)::text, 'lines', COALESCE(json_agg(data ORDER BY lsn), '[]'::json))::text FROM pg_logical_slot_peek_changes('${safeSlot}', NULL, NULL, 'include-xids', 'false');`;
+}
+
+/**
+ * Builds the Stage 4 logical slot consume query pinned strictly to `uptoLsn` so any
+ * write arriving on the child branch during rehearsal is never silently consumed.
+ */
+export function buildSlotConsumeQuery(slotName: string, uptoLsn: string): string {
+  const safeSlot = slotName.replace(/[^a-zA-Z0-9_]/g, "_");
+  if (!PG_LSN_RE.test(uptoLsn)) {
+    throw new Error(`Invalid PostgreSQL LSN for slot consume: "${uptoLsn}"`);
+  }
+  return `SELECT json_build_object('n', count(*))::text FROM pg_logical_slot_get_changes('${safeSlot}', '${uptoLsn}'::pg_lsn, NULL, 'include-xids', 'false');`;
+}
+
 export async function mergeBranch(
   client: Client,
   store: StateStore,
@@ -965,8 +988,19 @@ export async function mergeBranch(
   const schemaDelta = planSchemaDelta(sourceSchemas, targetSchemas);
   const newTableSet = new Set(schemaDelta.createTables.map((t) => `${t.schema}.${t.table}`));
 
-  const peekSql = `SELECT COALESCE(json_agg(data ORDER BY lsn), '[]'::json)::text FROM pg_logical_slot_peek_changes('${slotName}', NULL, NULL, 'include-xids', 'false');`;
-  const rawLines = await execPsqlJsonValue<string[]>(client, store, sourceName, peekSql, database);
+  const peekSql = buildSlotPeekQuery(slotName);
+  const peeked = await execPsqlJsonValue<{ maxLsn: string | null; lines: string[] } | string[]>(
+    client,
+    store,
+    sourceName,
+    peekSql,
+    database,
+  );
+  const rawLines = Array.isArray(peeked) ? peeked : (peeked?.lines ?? []);
+  const maxPeekedLsn =
+    !Array.isArray(peeked) && typeof peeked?.maxLsn === "string" && PG_LSN_RE.test(peeked.maxLsn)
+      ? peeked.maxLsn
+      : null;
 
   const parsedChanges: ParsedDecodingChange[] = [];
   const parseConflicts: MergeConflict[] = [];
@@ -1264,20 +1298,22 @@ export async function mergeBranch(
   }
   const applyMs = Date.now() - a0;
 
-  // Advance / consume source's logical slot so subsequent merges only see fresh branch changes
-  // and the child VM does not retain already-merged WAL segments.
+  // Advance / consume source's logical slot strictly up to maxPeekedLsn (`upto_lsn`) so any
+  // concurrent write arriving on the child branch during rehearsal is preserved for the next merge.
   let slotChangesConsumed = 0;
-  try {
-    const consumed = await execPsqlJsonValue<{ n: number }>(
-      client,
-      store,
-      sourceName,
-      `SELECT json_build_object('n', count(*))::text FROM pg_logical_slot_get_changes('${slotName}', NULL, NULL, 'include-xids', 'false');`,
-      database,
-    );
-    slotChangesConsumed = Number(consumed?.n ?? 0);
-  } catch {
-    // non-fatal
+  if (maxPeekedLsn) {
+    try {
+      const consumed = await execPsqlJsonValue<{ n: number }>(
+        client,
+        store,
+        sourceName,
+        buildSlotConsumeQuery(slotName, maxPeekedLsn),
+        database,
+      );
+      slotChangesConsumed = Number(consumed?.n ?? 0);
+    } catch {
+      // non-fatal
+    }
   }
 
   store.completeOp(opId);
