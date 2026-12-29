@@ -932,6 +932,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 				Buffer		buf;
 				Page		page;
 				bool		vm_candidate = false;
+				XLogRecPtr	saved_lsn = InvalidXLogRecPtr;
 
 				CHECK_FOR_INTERRUPTS();
 
@@ -997,7 +998,10 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 						TransactionId dummy_cutoff = InvalidTransactionId;
 
 						if (vxpg_heap_page_all_visible(page, buf, relid, blkno, oldestXmin, &dummy_cutoff))
+						{
+							saved_lsn = PageGetLSN(page);
 							vm_candidate = true;
+						}
 					}
 				}
 
@@ -1007,6 +1011,10 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 				 * Set PD_ALL_VISIBLE + VISIBILITYMAP_ALL_VISIBLE following PostgreSQL's
 				 * canonical lock order (pin vmbuf BEFORE acquiring exclusive heap lock)
 				 * so Index-Only Scans on forked branches avoid heap fetches & CoW faults.
+				 * Re-verify !PageIsAllVisible(page) and PageGetLSN(page) == saved_lsn
+				 * under BUFFER_LOCK_EXCLUSIVE so concurrent writes or VACUUM during the
+				 * share->exclusive lock-upgrade window never produce stale VM bits or
+				 * redundant XLOG_HEAP2_VISIBLE WAL records.
 				 */
 				if (vm_candidate)
 				{
@@ -1017,6 +1025,8 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 
 						page = BufferGetPage(buf);
 						if (!PageIsNew(page) && PageGetSpecialSize(page) == 0 &&
+							!PageIsAllVisible(page) &&
+							PageGetLSN(page) == saved_lsn &&
 							vxpg_heap_page_all_visible(page, buf, relid, blkno, oldestXmin, &cutoff_xid))
 						{
 							/*

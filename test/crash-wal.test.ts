@@ -416,7 +416,7 @@ describe("SQLite WAL Crash-Atomic Recovery under real OS SIGKILL", () => {
     expect(cluster.state.machines.has("mch_release")).toBe(true);
   });
 
-  it("cleans up orphaned VirtaX Disks after SIGKILL between disk.copy and machine.create", async () => {
+  it("cleans up orphaned virtax Disks after SIGKILL between disk.copy and machine.create", async () => {
     const { dbPath, cluster } = await setupClusterAndDb();
 
     await runWorkerAndSigkillAt(dbPath, cluster.url, "fork", "creating-machine");
@@ -433,7 +433,7 @@ describe("SQLite WAL Crash-Atomic Recovery under real OS SIGKILL", () => {
     const report = await reconcileCluster(cluster.client, store, { apply: true });
     expect(report.summary.orphanDisks).toBe(1);
     expect(report.summary.pendingOps).toBe(1);
-    expect(cluster.state.disks.size).toBe(0); // Orphaned VirtaX Disk removed!
+    expect(cluster.state.disks.size).toBe(0); // Orphaned virtax Disk removed!
     expect(cluster.state.points.size).toBe(0); // Orphaned fork Point also removed!
     expect(store.listPoints()).toHaveLength(0);
     expect(store.listPendingOps()).toHaveLength(0);
@@ -482,7 +482,7 @@ describe("SQLite WAL Crash-Atomic Recovery under real OS SIGKILL", () => {
     expect(store.getBranch("main")?.machineId).toBe("mch_main");
   });
 
-  it("cleans orphaned VirtaX Secret Store entries (branch_* and vxpg_pw_*) after SIGKILL mid-fork with password rotation", async () => {
+  it("cleans orphaned virtax Secret Store entries (branch_* and vxpg_pw_*) after SIGKILL mid-fork with password rotation", async () => {
     const { dbPath, cluster } = await setupClusterAndDb();
 
     await runWorkerAndSigkillAt(dbPath, cluster.url, "fork-rotate", "rotating-secret");

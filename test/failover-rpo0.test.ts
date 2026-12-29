@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Client } from "virtax";
-import { startProxy } from "../src/proxy.js";
+import { isSafeReadRetry, startProxy } from "../src/proxy.js";
 import { reconcileCluster } from "../src/reconcile.js";
 import { StateStore } from "../src/store.js";
 import { compactBranch, disableSyncWal, enableSyncWal, failoverBranch, hibernateBranch, wakeBranch } from "../src/virtax.js";
@@ -348,6 +348,7 @@ describe("Hot-standby RPO=0 failover, auto-rearm, reconcile protection, and boun
     // Verify fast-failover standby tuning GUCs & no hardcoded shared_buffers overwrite
     const stbyBoot = mock.createCmds.find((c) => c.cmd.includes("standby.signal"));
     expect(stbyBoot?.cmd).toContain("wal_retrieve_retry_interval = '50ms'");
+    expect(stbyBoot?.cmd).toContain("checkpoint_timeout = '30s'");
     expect(stbyBoot?.cmd).toContain("connect_timeout=1");
     expect(stbyBoot?.cmd).not.toContain("-c shared_buffers=128MB");
 
@@ -394,5 +395,18 @@ describe("Hot-standby RPO=0 failover, auto-rearm, reconcile protection, and boun
     } finally {
       await proxy.close();
     }
+  });
+
+  it("classifies read-only queries safely for mid-flight failover replay while rejecting writes and side-effectful SQL", () => {
+    expect(isSafeReadRetry("SELECT count(*) FROM accounts;")).toBe(true);
+    expect(isSafeReadRetry("WITH x AS (SELECT 1) SELECT * FROM x")).toBe(true);
+    expect(isSafeReadRetry("SHOW TimeZone;")).toBe(true);
+    expect(isSafeReadRetry("EXPLAIN SELECT * FROM accounts;")).toBe(true);
+    expect(isSafeReadRetry("SELECT * FROM accounts FOR UPDATE;")).toBe(false);
+    expect(isSafeReadRetry("EXPLAIN (ANALYZE) SELECT * FROM accounts;")).toBe(false);
+    expect(isSafeReadRetry("SELECT nextval('orders_id_seq');")).toBe(false);
+    expect(isSafeReadRetry("INSERT INTO orders VALUES (1);")).toBe(false);
+    expect(isSafeReadRetry("BEGIN; SELECT 1;")).toBe(false);
+    expect(isSafeReadRetry("UPDATE accounts SET balance = balance - 1 WHERE id = 1;")).toBe(false);
   });
 });

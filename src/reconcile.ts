@@ -222,7 +222,7 @@ export async function reconcileCluster(
     // non-fatal
   }
 
-  // 3d. Scan VirtaX Secret Store (vxpg-secrets) for orphaned per-branch password secrets
+  // 3d. Scan virtax Secret Store (vxpg-secrets) for orphaned per-branch password secrets
   try {
     if (
       client.secret &&

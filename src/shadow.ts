@@ -193,9 +193,14 @@ export function summarizeLatencies(values: number[]): LatencySummary {
   };
 }
 
-function namespaceStmtName(clientId: number | undefined, stmtName: string): string {
+export function namespaceStmtName(clientId: number | undefined, stmtName: string): string {
   if (!stmtName || clientId === undefined) return stmtName;
-  return `__vxs_${clientId}_${stmtName}`;
+  const raw = `__vxs_${clientId}_${stmtName}`;
+  // PostgreSQL NAMEDATALEN - 1 = 63 UTF-8 bytes; hash long driver statement names so
+  // prefix-sharing names never silently truncate and collide on the shared shadow backend.
+  if (Buffer.byteLength(raw, "utf8") <= 63) return raw;
+  const digest = createHash("sha256").update(stmtName, "utf8").digest("hex").slice(0, 16);
+  return `__vxs_${clientId}_h_${digest}`;
 }
 
 function buildPgFrame(type: string, payload: Buffer): Buffer {

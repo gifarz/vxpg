@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Bootstrap a live single-node VirtaX cluster on an Ubuntu 24.04/26.04 KVM host (e.g. GitHub Actions ubuntu-26.04).
+# Bootstrap a live single-node virtax cluster on an Ubuntu 24.04/26.04 KVM host (e.g. GitHub Actions ubuntu-26.04).
 # Usage: scripts/ci-bootstrap-virtax.sh <ghcr-image-tag> [cluster-dir]
 
 IMAGE_TAG="${1:-latest}"

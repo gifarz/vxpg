@@ -351,6 +351,14 @@ export async function ensureBaseTemplate(
         "shared_buffers=64MB",
         "-c",
         "max_connections=64",
+        "-c",
+        "wal_level=logical",
+        "-c",
+        "max_replication_slots=16",
+        "-c",
+        "max_wal_senders=16",
+        "-c",
+        "track_commit_timestamp=on",
       ],
       services: guestEnabled
         ? [
@@ -698,6 +706,9 @@ export async function forkBranch(
     autoCompact?: boolean;
     compactThreshold?: number;
     allowDeep?: boolean;
+    trackDelta?: boolean;
+    deltaSlotName?: string;
+    database?: string;
   } = {},
 ): Promise<{ branch: BranchRecord; point: PointRecord; autoCompactedParent?: boolean }> {
   if (store.getBranch(childName)) {
@@ -737,6 +748,43 @@ export async function forkBranch(
     createdNetworkIds: [],
     createdSecretRefs: [],
   });
+
+  // Optional merge-ready delta baseline: capture parent's current transaction snapshot xmax
+  // and wall clock right before Point capture so post-fork target mutations can be separated
+  // cleanly from pre-fork / VACUUM-FREEZE rows (FrozenTransactionId = 2) during vxpg merge.
+  let forkSnapshotXmax: string | undefined;
+  let forkedAt: string | undefined;
+  const deltaDb = options.database ?? "postgres";
+  const wantDelta = options.trackDelta === true;
+  if (wantDelta && parent.lastPhase === "running") {
+    try {
+      const snapRes = await runBranchSQL(
+        client,
+        store,
+        parentName,
+        "SELECT pg_snapshot_xmax(pg_current_snapshot())::text, to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
+        deltaDb,
+      );
+      if (!snapRes.error && snapRes.rows.length > 0) {
+        for (const rawRow of snapRes.rows) {
+          if (rawRow.length >= 2 && /^\d+$/.test(String(rawRow[0] ?? "").trim())) {
+            forkSnapshotXmax = String(rawRow[0] ?? "").trim();
+            forkedAt = String(rawRow[1] ?? "").trim() || undefined;
+            break;
+          }
+          const line = String(rawRow[0] ?? "").trim();
+          const m = line.match(/^(\d+)\s*\|\s*(\d{4}-\d{2}-\d{2}T[^\s|]+)$/);
+          if (m) {
+            forkSnapshotXmax = m[1];
+            forkedAt = m[2];
+            break;
+          }
+        }
+      }
+    } catch {
+      // non-fatal: fall back to branch createdAt
+    }
+  }
 
   // Capturing invokes vxpg-guest's PrepareCapture + HOOK_BEFORE_CAPTURE (CHECKPOINT + LSN).
   const { point, record } = await captureBranchPoint(client, store, parentName, `fork -> ${childName}`, {
@@ -823,6 +871,33 @@ export async function forkBranch(
     lsn = record.lsn;
   }
 
+  // Zero-bloat child-local logical delta slot: created strictly inside the child VM (never on
+  // parent/main!) so `vxpg merge` extracts exact row-level deltas without pinning parent WAL.
+  let createdDeltaSlot: string | undefined;
+  if (wantDelta) {
+    const slotName = (options.deltaSlotName ?? "vxpg_branch_delta").replace(/[^a-zA-Z0-9_]/g, "_");
+    try {
+      const slotSql = `SELECT pg_create_logical_replication_slot('${slotName}', 'test_decoding') WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '${slotName}');`;
+      if (typeof client.machine.exec === "function") {
+        const sr = await client.machine.exec(
+          childMachine.id as MachineId,
+          ["psql", "-U", "postgres", "-h", "127.0.0.1", "-d", deltaDb, "-v", "ON_ERROR_STOP=1", "-tAc", slotSql],
+          { env: { PGPASSWORD: activePassword }, timeout: 15 },
+        );
+        if (sr.code === 0) {
+          createdDeltaSlot = slotName;
+        }
+      } else if (parent.guestServiceEnabled) {
+        const sr = await guestQuery(client, childMachine.id, slotSql, deltaDb);
+        if (!sr.error) {
+          createdDeltaSlot = slotName;
+        }
+      }
+    } catch {
+      // non-fatal if wal_level != logical on a legacy custom image
+    }
+  }
+
   const now = new Date().toISOString();
   const branch: BranchRecord = {
     name: childName,
@@ -846,6 +921,10 @@ export async function forkBranch(
     forkMs,
     password: activePassword,
     guestServiceEnabled: parent.guestServiceEnabled,
+    ...(forkSnapshotXmax ? { forkSnapshotXmax } : {}),
+    ...(record.lsn ? { forkLsn: record.lsn } : {}),
+    ...(forkedAt ? { forkedAt } : {}),
+    ...(createdDeltaSlot ? { deltaSlotName: createdDeltaSlot } : {}),
   };
   store.upsertBranch(branch);
   store.completeOp(opId);
@@ -1256,7 +1335,7 @@ export async function wakeBranch(
     }
     if (liveIp) {
       await disarmHostHibernateGate(
-        { branch: branchName, serverIp: liveIp, serverPort: 5432 },
+        { branch: branchName, machineId: branch.machineId, serverIp: liveIp, serverPort: 5432 },
         branch.workerNode,
       ).catch(() => undefined);
     }
@@ -1277,7 +1356,7 @@ export async function wakeBranch(
   if (liveIp) {
     branch.lastGuestIp = liveIp;
     await disarmHostHibernateGate(
-      { branch: branchName, serverIp: liveIp, serverPort: 5432 },
+      { branch: branchName, machineId: branch.machineId, serverIp: liveIp, serverPort: 5432 },
       branch.workerNode,
     ).catch(() => undefined);
   }
@@ -1582,7 +1661,7 @@ export async function armHostHibernateGate(
 }
 
 export async function disarmHostHibernateGate(
-  params: { branch?: string; serverIp?: string; serverMac?: string; serverPort?: number },
+  params: { branch?: string; machineId?: string; serverIp?: string; serverMac?: string; serverPort?: number },
   workerNode?: string,
 ): Promise<unknown> {
   return tapProbeFetchJson("/hibernate-gate", {
@@ -1590,6 +1669,7 @@ export async function disarmHostHibernateGate(
     body: {
       action: "disarm-server",
       ...(params.branch ? { branch: params.branch } : {}),
+      ...(params.machineId ? { machineId: params.machineId } : {}),
       ...(params.serverIp ? { serverIp: params.serverIp } : {}),
       ...(params.serverMac ? { serverMac: params.serverMac } : {}),
       serverPort: params.serverPort ?? 5432,
@@ -1605,8 +1685,12 @@ export async function getHostHibernateGateStatus(workerNode?: string): Promise<{
   armedServers?: Array<{ branch: string; serverIp: string; clientIfindex: number; serverPort: number }>;
   activeConns?: number;
   kernelKeepalivesAnswered?: number;
+  rfc7323KeepalivesAnswered?: number;
   wakePacketsSeen?: number;
   wakeEventsTotal?: number;
+  wakePacketsCaptured?: number;
+  wakeCapturedBytes?: number;
+  wakePacketsReplayed?: number;
   wakeEvents?: Array<{
     at: string;
     ktimeNs: number;
@@ -1618,6 +1702,7 @@ export async function getHostHibernateGateStatus(workerNode?: string): Promise<{
     payloadLen: number;
     branchHash: number;
     ifindex: number;
+    capturedBytes?: number;
   }>;
 }> {
   return tapProbeFetchJson("/hibernate-gate", { method: "GET", workerNode, timeoutMs: 2500 });
@@ -1704,7 +1789,7 @@ export interface CompactBranchResult {
  * Rebases a deep CoW branch onto a fresh depth-1 base disk & microVM so its memory/disk
  * CoW chain resets from near virtax_host.ko's MOST_LAYERS=64 ceiling back to depth 1.
  * Streams binary PostgreSQL data directly VM-to-VM via `pg_basebackup -Fp -Xs --checkpoint=fast`
- * over an ephemeral isolated VirtaX Network (`addNet` -> stream -> `removeDevice` -> cleanup),
+ * over an ephemeral isolated virtax Network (`addNet` -> stream -> `removeDevice` -> cleanup),
  * pushing zero database bytes through Node.js while preserving 100% of roles, grants,
  * extensions, sequences, and user databases.
  */
@@ -2078,7 +2163,7 @@ export interface MoveBranchResult {
 }
 
 /**
- * Live-migrates a running PostgreSQL branch VM to another VirtaX worker via `machine.move()`
+ * Live-migrates a running PostgreSQL branch VM to another virtax worker via `machine.move()`
  * while streaming live dirty-memory round telemetry from `machine.moving()`.
  * Persists any active eBPF `tap_policy` onto the target worker BEFORE cutover so migrated
  * branches never enter an unprotected egress window.
@@ -2262,12 +2347,12 @@ export interface AutoRearmResult {
  * Arms true **RPO = 0** synchronous replication for a branch onto a surviving standby worker:
  *   - `mode: "hot-standby"` (default): boots a warm PG17 `hot_standby = on` microVM from a fresh
  *     `vxpg_cow`-scrubbed Point on `standbyWorker`, streaming synchronous WAL directly over the
- *     branch's isolated VirtaX eBPF network (`synchronous_commit = on`,
+ *     branch's isolated virtax eBPF network (`synchronous_commit = on`,
  *     `synchronous_standby_names = 'vxpg_wal_sync'`). On hard primary death, `failoverBranch()`
  *     runs `SELECT pg_promote(true, 30)` in-place with zero disk copy / VM boot (`< 2 s` cutover,
  *     0 lost commits).
  *   - `mode: "wal-disk"`: lightweight `pg_receivewal --synchronous` microVM writing WAL onto a
- *     standalone shared-pool VirtaX Disk, replayed via cold PITR on failover.
+ *     standalone shared-pool virtax Disk, replayed via cold PITR on failover.
  */
 export async function enableSyncWal(
   client: Client,
@@ -2308,7 +2393,7 @@ export async function enableSyncWal(
     await disableSyncWal(client, store, branchName).catch(() => undefined);
   }
 
-  // 1. Attach the standby directly to the branch's own isolated VirtaX eBPF network
+  // 1. Attach the standby directly to the branch's own isolated virtax eBPF network
   //    (single NIC on both VMs -> zero multi-NIC routing collisions across workers).
   const replNetId = branch.networkId as NetworkId;
   let primaryReplIp = current.devices?.find((d): d is Extract<typeof d, { kind: "net" }> => d.kind === "net")?.ip;
@@ -2371,8 +2456,8 @@ for cf in "$PGDATA/postgresql.conf" "$PGDATA/pg_hba.conf" "$PGDATA/postgresql.au
   fi
 done
 rm -f "$PGDATA/postmaster.pid" "$PGDATA/recovery.signal"
-sed -i '/synchronous_standby_names/d;/primary_conninfo/d;/primary_slot_name/d;/hot_standby/d;/restore_command/d;/recovery_target/d;/wal_retrieve_retry_interval/d;/wal_receiver_status_interval/d;/wal_receiver_timeout/d' "$PGDATA/postgresql.auto.conf" 2>/dev/null || true
-printf "synchronous_standby_names = ''\\nhot_standby = on\\nrecovery_target_timeline = 'latest'\\nwal_retrieve_retry_interval = '50ms'\\nwal_receiver_status_interval = '100ms'\\nwal_receiver_timeout = '2s'\\nprimary_conninfo = 'host=%s port=5432 user=postgres password=%s application_name=%s connect_timeout=1 tcp_user_timeout=1000 keepalives=1 keepalives_idle=1 keepalives_interval=1 keepalives_count=2'\\nprimary_slot_name = '%s'\\n" "$VXPG_PRIMARY_IP" "$VXPG_PG_PASSWORD" "$VXPG_SLOT" "$VXPG_SLOT" >> "$PGDATA/postgresql.auto.conf"
+sed -i '/synchronous_standby_names/d;/primary_conninfo/d;/primary_slot_name/d;/hot_standby/d;/restore_command/d;/recovery_target/d;/wal_retrieve_retry_interval/d;/wal_receiver_status_interval/d;/wal_receiver_timeout/d;/checkpoint_timeout/d;/checkpoint_completion_target/d;/max_wal_size/d' "$PGDATA/postgresql.auto.conf" 2>/dev/null || true
+printf "synchronous_standby_names = ''\\nhot_standby = on\\nrecovery_target_timeline = 'latest'\\nwal_retrieve_retry_interval = '50ms'\\nwal_receiver_status_interval = '100ms'\\nwal_receiver_timeout = '1s'\\ncheckpoint_timeout = '30s'\\ncheckpoint_completion_target = 0.9\\nmax_wal_size = '256MB'\\nprimary_conninfo = 'host=%s port=5432 user=postgres password=%s application_name=%s connect_timeout=1 tcp_user_timeout=1000 keepalives=1 keepalives_idle=1 keepalives_interval=1 keepalives_count=2'\\nprimary_slot_name = '%s'\\n" "$VXPG_PRIMARY_IP" "$VXPG_PG_PASSWORD" "$VXPG_SLOT" "$VXPG_SLOT" >> "$PGDATA/postgresql.auto.conf"
 touch "$PGDATA/standby.signal"
 mkdir -p /var/run/postgresql
 chown -R postgres:postgres /var/run/postgresql "$PGDATA"
@@ -2438,7 +2523,7 @@ fi`;
     );
     walMachine = extractArrived(standbyArrival) as OciMachine;
   } else {
-    // 4b. Standalone VirtaX Disk + lightweight pg_receivewal --synchronous receiver microVM.
+    // 4b. Standalone virtax Disk + lightweight pg_receivewal --synchronous receiver microVM.
     const walDisk = await withTransientRetry(() =>
       client.disk.create(
         {
@@ -2682,6 +2767,7 @@ fi`;
     ...(walDiskId ? { walDiskId } : {}),
     walMachineId: walMachine.id,
     walWorkerNode: walMachine.on,
+    ...(walIp ? { walIp } : {}),
     replNetworkId: replNetId,
     slotName: safeSlot,
     baselinePointId: baselinePt.id,
@@ -2807,6 +2893,7 @@ export interface FailoverBranchResult {
   rpoSeconds: number;
   walReplayMode: "hot-standby-sync-rpo0" | "sync-wal-disk-rpo0" | "point-only";
   walReplayMs?: number;
+  promoteFlipMs?: number;
   walSegmentsReplayed?: number;
   policyPersisted?: boolean;
   rearmed?: boolean;
@@ -2835,18 +2922,25 @@ export async function failoverBranch(
   client: Client,
   store: StateStore,
   branchName: string,
-  options: { to?: NodeName; fromPointId?: string; autoRearm?: boolean } = {},
+  options: {
+    to?: NodeName;
+    fromPointId?: string;
+    autoRearm?: boolean;
+    prewarmedStandbyConn?: import("./pg-backend.js").PgBackendConnection;
+  } = {},
 ): Promise<FailoverBranchResult> {
   const branch = store.requireBranch(branchName);
   const oldMachineId = branch.machineId;
   const syncWal = branch.syncWal;
   const syncWalMode = syncWal ? (syncWal.mode ?? "wal-disk") : undefined;
   let fromWorker = branch.workerNode ?? "unknown";
-  try {
-    const m = await client.machine.get(oldMachineId as MachineId);
-    if (m.on) fromWorker = m.on;
-  } catch {
-    // old machine or worker may already be unreachable
+  if (fromWorker === "unknown" || syncWalMode !== "hot-standby") {
+    try {
+      const m = await client.machine.get(oldMachineId as MachineId);
+      if (m.on) fromWorker = m.on;
+    } catch {
+      // old machine or worker may already be unreachable
+    }
   }
 
   let targetWorker = options.to;
@@ -2897,65 +2991,118 @@ export async function failoverBranch(
   let replacement: OciMachine;
   let walReplayMode: "hot-standby-sync-rpo0" | "sync-wal-disk-rpo0" | "point-only" = "point-only";
   let walReplayMs: number | undefined;
+  let promoteFlipMs: number | undefined;
   let walSegmentsReplayed: number | undefined;
   let lsn: string | undefined = pointRec?.lsn;
+  let parallelPolicyPromise: Promise<boolean> | null = null;
 
   if (syncWal && syncWalMode === "hot-standby") {
     // Fast path: promote the already-running synchronous streaming hot standby in-place
-    // over a SINGLE direct PG wire connection (zero disk copy, zero VM boot, zero machine.exec/psql
-    // subprocess forks, and 50ms wal_retrieve_retry_interval -> sub-400ms RPO=0 cutover!).
+    // using a pre-warmed wire socket (0 ms dial/auth), immediate walreceiver termination,
+    // non-blocking pg_promote(false) + 15 ms recovery-exit polling, and parallel fencing!
     const walReplayT0 = Date.now();
-    replacement = (await client.machine.get(syncWal.walMachineId as MachineId)) as OciMachine;
-    if (replacement.phase !== "running") {
-      throw new Error(
-        `Hot standby VM ${syncWal.walMachineId} on ${syncWal.walWorkerNode} is in phase "${replacement.phase}", cannot promote`,
-      );
+    const prewarmed = options.prewarmedStandbyConn?.isAlive() ? options.prewarmedStandbyConn : undefined;
+
+    // Parallel non-blocking fencing of old primary + eBPF policy tightening on standby!
+    void client.machine.stop(oldMachineId as MachineId, { force: true }).catch(() => undefined);
+    if (branch.tapPolicy?.mode === "pg-only") {
+      parallelPolicyPromise = (async (): Promise<boolean> => {
+        try {
+          if (syncWal.walIp) {
+            await pushHostWhoIsAttribute(
+              { ip: syncWal.walIp, machineId: syncWal.walMachineId, machineName: `vxpg-${branchName}` },
+              syncWal.walWorkerNode,
+            );
+          }
+          await setHostTapPolicy(
+            {
+              machineId: syncWal.walMachineId,
+              ...(syncWal.walIp ? { guestIp: syncWal.walIp } : {}),
+              mode: branch.tapPolicy!.mode,
+              allowedPort: branch.tapPolicy!.allowedPort ?? 5432,
+              allowOutboundPg: branch.tapPolicy!.allowOutboundPg === true,
+            },
+            syncWal.walWorkerNode,
+          );
+          if (fromWorker && fromWorker !== syncWal.walWorkerNode) {
+            void setHostTapPolicy({ machineId: oldMachineId, mode: "observe" }, fromWorker).catch(() => undefined);
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+    }
+
+    if (prewarmed) {
+      replacement = {
+        id: syncWal.walMachineId as MachineId,
+        on: syncWal.walWorkerNode as NodeName,
+        phase: "running",
+      } as unknown as OciMachine;
+    } else {
+      replacement = (await client.machine.get(syncWal.walMachineId as MachineId)) as OciMachine;
+      if (replacement.phase !== "running") {
+        throw new Error(
+          `Hot standby VM ${syncWal.walMachineId} on ${syncWal.walWorkerNode} is in phase "${replacement.phase}", cannot promote`,
+        );
+      }
     }
 
     let promotedViaWire = false;
-    if (typeof client.machine.tunnel === "function") {
+    if (prewarmed || typeof client.machine.tunnel === "function") {
       try {
         const tDial0 = Date.now();
-        const wireConn = await openBackendConnection(
-          client,
-          replacement.id,
-          "postgres",
-          "postgres",
-          branch.password,
-          { application_name: "vxpg-promote" },
-        );
-        const dialMs = Date.now() - tDial0;
+        const wireConn =
+          prewarmed ??
+          (await openBackendConnection(client, replacement.id, "postgres", "postgres", branch.password, {
+            application_name: "vxpg-promote",
+          }));
+        const dialMs = prewarmed ? 0 : Date.now() - tDial0;
+        const ownsConn = !prewarmed;
         try {
-          // Critical cutover path: promote hot standby in-place (synchronous_standby_names=''
-          // was already written at standby boot; primary_conninfo/primary_slot_name are ignored
-          // once standby.signal is removed and overwritten cleanly when tryAutoRearmSyncWal runs).
+          // Kill stalled walreceiver immediately (no TCP FIN arrives after SIGKILL on primary)
+          // and fire non-blocking pg_promote(false) in a single PG wire round-trip!
           const tProm0 = Date.now();
-          const pRes = await wireConn.querySimple("SELECT pg_promote(true, 30)::text;");
-          const promoteSqlMs = Date.now() - tProm0;
-          const pVal = pRes.rows[0]?.[0]?.trim();
-          if (pRes.error || (pVal !== "t" && pVal !== "true")) {
-            throw new Error(`pg_promote wire error: ${pRes.error ?? `out="${pVal ?? ""}"`}`);
-          }
-          // Single wire round-trip to verify writable primary, capture LSN, and bump vxpg_cow fork epoch.
-          const tVer0 = Date.now();
-          const vRes = await wireConn.querySimple(
-            "SELECT pg_is_in_recovery()::text || '|' || pg_current_wal_lsn()::text || '|' || CASE WHEN EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'vxpg_bump_fork_epoch') THEN vxpg_bump_fork_epoch()::text ELSE '0' END;",
+          const pRes = await wireConn.querySimple(
+            "SELECT (SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_wal_receiver) _w)::text, pg_promote(false)::text;",
           );
-          const verifySqlMs = Date.now() - tVer0;
-          const postOut = vRes.rows[0]?.[0]?.trim() ?? "";
-          const [inRec, promotedLsn] = postOut.split("|");
-          if (vRes.error || (inRec !== "f" && inRec !== "false")) {
-            throw new Error(`Promoted standby ${replacement.id} did not become writable primary: out="${postOut}"`);
+          const pVal = pRes.rows[0]?.[1]?.trim();
+          if (pRes.error || (pVal !== "t" && pVal !== "true")) {
+            throw new Error(`pg_promote(false) wire error: ${pRes.error ?? `out="${pVal ?? ""}"`}`);
           }
-          if (promotedLsn) lsn = promotedLsn;
+
+          // Poll pg_is_in_recovery() every 15 ms on the same socket until PG17 exits recovery,
+          // capturing current WAL LSN and bumping vxpg_cow fork epoch in that exact round-trip.
+          const pollDeadline = Date.now() + 30_000;
+          let flipped = false;
+          while (Date.now() < pollDeadline) {
+            const vRes = await wireConn.querySimple(
+              "SELECT pg_is_in_recovery()::text || '|' || CASE WHEN pg_is_in_recovery() THEN '' ELSE pg_current_wal_lsn()::text || '|' || CASE WHEN EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'vxpg_bump_fork_epoch') THEN vxpg_bump_fork_epoch()::text ELSE '0' END END;",
+            );
+            const postOut = vRes.rows[0]?.[0]?.trim() ?? "";
+            const [inRec, promotedLsn] = postOut.split("|");
+            if (!vRes.error && (inRec === "f" || inRec === "false")) {
+              if (promotedLsn) lsn = promotedLsn;
+              flipped = true;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          if (!flipped) {
+            throw new Error(`Promoted standby ${replacement.id} did not exit recovery within 30s`);
+          }
+          promoteFlipMs = Date.now() - tProm0;
           promotedViaWire = true;
           if (process.env.VXPG_VERBOSE === "1") {
             console.log(
-              `[vxpg:failover] hot-standby wire promote ${replacement.id}: dial=${dialMs}ms pg_promote=${promoteSqlMs}ms verify=${verifySqlMs}ms`,
+              `[vxpg:failover] hot-standby fast wire promote ${replacement.id}: prewarmed=${Boolean(prewarmed)} dial=${dialMs}ms promoteFlip=${promoteFlipMs}ms`,
             );
           }
         } finally {
-          await wireConn.close().catch(() => undefined);
+          if (ownsConn) {
+            await wireConn.close().catch(() => undefined);
+          }
         }
       } catch (wireErr) {
         if (process.env.VXPG_VERBOSE === "1") {
@@ -2963,7 +3110,6 @@ export async function failoverBranch(
             `[vxpg:failover] hot-standby wire promote fell back to exec: ${wireErr instanceof Error ? wireErr.message : String(wireErr)}`,
           );
         }
-        // Fallback to single machine.exec if direct PG tunnel is unavailable (e.g. unit-test fake clients).
         if (typeof client.machine.exec !== "function") throw wireErr;
       }
     }
@@ -3035,7 +3181,7 @@ export async function failoverBranch(
 
     if (syncWal && syncWal.walDiskId) {
       // 1. Gracefully stop the surviving standby WAL receiver so pg_receivewal flushes/exits and
-      //    VirtaX detaches walDiskId cleanly on the surviving worker.
+      //    virtax detaches walDiskId cleanly on the surviving worker.
       store.updateOp(opId, { step: "detaching-sync-wal-disk" });
       await client.machine.stop(syncWal.walMachineId as MachineId, { grace: 5, wait: true }).catch(() =>
         client.machine.stop(syncWal.walMachineId as MachineId, { force: true, wait: true }).catch(() => undefined),
@@ -3044,7 +3190,7 @@ export async function failoverBranch(
       await setHostTapPolicy({ machineId: syncWal.walMachineId, mode: "observe" }, syncWal.walWorkerNode).catch(() => undefined);
 
       // 2. Boot the replacement PG17 VM directly from the recovery Point's boot disk with the
-      //    surviving standalone WAL VirtaX Disk attached, replaying every WAL byte through the
+      //    surviving standalone WAL virtax Disk attached, replaying every WAL byte through the
       //    final .partial segment before promoting to writable primary (RPO = 0!).
       const walReplayT0 = Date.now();
       const fromBootImg = await withTransientRetry(() => client.image.oci(bootDisk.id));
@@ -3277,9 +3423,15 @@ fi`;
   }
 
   // Re-apply persisted eBPF tap_policy on the replacement VM BEFORE route cutover
-  // (tightening hot-standby's allowOutboundPg back to the branch's strict pg-only policy).
+  // (already started in parallel during hot-standby fast promote when syncWal.walIp was cached!).
   let policyPersisted = false;
-  if (branch.tapPolicy?.mode === "pg-only") {
+  if (parallelPolicyPromise) {
+    policyPersisted = await Promise.race([
+      parallelPolicyPromise,
+      new Promise<boolean>((r) => setTimeout(() => r(false), 1500)),
+    ]);
+  }
+  if (!policyPersisted && branch.tapPolicy?.mode === "pg-only") {
     let replIp = replacement.devices?.find((d): d is Extract<typeof d, { kind: "net" }> => d.kind === "net")?.ip;
     if (!replIp && typeof client.network?.members === "function") {
       try {
@@ -3366,6 +3518,7 @@ fi`;
     rpoSeconds,
     walReplayMode,
     ...(walReplayMs !== undefined ? { walReplayMs } : {}),
+    ...(promoteFlipMs !== undefined ? { promoteFlipMs } : {}),
     ...(walSegmentsReplayed !== undefined ? { walSegmentsReplayed } : {}),
     ...(branch.tapPolicy?.mode === "pg-only" ? { policyPersisted } : {}),
     ...(rearmRes ?? {}),
@@ -3424,7 +3577,7 @@ export async function destroyBranch(
     }
   }
 
-  // Clean up per-branch secret from VirtaX Secret Store if one was allocated.
+  // Clean up per-branch secret from virtax Secret Store if one was allocated.
   if (branch.secretStoreId && branch.secretName && client.secret?.remove) {
     try {
       await client.secret.remove({ store: branch.secretStoreId as StoreId, name: branch.secretName });

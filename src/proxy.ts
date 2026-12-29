@@ -119,6 +119,7 @@ export interface AutonomousFailoverRecord {
   detectionMs?: number;
   failoverMs: number;
   promoteMs?: number;
+  promoteFlipMs?: number;
   fromWorker: string;
   toWorker: string;
   oldMachineId: string;
@@ -200,6 +201,7 @@ export interface RunningProxy {
     totalMovesPreservingClients: number;
     totalFailoversPreservingClients: number;
     totalAutonomousFailovers: number;
+    totalReadRetriesAcrossFailover: number;
     totalForkOffloads: number;
     totalCompactsPreservingClients: number;
     totalReaperDeferralsFromEbpf: number;
@@ -317,6 +319,26 @@ export function isReadOnlyAnalyticalSql(sql: string): boolean {
   return /^(?:SELECT|WITH|EXPLAIN\s+(?:\([^)]*\)\s*)?SELECT|COPY\s+\(\s*SELECT)/i.test(cleaned);
 }
 
+/**
+ * Strictly determines whether a single-statement turn interrupted mid-flight by a primary
+ * SIGKILL failover can be transparently replayed on the newly promoted standby without any
+ * risk of duplicating writes, sequence increments, locks, or transaction side effects.
+ */
+export function isSafeReadRetry(sql: string): boolean {
+  const cleaned = sql.replace(/\/\*[\s\S]*?\*\//g, " ").trim().replace(/;+\s*$/, "");
+  if (!cleaned || cleaned.includes(";")) return false;
+  if (/\bFOR\s+(?:UPDATE|NO\s+KEY\s+UPDATE|SHARE|KEY\s+SHARE)\b/i.test(cleaned)) return false;
+  if (/\bEXPLAIN\s*\([^)]*\bANALYZE\b/i.test(cleaned) || /^EXPLAIN\s+ANALYZE\b/i.test(cleaned)) return false;
+  if (
+    /\b(?:INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|SET|RESET|DISCARD|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|CALL|DO|COPY|VACUUM|LOCK|LISTEN|NOTIFY|PREPARE|DEALLOCATE|nextval|setval|pg_advisory|pg_terminate|pg_cancel|pg_promote|pg_create|pg_drop|vxpg_)\b/i.test(
+      cleaned,
+    )
+  ) {
+    return false;
+  }
+  return /^(?:SELECT|WITH|SHOW|EXPLAIN)\b/i.test(cleaned);
+}
+
 function writeToStream(stream: NodeDuplex, data: Buffer | Uint8Array): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     if (stream.destroyed || !stream.writable) {
@@ -380,6 +402,87 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   // Idle backend pool keyed by `${machineId}:${user}:${database}` -> PgBackendConnection[]
   const idlePool = new Map<string, PgBackendConnection[]>();
 
+  // Pre-warmed hot-standby promoter connections keyed by branchName so failover executes
+  // pg_terminate_backend(walreceiver) + pg_promote(false) with 0 ms dial/SCRAM latency.
+  const standbyPromoterConns = new Map<
+    string,
+    { machineId: string; conn: PgBackendConnection; lastKeepaliveAt: number }
+  >();
+  const standbyPrewarmInflight = new Set<string>();
+
+  const closeStandbyPromoter = async (branchName?: string): Promise<void> => {
+    const names = branchName ? [branchName] : Array.from(standbyPromoterConns.keys());
+    for (const name of names) {
+      const entry = standbyPromoterConns.get(name);
+      if (entry) {
+        standbyPromoterConns.delete(name);
+        await entry.conn.close().catch(() => undefined);
+      }
+    }
+  };
+
+  const ensurePrewarmedStandbyConn = async (b: BranchRecord): Promise<void> => {
+    if (!autoFailoverCfg.enabled || typeof client.machine.tunnel !== "function") return;
+    if (!b.syncWal || b.syncWal.mode !== "hot-standby" || b.lastPhase !== "running") {
+      await closeStandbyPromoter(b.name);
+      return;
+    }
+    const existing = standbyPromoterConns.get(b.name);
+    if (existing) {
+      if (existing.machineId === b.syncWal.walMachineId && existing.conn.isAlive()) {
+        if (Date.now() - existing.lastKeepaliveAt >= 10_000) {
+          existing.lastKeepaliveAt = Date.now();
+          const ping = await existing.conn.querySimple("SELECT 1;").catch(() => null);
+          if (!ping || ping.error) {
+            standbyPromoterConns.delete(b.name);
+            await existing.conn.close().catch(() => undefined);
+          } else {
+            return;
+          }
+        } else {
+          return;
+        }
+      } else {
+        standbyPromoterConns.delete(b.name);
+        await existing.conn.close().catch(() => undefined);
+      }
+    }
+    if (standbyPrewarmInflight.has(b.name)) return;
+    standbyPrewarmInflight.add(b.name);
+    try {
+      const targetId = b.syncWal.walMachineId;
+      const conn = await openBackendConnection(client, targetId, "postgres", "postgres", b.password, {
+        application_name: "vxpg-promoter",
+      });
+      if (!conn.isAlive()) {
+        await conn.close().catch(() => undefined);
+        return;
+      }
+      const prev = standbyPromoterConns.get(b.name);
+      if (prev) await prev.conn.close().catch(() => undefined);
+      standbyPromoterConns.set(b.name, { machineId: targetId, conn, lastKeepaliveAt: Date.now() });
+    } catch {
+      // Standby may still be booting or hibernated; retry on next supervisor tick.
+    } finally {
+      standbyPrewarmInflight.delete(b.name);
+    }
+  };
+
+  const takePrewarmedStandbyConn = (branchName: string, expectedMachineId?: string): PgBackendConnection | undefined => {
+    const entry = standbyPromoterConns.get(branchName);
+    if (!entry) return undefined;
+    standbyPromoterConns.delete(branchName);
+    if (expectedMachineId && entry.machineId !== expectedMachineId) {
+      void entry.conn.close().catch(() => undefined);
+      return undefined;
+    }
+    if (!entry.conn.isAlive()) {
+      void entry.conn.close().catch(() => undefined);
+      return undefined;
+    }
+    return entry.conn;
+  };
+
   // Wire-level decrypted SQL shadow sessions keyed by sourceBranch
   const shadowSessions = new Map<string, ShadowSession>();
   const lastShadowReports = new Map<string, ShadowReport>();
@@ -401,6 +504,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   let totalMovesPreservingClients = 0;
   let totalFailoversPreservingClients = 0;
   let totalAutonomousFailovers = 0;
+  let totalReadRetriesAcrossFailover = 0;
   let totalForkOffloads = 0;
   let totalCompactsPreservingClients = 0;
   let totalReaperDeferralsFromEbpf = 0;
@@ -855,7 +959,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     foOpts?: { to?: NodeName; fromPointId?: string; autoRearm?: boolean },
   ) => {
     // Emergency worker-loss failover forces drain clear after brief grace since dead worker backends cannot respond.
-    const release = await acquireDrain(branchName, { force: true, timeoutMs: 250 });
+    const release = await acquireDrain(branchName, { force: true, timeoutMs: 50 });
     let result: Awaited<ReturnType<typeof virtaxFailoverBranch>>;
     let previousSyncWalMode: "hot-standby" | "wal-disk" | undefined;
     let previousSyncWalSlot: string | undefined;
@@ -866,20 +970,33 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         previousSyncWalMode = existing.syncWal.mode ?? "wal-disk";
         previousSyncWalSlot = existing.syncWal.slotName;
       }
-      await closeIdleBackendsForMachine(existing.machineId);
+      // Close dead primary idle pool in background so cutover isn't delayed waiting for dead tunnels.
+      void closeIdleBackendsForMachine(existing.machineId).catch(() => undefined);
       const parked = parkedConns.get(branchName) ?? 0;
+      const prewarmed = takePrewarmedStandbyConn(branchName, existing.syncWal?.walMachineId);
       // Cut over while holding the drain lock, then release parked clients BEFORE optional auto-rearm.
       result = await virtaxFailoverBranch(client, store, branchName, {
         to: foOpts?.to,
         fromPointId: foOpts?.fromPointId,
         autoRearm: false,
+        prewarmedStandbyConn: prewarmed,
       });
+      // Recycle the already-authenticated promoted standby socket straight into the primary idle pool
+      // so the very first waiting client resumes with 0 ms dial/SCRAM latency!
+      if (prewarmed) {
+        if (prewarmed.isAlive() && result.newMachineId === prewarmed.machineId) {
+          prewarmed.lastClientId = 0;
+          returnIdleBackend(branchName, prewarmed);
+        } else {
+          void prewarmed.close().catch(() => undefined);
+        }
+      }
       if (parked > 0) totalFailoversPreservingClients++;
       emit({
         type: "failover",
         branch: branchName,
         durationMs: result.failoverMs,
-        detail: `Failed over ${branchName} ${result.fromWorker} -> ${result.toWorker} (${result.walReplayMode}, ${result.failoverMs} ms, RPO ${result.rpoSeconds}s, ${parked} parked client${parked === 1 ? "" : "s"} preserved)`,
+        detail: `Failed over ${branchName} ${result.fromWorker} -> ${result.toWorker} (${result.walReplayMode}, ${result.failoverMs} ms, flip ${result.promoteFlipMs ?? "n/a"} ms, RPO ${result.rpoSeconds}s, ${parked} parked client${parked === 1 ? "" : "s"} preserved)`,
       });
     } finally {
       release();
@@ -891,6 +1008,11 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         slotName: previousSyncWalSlot,
       });
       result = { ...result, ...rearm };
+      if (rearm.rearmed) {
+        store.reload();
+        const refreshed = store.getBranch(branchName);
+        if (refreshed) void ensurePrewarmedStandbyConn(refreshed);
+      }
     }
     return result;
   };
@@ -930,12 +1052,13 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           // a real PG SSLRequest probe (catches kill -9 virtax-vmm before Raft phase transition
           // AND catches an in-guest postmaster crash!).
           if (!confirmedDead && typeof client.machine.tunnel === "function") {
+            const probeTimeoutMs = trigger === "backend-eof" ? 300 : 1000;
             const probePg5432 = async (): Promise<boolean> => {
               let probeTun: Awaited<ReturnType<Client["machine"]["tunnel"]>> | undefined;
               try {
                 probeTun = await Promise.race([
                   client.machine.tunnel(b.machineId as MachineId, 5432),
-                  new Promise<never>((_, rej) => setTimeout(() => rej(new Error("tunnel-timeout")), 1000)),
+                  new Promise<never>((_, rej) => setTimeout(() => rej(new Error("tunnel-timeout")), probeTimeoutMs)),
                 ]);
                 const sslReq = Buffer.alloc(8);
                 sslReq.writeInt32BE(8, 0);
@@ -948,7 +1071,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
                     }
                     return false;
                   })(),
-                  new Promise<boolean>((r) => setTimeout(() => r(false), 1000)),
+                  new Promise<boolean>((r) => setTimeout(() => r(false), probeTimeoutMs)),
                 ]);
                 return gotReply;
               } catch {
@@ -1004,6 +1127,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         detectionMs,
         failoverMs: res.failoverMs,
         ...(res.walReplayMs !== undefined ? { promoteMs: res.walReplayMs } : {}),
+        ...(res.promoteFlipMs !== undefined ? { promoteFlipMs: res.promoteFlipMs } : {}),
         fromWorker: res.fromWorker,
         toWorker: res.toWorker,
         oldMachineId: res.oldMachineId,
@@ -1023,6 +1147,11 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
             rec.rearmed = rearm.rearmed;
             if (rearm.rearmMs !== undefined) rec.rearmMs = rearm.rearmMs;
             if (rearm.rearmStandbyWorker) rec.rearmStandbyWorker = rearm.rearmStandbyWorker;
+            if (rearm.rearmed) {
+              store.reload();
+              const refreshed = store.getBranch(branchName);
+              if (refreshed) void ensurePrewarmedStandbyConn(refreshed);
+            }
             return rearm;
           })
           .catch((err) => {
@@ -1357,6 +1486,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     let pinnedFromPool = false;
     let forwardedAnyInTurn = false;
     let turnReplayBufs: Buffer[] = [];
+    let turnReplaySql = "";
     let pendingSyncs = 0;
     let hasUnsyncedExtended = false;
     let sessionPinnedReason: string | null = null;
@@ -1424,6 +1554,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       pinnedFromPool = false;
       forwardedAnyInTurn = false;
       turnReplayBufs = [];
+      turnReplaySql = "";
       pendingSyncs = 0;
       hasUnsyncedExtended = false;
       setSessionPin(null);
@@ -1510,10 +1641,20 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
           if (!frame || readErr) {
             // If autonomous failover is enabled on a sync-WAL branch, detect primary VMM death
-            // immediately and retry the un-forwarded turn transparently on the newly promoted standby!
+            // immediately and transparently replay ONLY safe single-statement read-only turns
+            // (txStatus === 'I', zero bytes forwarded). Mid-flight writes receive clean PG 08006
+            // + ReadyForQuery('I') on the intact TLS socket so commits are never double-applied.
             if (autoFailoverCfg.enabled) {
               const foRec = await checkAndTriggerAutonomousFailover(branchName, "backend-eof");
-              if (foRec && !forwardedAnyInTurn && turnReplayBufs.length > 0 && !closed) {
+              if (
+                foRec &&
+                !forwardedAnyInTurn &&
+                txStatus === "I" &&
+                turnReplayBufs.length > 0 &&
+                isSafeReadRetry(turnReplaySql) &&
+                !closed
+              ) {
+                totalReadRetriesAcrossFailover++;
                 conn.close().catch(() => undefined);
                 pinnedFromPool = false;
                 const fresh = await dialFreshBackend(branchName);
@@ -1684,6 +1825,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         pinnedFromPool = fromPool;
         forwardedAnyInTurn = false;
         turnReplayBufs = [];
+        turnReplaySql = "";
         pendingSyncs = 0;
         hasUnsyncedExtended = false;
         txStatus = "I";
@@ -1880,6 +2022,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
           if (!forwardedAnyInTurn && turnReplayBufs.length < 32) {
             turnReplayBufs.push(Buffer.from(f.raw));
+            if (f.type === "Q" || f.type === "P") {
+              const s = extractSqlFromFrame(f);
+              if (s) turnReplaySql = turnReplaySql ? `${turnReplaySql}; ${s}` : s;
+            }
           }
 
           if (txShadowSession && !txShadowAborted) {
@@ -2155,8 +2301,12 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     ? setInterval(async () => {
         store.reload();
         for (const b of store.listBranches()) {
-          if (!b.syncWal || b.lastPhase !== "running") continue;
+          if (!b.syncWal || b.lastPhase !== "running") {
+            if (standbyPromoterConns.has(b.name)) void closeStandbyPromoter(b.name);
+            continue;
+          }
           if (inflightFailovers.has(b.name) || inflightHibernates.has(b.name) || drainGates.has(b.name)) continue;
+          void ensurePrewarmedStandbyConn(b);
           await checkAndTriggerAutonomousFailover(b.name, "health-probe");
         }
       }, Math.max(150, autoFailoverCfg.probeIntervalMs ?? 500))
@@ -2654,6 +2804,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         totalMovesPreservingClients,
         totalFailoversPreservingClients,
         totalAutonomousFailovers,
+        totalReadRetriesAcrossFailover,
         totalForkOffloads,
         totalCompactsPreservingClients,
         totalReaperDeferralsFromEbpf,
@@ -2680,6 +2831,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         }
       }
       clientSockets.clear();
+      await closeStandbyPromoter();
       await closeAllIdleBackends();
       for (const res of sseClients) res.end();
       sseClients.clear();

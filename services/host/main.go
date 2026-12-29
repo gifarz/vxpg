@@ -253,7 +253,7 @@ func (s *hostState) snapshotSeen() (map[string]string, map[string]string) {
 	return cp, ipCp
 }
 
-// buildGuestMux serves ONLY the guest-scoped VirtaX metadata surface on 169.254.169.254:80:
+// buildGuestMux serves ONLY the guest-scoped virtax metadata surface on 169.254.169.254:80:
 // GET /health, GET /identity (caller's own WhoIs), and POST /event (stamped with caller's
 // WhoIs identity). All control/admin endpoints (/tap-policy, /probe, /events, /cow-telemetry,
 // /metrics, /attribute) are strictly rejected with 403 Forbidden so no compromised guest VM or

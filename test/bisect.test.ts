@@ -87,7 +87,7 @@ function makeBisectMockClient(badFromIndex: number, totalPoints: number, slowFro
   };
 }
 
-describe("O(log N) VirtaX CoW Point Bisector (vxpg bisect)", () => {
+describe("O(log N) virtax CoW Point Bisector (vxpg bisect)", () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {

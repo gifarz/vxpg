@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Bootstrap a 2-worker NVMe-oF TCP VirtaX cluster inside a nested KVM runner
+# Bootstrap a 2-worker NVMe-oF TCP virtax cluster inside a nested KVM runner
 # (e.g. GitHub Actions ubuntu-26.04 with /dev/kvm) for publicly reproducible Exp L
 # live machine.move() + hard worker failover proofs.
 # Usage: scripts/ci-bootstrap-2worker-nvmeof.sh <ghcr-image-tag> [work-dir] [tap-probe-bin] [bpf-obj]
@@ -264,7 +264,7 @@ fi
 ssh -n virtax-node0 "nc -zv -w 3 ${NVMET_HOST_IP} 4420 && echo 'NODE0_REACHES_NVMET_4420'"
 ssh -n virtax-node1 "nc -zv -w 3 ${NVMET_HOST_IP} 4420 && echo 'NODE1_REACHES_NVMET_4420'"
 
-echo "=== 7. Install virtax-install & provision 2-worker VirtaX cluster ==="
+echo "=== 7. Install virtax-install & provision 2-worker virtax cluster ==="
 cd "$WORK_DIR"
 curl -fsSLO https://storage.googleapis.com/virtax-releases/latest/virtax-install-linux-x86_64
 curl -fsSLO https://storage.googleapis.com/virtax-releases/latest/SHA256SUMS

@@ -49,7 +49,7 @@ concurrency:
 
 jobs:
   live-kvm-proof:
-    name: Live virtax L1 KVM Proof (Exp A-K, M v4, Live-VM O + eBPF TCX_DROP + /dev/virtax-control + Compaction)
+    name: Live virtax L1 KVM Proof (Exp A-K, M v4, RFC7323+Replay O, Live Merge P)
     if: (github.event_name == 'workflow_dispatch' && inputs.run_l1_proof == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -137,11 +137,15 @@ jobs:
             --worker-mem-cmd "cat /proc/meminfo" \
             --out /tmp/ci-live-proof.json | tee /tmp/ci-live-proof.log
 
-          echo "=== Running LIVE REAL-VM eBPF Hibernated TCP Keepalive + Ringbuf Wake Gate proof (Exp O) ==="
+          echo "=== Running LIVE REAL-VM eBPF Hibernated TCP Keepalive + Ringbuf Wake Gate + Zero-RTO Replay proof (Exp O) ==="
           node dist/cli.js prove-hibernate-gate \
             --probe-url http://127.0.0.1:9464 \
             --sleep-sec 5 \
             --out /tmp/ci-ebpf-hibernate-gate.json | tee /tmp/ci-ebpf-hibernate-gate.log
+
+          echo "=== Running LIVE Conflict-Checked, Fork-Rehearsed, Atomic xmin-CAS Branch Merge proof (Exp P) ==="
+          node dist/cli.js prove-merge \
+            --out /tmp/ci-live-merge.json | tee /tmp/ci-live-merge.log
 
           echo "=== Live /dev/virtax-control ABI v2 snapshot ==="
           curl -fsS http://127.0.0.1:9464/virtax-control | jq .
@@ -203,10 +207,32 @@ jobs:
             .vmPhaseDuringKeepalives == "hibernated" and
             .vmPhaseAfterWake == "running" and
             .kernelKeepalivesAnswered >= 3 and
+            (if .tcpTimestampsEnabled then .rfc7323TimestampsEchoed == true else true end) and
+            .ringbufCapturedBytes >= 54 and
             .wakeEventsTotal >= 1 and
             .proxyRingbufWakes >= 1 and
             .queryDeliveredOnRetransmitAfterWake == true
           ' /tmp/ci-ebpf-hibernate-gate.json >/dev/null
+          jq -e '
+            .liveBranchMerge |
+            .allPassed == true and
+            .mainSlotsBefore == 0 and
+            .mainSlotsAfter == 0 and
+            .frozenRowsVerifiedPreFork == true and
+            .conflictDetected == true and
+            .conflictZeroMutationsOnTarget == true and
+            .rehearsalPassed == true and
+            .rehearsalAmcheckCorruptions == 0 and
+            .atomicXminCasApplied == true and
+            .xminCasGuardedOps == 26 and
+            .targetFinalRowCount == 205 and
+            .targetFinalBalanceSum == 204750 and
+            .concurrentMainWritesPreserved == 50 and
+            .agentNewTableRowsOnMain == 2 and
+            .xminCasRaceAborted40001 == true and
+            .xminCasRacePreservedMainValue == true and
+            .leakedRehearsalMachines == 0
+          ' /tmp/ci-live-merge.json >/dev/null
 
           echo "## Live virtax L1 KVM Proof & Benchmark Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -229,6 +255,8 @@ jobs:
             /tmp/ci-live-proof.log
             /tmp/ci-ebpf-hibernate-gate.json
             /tmp/ci-ebpf-hibernate-gate.log
+            /tmp/ci-live-merge.json
+            /tmp/ci-live-merge.log
             /tmp/vxpg-tap-probe.log
           if-no-files-found: ignore
 

@@ -44,7 +44,7 @@ export interface BisectOptions {
   database?: string;
   /** PostgreSQL password (defaults to branch/template password or "vxpg"). */
   password?: string;
-  /** VirtaX network ID (defaults to branch/template network or ensured default network). */
+  /** virtax network ID (defaults to branch/template network or ensured default network). */
   networkId?: string;
   /** Whether to query via vxpg-guest gRPC (defaults to branch/template guestServiceEnabled). */
   useGuestService?: boolean;
@@ -372,7 +372,7 @@ export async function bisectPoints(
 
 export function formatBisectReport(report: BisectReport): string {
   const lines: string[] = [
-    `vxpg bisect — O(log N) VirtaX CoW Point Regression Bisector`,
+    `vxpg bisect — O(log N) virtax CoW Point Regression Bisector`,
     `Points searched : ${report.totalPoints} (tested ${report.forksTested} CoW forks; theoretical bound <= ${report.maxTheoreticalSteps})`,
     `Check SQL       : ${report.checkSql} (expect="${report.expectValue}"${report.maxQueryMs ? `, maxMs=${report.maxQueryMs}` : ""})`,
     `Last GOOD Point : [${report.lastGoodIndex}] ${report.lastGoodPointId}`,

@@ -359,7 +359,7 @@ describe("virtax fake control plane integration", () => {
     }
   });
 
-  it("isolates each branch on its own VirtaX eBPF network (egress=false) and rotates per-branch Secret Store passwords", async () => {
+  it("isolates each branch on its own virtax eBPF network (egress=false) and rotates per-branch Secret Store passwords", async () => {
     tempDir = mkdtempSync(join(tmpdir(), "vxpg-iso-sec-"));
     const store = new StateStore(join(tempDir, "state.db"));
     const execSqls: string[] = [];
@@ -393,13 +393,13 @@ describe("virtax fake control plane integration", () => {
       expect(dev.password).toMatch(/^vxpg_/);
       expect(execSqls.some((s) => s.includes("ALTER ROLE postgres WITH PASSWORD"))).toBe(true);
 
-      // Verify VirtaX machine net device actually got egress=false on the fork
+      // Verify virtax machine net device actually got egress=false on the fork
       const devMachine = await client.machine.get(dev.machineId as any);
       const netDev = devMachine.devices.find((d) => d.kind === "net");
       expect(netDev && netDev.kind === "net" ? netDev.egress : undefined).toBe(false);
       expect(netDev && netDev.kind === "net" ? netDev.network : undefined).toBe(dev.networkId);
 
-      // Verify cluster-native vxpg deploy attaches a detached VirtaX WAL disk and Secret Store refs
+      // Verify cluster-native vxpg deploy attaches a detached virtax WAL disk and Secret Store refs
       const deployed = await deployControlPlane(client, {
         virtaxApi: "10.0.0.1",
         virtaxApiKey: "vxk_test_key",

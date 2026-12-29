@@ -6,6 +6,7 @@ import { runDemo } from "./demo.js";
 import { deployControlPlane } from "./deploy.js";
 import { diffBranches, formatDiffTable } from "./diff.js";
 import { runDoctor } from "./doctor.js";
+import { formatMergeReport, mergeBranch } from "./merge.js";
 import { runShadowGatedMigration, testMigrationOnBranch } from "./migrate.js";
 import { collectProvenance } from "./provenance.js";
 import { startProxy } from "./proxy.js";
@@ -67,7 +68,8 @@ function usage(): void {
 Usage:
   vxpg init [--memory 512] [--cpus 1] [--force]
   vxpg create <name> [--idle 120] [--shared-network] [--allow-egress] [--rotate-password]
-  vxpg branch <parent> <child> [--idle 120] [--freeze] [--shared-network] [--allow-egress] [--rotate-password]
+  vxpg branch <parent> <child> [--idle 120] [--freeze] [--track-delta] [--shared-network] [--allow-egress] [--rotate-password]
+  vxpg merge <source> --into <target> [--db postgres] [--verify "<SQL>"] [--dry-run] [--json]
   vxpg capture <name> [--note "before migration"] [--freeze]
   vxpg list
   vxpg tree
@@ -99,6 +101,7 @@ Usage:
   vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--skip-cow-extension] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.21.json]
   vxpg prove-density50 [--count 50] [--memory 512] [--rows 200000] [--shared-buffers 128MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--out docs/proof-density50.json]
   vxpg prove-hibernate-gate [--probe-url http://127.0.0.1:9464] [--sleep-sec 5] [--out docs/proof-ebpf-hibernate-gate.json]
+  vxpg prove-merge [--out docs/proof-live-merge.json]
   vxpg demo [--keep] [--local]
 `);
 }
@@ -150,13 +153,35 @@ async function main(): Promise<void> {
         const { branch, point } = await forkBranch(client, store, parent, child, {
           autoHibernateSec,
           freeze: Boolean(flags.freeze),
+          trackDelta: Boolean(flags["track-delta"]),
           isolateNetwork: !Boolean(flags["shared-network"]),
           allowEgress: Boolean(flags["allow-egress"]),
           rotatePassword: Boolean(flags["rotate-password"]),
         });
         console.log(
-          `Forked "${branch.name}" (${branch.machineId}, net=${branch.networkId}, egress=${branch.egressAllowed ? "on" : "off"}) from "${parent}" via ${point.id} | capture ${point.captureMs} ms, fork ${branch.forkMs} ms | LSN ${branch.lastLsn ?? "-"}`,
+          `Forked "${branch.name}" (${branch.machineId}, net=${branch.networkId}, egress=${branch.egressAllowed ? "on" : "off"}${branch.deltaSlotName ? `, slot=${branch.deltaSlotName}` : ""}) from "${parent}" via ${point.id} | capture ${point.captureMs} ms, fork ${branch.forkMs} ms | LSN ${branch.lastLsn ?? "-"}`,
         );
+        break;
+      }
+
+      case "merge": {
+        const source = positional[1];
+        const target = typeof flags.into === "string" ? flags.into : positional[2];
+        if (!source || !target) {
+          throw new Error('Usage: vxpg merge <source> --into <target> [--db postgres] [--verify "<SQL>"] [--dry-run] [--json]');
+        }
+        const res = await mergeBranch(client, store, source, target, {
+          database: typeof flags.db === "string" ? flags.db : "postgres",
+          slotName: typeof flags.slot === "string" ? flags.slot : undefined,
+          verifySql: typeof flags.verify === "string" ? flags.verify : undefined,
+          dryRun: Boolean(flags["dry-run"]),
+        });
+        if (flags.json) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(formatMergeReport(res));
+        }
+        if (!res.ok) process.exitCode = 1;
         break;
       }
 
@@ -600,6 +625,30 @@ async function main(): Promise<void> {
         break;
       }
 
+      case "prove-merge": {
+        const out = typeof flags.out === "string" ? flags.out : "docs/proof-live-merge.json";
+        const modPath = new URL("../bench/prove-v7.js", import.meta.url).href;
+        const mod = (await import(modPath)) as {
+          runLiveBranchMergeProof: (args: { client: typeof client; store: StateStore }) => Promise<{ allPassed: boolean }>;
+        };
+        const ver = await client.cluster.version();
+        const provenance = await collectProvenance(client);
+        const res = await mod.runLiveBranchMergeProof({ client, store });
+        const payload = {
+          timestamp: new Date().toISOString(),
+          commit: provenance.commit,
+          serviceImagesTag: provenance.serviceImagesTag,
+          environment: provenance.environment,
+          clusterBuild: ver.build,
+          clusterRules: ver.rules,
+          liveBranchMerge: res,
+        };
+        writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", "utf8");
+        console.log(`Saved live branch merge proof JSON (Exp P) to ${out}`);
+        if (!res.allPassed) process.exitCode = 1;
+        break;
+      }
+
       case "sync-wal": {
         const sub = positional[1];
         const name = positional[2];
@@ -787,7 +836,7 @@ async function main(): Promise<void> {
         } else {
           console.log(`Deployed cluster-native vxpg control plane "${res.machineName}" (${res.machineId}) on worker ${res.workerNode}`);
           console.log(`  Detached WAL ledger disk : ${res.ledgerDiskId} (/var/lib/vxpg)`);
-          console.log(`  VirtaX Secret Store      : ${res.secretStoreId}`);
+          console.log(`  virtax Secret Store      : ${res.secretStoreId}`);
           if (res.ingressHost) console.log(`  Ingress UI host          : https://${res.ingressHost.hostname} (wakes=${res.ingressHost.wakes})`);
           if (res.publicPgPort) console.log(`  Public PG TCP port       : ${res.publicPgPort.address}:${res.publicPgPort.port}`);
         }

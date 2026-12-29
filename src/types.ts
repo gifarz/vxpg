@@ -25,6 +25,7 @@ export interface BranchSyncWal {
   walDiskId?: string;
   walMachineId: string;
   walWorkerNode: string;
+  walIp?: string;
   replNetworkId: string;
   slotName: string;
   baselinePointId?: string;
@@ -64,6 +65,10 @@ export interface BranchRecord {
   previousMachineId?: string;
   tapPolicy?: BranchTapPolicy;
   syncWal?: BranchSyncWal;
+  forkSnapshotXmax?: string;
+  forkLsn?: string;
+  forkedAt?: string;
+  deltaSlotName?: string;
 }
 
 export interface TemplateRecord {
@@ -84,7 +89,7 @@ export interface TemplateRecord {
 
 export interface PendingOp {
   id: string;
-  kind: "fork" | "promote" | "rollback" | "move" | "failover" | "compact";
+  kind: "fork" | "promote" | "rollback" | "move" | "failover" | "compact" | "merge";
   startedAt: string;
   branch: string;
   source?: string;
@@ -203,6 +208,7 @@ export interface ProxyEvent {
     | "autonomous-failover"
     | "fork-offload"
     | "compact"
+    | "merge"
     | "shadow-start"
     | "shadow-stop"
     | "shadow-divergence"

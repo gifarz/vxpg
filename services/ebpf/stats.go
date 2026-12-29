@@ -62,16 +62,17 @@ type HibConnKey struct {
 	Pad        uint32
 }
 
-// HibConnVal matches struct hib_conn_val_t in vxpg_tap.bpf.c (32 bytes).
+// HibConnVal matches struct hib_conn_val_t in vxpg_tap.bpf.c (40 bytes).
 type HibConnVal struct {
-	RcvNxt             uint32
-	SndNxt             uint32
-	RcvWnd             uint16
-	WakeNotified       uint8
-	Active             uint8
-	BranchHash         uint32
-	KeepalivesAnswered uint64
-	WakePacketsSeen    uint64
+	RcvNxt                    uint32
+	SndNxt                    uint32
+	RcvWnd                    uint16
+	WakeNotified              uint8
+	Active                    uint8
+	BranchHash                uint32
+	KeepalivesAnswered        uint64
+	WakePacketsSeen           uint64
+	Rfc7323KeepalivesAnswered uint64
 }
 
 // HibServerKey matches struct hib_server_key_t in vxpg_tap.bpf.c (12 bytes).
@@ -88,7 +89,7 @@ type HibServerVal struct {
 	BranchHash uint32
 }
 
-// HibWakeEvent matches struct hib_wake_event_t in vxpg_tap.bpf.c (32 bytes).
+// HibWakeEvent matches struct hib_wake_event_t in vxpg_tap.bpf.c (1576 bytes).
 type HibWakeEvent struct {
 	KtimeNs    uint64
 	ClientIP   uint32
@@ -98,19 +99,63 @@ type HibWakeEvent struct {
 	PayloadLen uint32
 	BranchHash uint32
 	IfIndex    uint32
+	PktLen     uint32
+	PadAlign   uint32
+	PktData    [1536]byte
 }
 
 type HibWakeEventRecord struct {
-	At         string `json:"at"`
-	KtimeNs    uint64 `json:"ktimeNs"`
-	Branch     string `json:"branch,omitempty"`
-	ClientIP   string `json:"clientIp"`
-	ServerIP   string `json:"serverIp"`
-	ClientPort uint16 `json:"clientPort"`
-	ServerPort uint16 `json:"serverPort"`
-	PayloadLen uint32 `json:"payloadLen"`
-	BranchHash uint32 `json:"branchHash"`
-	IfIndex    uint32 `json:"ifindex"`
+	At            string `json:"at"`
+	KtimeNs       uint64 `json:"ktimeNs"`
+	Branch        string `json:"branch,omitempty"`
+	ClientIP      string `json:"clientIp"`
+	ServerIP      string `json:"serverIp"`
+	ClientPort    uint16 `json:"clientPort"`
+	ServerPort    uint16 `json:"serverPort"`
+	PayloadLen    uint32 `json:"payloadLen"`
+	BranchHash    uint32 `json:"branchHash"`
+	IfIndex       uint32 `json:"ifindex"`
+	CapturedBytes uint32 `json:"capturedBytes,omitempty"`
+}
+
+// RewriteFrameForServerTap converts an L2+IPv4+TCP frame captured on a client TAP
+// (src=clientMAC, dst=routerMAC) into an egress frame injectable onto the woken
+// PostgreSQL server's TAP (src=routerMAC, dst=serverMAC), decrementing IPv4 TTL
+// by 1 and recomputing the 20-byte RFC 793 IPv4 header checksum.
+func RewriteFrameForServerTap(orig []byte, serverMAC [6]byte) ([]byte, bool) {
+	if len(orig) < 54 {
+		return nil, false
+	}
+	if (serverMAC[0] | serverMAC[1] | serverMAC[2] | serverMAC[3] | serverMAC[4] | serverMAC[5]) == 0 {
+		return nil, false
+	}
+	if binary.BigEndian.Uint16(orig[12:14]) != 0x0800 {
+		return nil, false
+	}
+	ihl := int(orig[14]&0x0f) * 4
+	if ihl != 20 || len(orig) < 14+ihl+20 {
+		return nil, false
+	}
+	out := make([]byte, len(orig))
+	copy(out, orig)
+	// dst MAC = woken PG VM's eth0 MAC; src MAC = virtax virtual router MAC (was orig dst MAC).
+	copy(out[0:6], serverMAC[:])
+	copy(out[6:12], orig[0:6])
+	if out[22] > 1 {
+		out[22]--
+	}
+	// Recompute RFC 793 IPv4 header checksum over bytes 14..34.
+	out[24] = 0
+	out[25] = 0
+	var sum uint32
+	for i := 14; i < 34; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(out[i : i+2]))
+	}
+	for sum > 0xffff {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	binary.BigEndian.PutUint16(out[24:26], ^uint16(sum))
+	return out, true
 }
 
 type TapAttribution struct {
@@ -192,7 +237,7 @@ func PolicyModeName(mode uint32) string {
 }
 
 // IsVmTapInterface distinguishes per-VM microVM TAP interfaces (e.g. virtax-x5eae555,
-// vmtap0, tap0) from shared VirtaX worker/ingress plumbing interfaces (virtax-net0,
+// vmtap0, tap0) from shared virtax worker/ingress plumbing interfaces (virtax-net0,
 // virtax-net-tun, vx-ing) so active TCX_DROP egress policies only restrict guest VMs.
 func IsVmTapInterface(name string) bool {
 	if name == "" {
@@ -464,8 +509,8 @@ func DiscoverCandidateTapInterfaces(sysNetRoot string, prefixes []string, explic
 var machineIDRegex = regexp.MustCompile(`mch_[a-zA-Z0-9]+`)
 
 // DiscoverTapAttribution scans procfs (/proc/<pid>/{comm,cmdline,fdinfo,fd,maps}) to map
-// each VirtaX TAP interface name (from TUNSETIFF fdinfo "iff:") to its owning VMM/worker
-// PID and VirtaX machineId (mch_...) whenever exposed in procfs.
+// each virtax TAP interface name (from TUNSETIFF fdinfo "iff:") to its owning VMM/worker
+// PID and virtax machineId (mch_...) whenever exposed in procfs.
 func DiscoverTapAttribution(procRoot string) map[string]TapAttribution {
 	if procRoot == "" {
 		procRoot = "/proc"

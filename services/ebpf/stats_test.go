@@ -163,7 +163,7 @@ func TestDiscoverCandidateTapInterfaces(t *testing.T) {
 		t.Fatalf("expected per-VM TAP names to be eligible for active TCX_DROP policy")
 	}
 	if IsVmTapInterface("virtax-net0") || IsVmTapInterface("virtax-net-tun") || IsVmTapInterface("vx-ing") {
-		t.Fatalf("shared VirtaX infra interfaces must be excluded from all:true TCX_DROP policy")
+		t.Fatalf("shared virtax infra interfaces must be excluded from all:true TCX_DROP policy")
 	}
 }
 
@@ -212,8 +212,12 @@ func TestCompiledBpfObjectSpecWhenPresent(t *testing.T) {
 		t.Fatalf("unexpected pg_conntrack map spec: %+v", cm)
 	}
 	hm := spec.Maps["hibernated_conns"]
-	if hm == nil || hm.Type != ebpf.Hash || hm.KeySize != 16 || hm.ValueSize != 32 {
+	if hm == nil || hm.Type != ebpf.Hash || hm.KeySize != 16 || hm.ValueSize != 40 {
 		t.Fatalf("unexpected hibernated_conns map spec: %+v", hm)
+	}
+	hm6 := spec.Maps["hibernated_conns6"]
+	if hm6 == nil || hm6.Type != ebpf.Hash || hm6.KeySize != 40 || hm6.ValueSize != 40 {
+		t.Fatalf("unexpected hibernated_conns6 map spec: %+v", hm6)
 	}
 	hs := spec.Maps["hibernated_servers"]
 	if hs == nil || hs.Type != ebpf.Hash || hs.KeySize != 12 || hs.ValueSize != 8 {
@@ -226,5 +230,45 @@ func TestCompiledBpfObjectSpecWhenPresent(t *testing.T) {
 	rm := spec.Maps["hib_wake_events"]
 	if rm == nil || rm.Type != ebpf.RingBuf {
 		t.Fatalf("unexpected hib_wake_events map spec: %+v", rm)
+	}
+}
+
+func TestRewriteFrameForServerTap(t *testing.T) {
+	orig := make([]byte, 66)
+	// dst = router MAC, src = client MAC, ethertype = IPv4
+	copy(orig[0:6], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01})
+	copy(orig[6:12], []byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x03})
+	binary.BigEndian.PutUint16(orig[12:14], 0x0800)
+	orig[14] = 0x45 // IPv4, IHL=5
+	binary.BigEndian.PutUint16(orig[16:18], 52)
+	orig[22] = 64 // TTL
+	orig[23] = 6  // TCP
+	copy(orig[26:30], []byte{10, 64, 0, 3})
+	copy(orig[30:34], []byte{10, 64, 0, 2})
+
+	srvMAC := [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02}
+	rewritten, ok := RewriteFrameForServerTap(orig, srvMAC)
+	if !ok {
+		t.Fatalf("expected RewriteFrameForServerTap to succeed")
+	}
+	if FormatMACFromBPF([6]byte(rewritten[0:6])) != "02:aa:bb:cc:dd:02" {
+		t.Fatalf("dst MAC mismatch: %x", rewritten[0:6])
+	}
+	if FormatMACFromBPF([6]byte(rewritten[6:12])) != "02:00:00:00:00:01" {
+		t.Fatalf("src MAC mismatch: %x", rewritten[6:12])
+	}
+	if rewritten[22] != 63 {
+		t.Fatalf("expected TTL decremented to 63, got %d", rewritten[22])
+	}
+	// Verify valid RFC 793 IPv4 header checksum (ones-complement sum over 20-byte header == 0xffff).
+	var sum uint32
+	for i := 14; i < 34; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(rewritten[i : i+2]))
+	}
+	for sum > 0xffff {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	if uint16(sum) != 0xffff {
+		t.Fatalf("invalid IPv4 header checksum after rewrite: sum=%#x", sum)
 	}
 }

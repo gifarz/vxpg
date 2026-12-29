@@ -8,7 +8,7 @@ import (
 	"unsafe"
 )
 
-// Exact VirtaX kernel module ABI v2 constants from boxd-sh/virtax (worker/kernel/src/abi.rs).
+// Exact virtax kernel module ABI v2 constants from boxd-sh/virtax (worker/kernel/src/abi.rs).
 const (
 	VirtaxControlDevice = "/dev/virtax-control"
 	VirtaxABIParamPath  = "/sys/module/virtax_host/parameters/abi"

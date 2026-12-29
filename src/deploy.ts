@@ -35,10 +35,10 @@ export interface DeployControlPlaneResult {
 }
 
 /**
- * Deploys vxpg itself as a cluster-native VirtaX App:
- * - Detached CoW VirtaX Disk mounted at /var/lib/vxpg for crash-atomic SQLite WAL state
- * - VIRTAX_API_KEY and VXPG_API_TOKEN stored in VirtaX Secret Stores (never plaintext in env)
- * - Optional VirtaX Ingress Host (with --wakes) and Public TCP Port for external Postgres clients
+ * Deploys vxpg itself as a cluster-native virtax App:
+ * - Detached CoW virtax Disk mounted at /var/lib/vxpg for crash-atomic SQLite WAL state
+ * - VIRTAX_API_KEY and VXPG_API_TOKEN stored in virtax Secret Stores (never plaintext in env)
+ * - Optional virtax Ingress Host (with --wakes) and Public TCP Port for external Postgres clients
  */
 export async function deployControlPlane(
   client: Client,
@@ -54,7 +54,7 @@ export async function deployControlPlane(
   const networkId = await ensureNetwork(client, "vxpg-controlplane-net");
   const secretStoreId = await ensureSecretStore(client);
   if (!secretStoreId) {
-    throw new Error("VirtaX Secret Store API is unavailable on this cluster");
+    throw new Error("virtax Secret Store API is unavailable on this cluster");
   }
 
   const apiKeySecretName = `${name.replace(/[^a-zA-Z0-9_-]/g, "_")}_virtax_api_key`;
@@ -62,7 +62,7 @@ export async function deployControlPlane(
   await client.secret.set(secretStoreId as StoreId, apiKeySecretName, options.virtaxApiKey);
   await client.secret.set(secretStoreId as StoreId, uiTokenSecretName, apiToken);
 
-  // Reuse or create detached VirtaX Disk for persistent SQLite WAL ledger
+  // Reuse or create detached virtax Disk for persistent SQLite WAL ledger
   const ledgerDiskName = `${name}-ledger`;
   let ledgerDiskId: DiskId;
   const existingDisks = await client.disk.list({ name: ledgerDiskName });

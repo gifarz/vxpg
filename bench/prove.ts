@@ -2159,12 +2159,12 @@ export async function runWorkloadProof(
       }
     }
 
-    // Release mainVm before Experiment H so the VirtaX storage pool has maximum headroom for 16 chronological Points.
+    // Release mainVm before Experiment H so the virtax storage pool has maximum headroom for 16 chronological Points.
     store.deleteBranch(mainName);
     await removeMachineSafe(client, mainVm.id);
     mainRemoved = true;
 
-    // ─── Experiment H: Automated O(log N) VirtaX CoW Point Regression Bisection ───
+    // ─── Experiment H: Automated O(log N) virtax CoW Point Regression Bisection ───
     let livePointBisect: LivePointBisectResult | undefined;
     {
       const totalPoints = 16;
@@ -2415,7 +2415,7 @@ export function formatProofMarkdown(r: ProofReport): string {
   }
   if (r.livePointBisect) {
     const h = r.livePointBisect;
-    lines.push(`- **Automated \`O(log N)\` VirtaX CoW Point bisection:** pinpointed silent corruption at **Point #${h.firstBadIndex}** (\`${h.firstBadPointId}\`) across **${h.totalPoints} Points** in strictly **${h.forksTested} CoW forks** (${h.bisectTotalMs} ms total, **${h.leakedMachines} leaked VMs**)`);
+    lines.push(`- **Automated \`O(log N)\` virtax CoW Point bisection:** pinpointed silent corruption at **Point #${h.firstBadIndex}** (\`${h.firstBadPointId}\`) across **${h.totalPoints} Points** in strictly **${h.forksTested} CoW forks** (${h.bisectTotalMs} ms total, **${h.leakedMachines} leaked VMs**)`);
   }
   if (r.cowHintBitAB) {
     const i = r.cowHintBitAB;
@@ -2426,7 +2426,7 @@ export function formatProofMarkdown(r: ProofReport): string {
   if (r.ebpfIsolationAndSecrets) {
     const j = r.ebpfIsolationAndSecrets;
     lines.push(
-      `- **Per-branch eBPF isolation + Secret Store rotation + Bearer auth (Exp J):** distinct networks=\`${j.distinctNetworks}\`, cross-branch TCP blocked=\`${j.crossBranchTcpBlocked}\`, internet egress blocked=\`${j.internetEgressBlocked}\`, VirtaX Secret Store=\`${j.secretStoreUsed}\`, cross-branch password rejected=\`${j.crossBranchPasswordRejected}\`, API 401/200/403=\`${j.apiUnauthRejected401}/${j.apiBearerAccepted200}/${j.apiSqlDisabled403}\``,
+      `- **Per-branch eBPF isolation + Secret Store rotation + Bearer auth (Exp J):** distinct networks=\`${j.distinctNetworks}\`, cross-branch TCP blocked=\`${j.crossBranchTcpBlocked}\`, internet egress blocked=\`${j.internetEgressBlocked}\`, virtax Secret Store=\`${j.secretStoreUsed}\`, cross-branch password rejected=\`${j.crossBranchPasswordRejected}\`, API 401/200/403=\`${j.apiUnauthRejected401}/${j.apiBearerAccepted200}/${j.apiSqlDisabled403}\``,
     );
   }
   if (r.extendedQueryRehydration) {

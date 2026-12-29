@@ -42,6 +42,14 @@ type whoIsBinding struct {
 	UpdatedAt   time.Time
 }
 
+type armedServerInfo struct {
+	Branch          string
+	ServerMachineID string
+	ServerIP        uint32
+	ServerPort      uint16
+	ServerMAC       [6]byte
+}
+
 type probeDaemon struct {
 	mu                   sync.Mutex
 	coll                 *ebpf.Collection
@@ -60,8 +68,13 @@ type probeDaemon struct {
 	hibWakeEvents        []HibWakeEventRecord
 	hibWakeEventsTotal   uint64
 	hibWakeSubs          map[chan HibWakeEventRecord]struct{}
-	armedServers         map[HibServerKey]string // HibServerKey -> branchName
-	branchHashToName     map[uint32]string       // branchHash -> branchName
+	armedServers         map[HibServerKey]string      // HibServerKey -> branchName
+	armedServerMeta      map[string]armedServerInfo   // branchName -> server TAP/MAC metadata for zero-RTO replay
+	wakePacketBuffer     map[string][][]byte          // branchName -> captured raw waking L2 frames
+	wakePacketsCaptured  uint64
+	wakeCapturedBytes    uint64
+	wakePacketsReplayed  uint64
+	branchHashToName     map[uint32]string            // branchHash -> branchName
 	attached             map[uint32]*attachedIface
 	policies             map[uint32]TapPolicy
 	pendingPolicies      map[string]TapPolicy // machineId -> desired policy (persists across live move / arrival!)
@@ -275,16 +288,27 @@ func (d *probeDaemon) runHibernateWakeRingReader(ctx context.Context) {
 			}
 		}
 		entry := HibWakeEventRecord{
-			At:         time.Now().UTC().Format(time.RFC3339Nano),
-			KtimeNs:    ev.KtimeNs,
-			Branch:     branchName,
-			ClientIP:   FormatIPv4FromBPF(ev.ClientIP),
-			ServerIP:   FormatIPv4FromBPF(ev.ServerIP),
-			ClientPort: Ntohs16(ev.ClientPort),
-			ServerPort: Ntohs16(ev.ServerPort),
-			PayloadLen: ev.PayloadLen,
-			BranchHash: ev.BranchHash,
-			IfIndex:    ev.IfIndex,
+			At:            time.Now().UTC().Format(time.RFC3339Nano),
+			KtimeNs:       ev.KtimeNs,
+			Branch:        branchName,
+			ClientIP:      FormatIPv4FromBPF(ev.ClientIP),
+			ServerIP:      FormatIPv4FromBPF(ev.ServerIP),
+			ClientPort:    Ntohs16(ev.ClientPort),
+			ServerPort:    Ntohs16(ev.ServerPort),
+			PayloadLen:    ev.PayloadLen,
+			BranchHash:    ev.BranchHash,
+			IfIndex:       ev.IfIndex,
+			CapturedBytes: ev.PktLen,
+		}
+		if ev.PktLen >= 54 && ev.PktLen <= 1514 && branchName != "" {
+			rawCopy := make([]byte, ev.PktLen)
+			copy(rawCopy, ev.PktData[:ev.PktLen])
+			buf := d.wakePacketBuffer[branchName]
+			if len(buf) < 4 {
+				d.wakePacketBuffer[branchName] = append(buf, rawCopy)
+			}
+			d.wakePacketsCaptured++
+			d.wakeCapturedBytes += uint64(ev.PktLen)
 		}
 		d.hibWakeEventsTotal++
 		d.hibWakeEvents = append(d.hibWakeEvents, entry)
@@ -298,9 +322,42 @@ func (d *probeDaemon) runHibernateWakeRingReader(ctx context.Context) {
 			}
 		}
 		d.mu.Unlock()
-		log.Printf("vxpg-tap-probe: ringbuf wake_event branch=%q %s:%d -> %s:%d payload=%dB branchHash=%#x",
-			entry.Branch, entry.ClientIP, entry.ClientPort, entry.ServerIP, entry.ServerPort, entry.PayloadLen, entry.BranchHash)
+		log.Printf("vxpg-tap-probe: ringbuf wake_event branch=%q %s:%d -> %s:%d payload=%dB captured=%dB branchHash=%#x",
+			entry.Branch, entry.ClientIP, entry.ClientPort, entry.ServerIP, entry.ServerPort, entry.PayloadLen, entry.CapturedBytes, entry.BranchHash)
 	}
+}
+
+func (d *probeDaemon) lookupServerMACLocked(machineID, guestIP string) [6]byte {
+	var zero [6]byte
+	if d.tapMacMap == nil {
+		return zero
+	}
+	for _, ifc := range d.lastSnapshot.Interfaces {
+		if (machineID != "" && ifc.MachineID == machineID) || (guestIP != "" && ifc.GuestIP == guestIP) {
+			var mac64 uint64
+			if err := d.tapMacMap.Lookup(ifc.IfIndex, &mac64); err == nil && mac64 != 0 {
+				var buf [8]byte
+				binary.NativeEndian.PutUint64(buf[:], mac64)
+				var mac [6]byte
+				copy(mac[:], buf[:6])
+				return mac
+			}
+		}
+	}
+	return zero
+}
+
+func injectRawL2Frame(ifindex uint32, frame []byte) error {
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, int(Htons16(0x0800)))
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	addr := &unix.SockaddrLinklayer{
+		Protocol: Htons16(0x0800),
+		Ifindex:  int(ifindex),
+	}
+	return unix.Sendto(fd, frame, 0, addr)
 }
 
 func fnv32aBranchHash(s string) uint32 {
@@ -315,7 +372,7 @@ func fnv32aBranchHash(s string) uint32 {
 	return h
 }
 
-func (d *probeDaemon) readHibernateGateTotals() (ifaces int, keepalives uint64, wakePkts uint64, wakeEvents uint64, activeConns int) {
+func (d *probeDaemon) readHibernateGateTotals() (ifaces int, keepalives uint64, rfc7323Keepalives uint64, wakePkts uint64, wakeEvents uint64, activeConns int) {
 	d.mu.Lock()
 	ifaces = len(d.hibGateLinks)
 	wakeEvents = d.hibWakeEventsTotal
@@ -330,10 +387,11 @@ func (d *probeDaemon) readHibernateGateTotals() (ifaces int, keepalives uint64, 
 				activeConns++
 			}
 			keepalives += v.KeepalivesAnswered
+			rfc7323Keepalives += v.Rfc7323KeepalivesAnswered
 			wakePkts += v.WakePacketsSeen
 		}
 	}
-	return ifaces, keepalives, wakePkts, wakeEvents, activeConns
+	return ifaces, keepalives, rfc7323Keepalives, wakePkts, wakeEvents, activeConns
 }
 
 func (d *probeDaemon) syncAttachments() {
@@ -530,7 +588,7 @@ func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 	}
 
 	snap := BuildSnapshotWithRetired(d.pinnedPath, monotonicNowNs(), entries, retired, totalSeen)
-	hibIfaces, hibKeepalives, _, hibWakeEvs, _ := d.readHibernateGateTotals()
+	hibIfaces, hibKeepalives, _, _, hibWakeEvs, _ := d.readHibernateGateTotals()
 	d.mu.Lock()
 	snap.NetlinkActive = d.netlinkActive
 	snap.NetlinkEventsHandled = d.netlinkEventsHandled
@@ -678,6 +736,8 @@ func main() {
 		hibGateLinks:     make(map[uint32]link.Link),
 		hibWakeSubs:      make(map[chan HibWakeEventRecord]struct{}),
 		armedServers:     make(map[HibServerKey]string),
+		armedServerMeta:  make(map[string]armedServerInfo),
+		wakePacketBuffer: make(map[string][][]byte),
 		branchHashToName: make(map[uint32]string),
 		attached:         make(map[uint32]*attachedIface),
 		policies:        make(map[uint32]TapPolicy),
@@ -727,10 +787,13 @@ func main() {
 		})
 	})
 	mux.HandleFunc("GET /hibernate-gate", func(w http.ResponseWriter, _ *http.Request) {
-		ifaces, keepalives, wakePkts, wakeTotal, activeConns := daemon.readHibernateGateTotals()
+		ifaces, keepalives, rfc7323Keepalives, wakePkts, wakeTotal, activeConns := daemon.readHibernateGateTotals()
 		daemon.mu.Lock()
 		evs := make([]HibWakeEventRecord, len(daemon.hibWakeEvents))
 		copy(evs, daemon.hibWakeEvents)
+		wakeCaptured := daemon.wakePacketsCaptured
+		wakeCapturedBytes := daemon.wakeCapturedBytes
+		wakeReplayed := daemon.wakePacketsReplayed
 		armedList := make([]map[string]any, 0, len(daemon.armedServers))
 		for sk, bn := range daemon.armedServers {
 			armedList = append(armedList, map[string]any{
@@ -743,14 +806,18 @@ func main() {
 		daemon.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":                       true,
-			"attachedIfaces":           ifaces,
-			"armedServers":             armedList,
-			"activeConns":              activeConns,
-			"kernelKeepalivesAnswered": keepalives,
-			"wakePacketsSeen":          wakePkts,
-			"wakeEventsTotal":          wakeTotal,
-			"wakeEvents":               evs,
+			"ok":                        true,
+			"attachedIfaces":            ifaces,
+			"armedServers":              armedList,
+			"activeConns":               activeConns,
+			"kernelKeepalivesAnswered":  keepalives,
+			"rfc7323KeepalivesAnswered": rfc7323Keepalives,
+			"wakePacketsSeen":           wakePkts,
+			"wakeEventsTotal":           wakeTotal,
+			"wakePacketsCaptured":       wakeCaptured,
+			"wakeCapturedBytes":         wakeCapturedBytes,
+			"wakePacketsReplayed":       wakeReplayed,
+			"wakeEvents":                evs,
 		})
 	})
 	mux.HandleFunc("GET /hibernate-gate/stream", func(w http.ResponseWriter, r *http.Request) {
@@ -977,6 +1044,20 @@ func main() {
 			if req.Branch != "" && bHash != 0 {
 				daemon.branchHashToName[bHash] = req.Branch
 			}
+			srvMAC := daemon.lookupServerMACLocked(req.MachineID, req.ServerIP)
+			if parsedMAC, ok := ParseMACToBPF(req.ServerMAC); ok {
+				srvMAC = parsedMAC
+			}
+			if req.Branch != "" {
+				daemon.armedServerMeta[req.Branch] = armedServerInfo{
+					Branch:          req.Branch,
+					ServerMachineID: req.MachineID,
+					ServerIP:        srvIP,
+					ServerPort:      port,
+					ServerMAC:       srvMAC,
+				}
+				delete(daemon.wakePacketBuffer, req.Branch)
+			}
 			daemon.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -984,11 +1065,15 @@ func main() {
 				"action":          "arm-server",
 				"branch":          req.Branch,
 				"serverIp":        req.ServerIP,
+				"serverMac":       FormatMACFromBPF(srvMAC),
 				"clientIfindices": targetIfindices,
 				"serverPort":      port,
 				"branchHash":      bHash,
 			})
 		case "disarm-server":
+			var bufferedFrames [][]byte
+			var meta armedServerInfo
+			hasMeta := false
 			if daemon.hibServersMap != nil {
 				srvIP := ParseIPv4ToBPF(req.ServerIP)
 				port := req.ServerPort
@@ -1003,15 +1088,82 @@ func main() {
 					if matchIP || matchBranch {
 						_ = daemon.hibServersMap.Delete(sk)
 						delete(daemon.armedServers, sk)
+						if m, ok := daemon.armedServerMeta[bn]; ok && !hasMeta {
+							meta = m
+							hasMeta = true
+						}
+						if frames := daemon.wakePacketBuffer[bn]; len(frames) > 0 && len(bufferedFrames) == 0 {
+							bufferedFrames = frames
+						}
+						delete(daemon.armedServerMeta, bn)
+						delete(daemon.wakePacketBuffer, bn)
 					}
+				}
+				if req.Branch != "" {
+					if m, ok := daemon.armedServerMeta[req.Branch]; ok && !hasMeta {
+						meta = m
+						hasMeta = true
+					}
+					if frames := daemon.wakePacketBuffer[req.Branch]; len(frames) > 0 && len(bufferedFrames) == 0 {
+						bufferedFrames = frames
+					}
+					delete(daemon.armedServerMeta, req.Branch)
+					delete(daemon.wakePacketBuffer, req.Branch)
 				}
 				daemon.mu.Unlock()
 				if srvIP != 0 {
 					_ = daemon.hibServersMap.Delete(HibServerKey{ServerIP: srvIP, ClientIfIndex: 0, ServerPort: portBE})
 				}
 			}
+			// Zero-RTO post-wake replay: inject captured waking SQL frame(s) straight onto the
+			// woken PG17 VM's TAP interface so SQL executes immediately without waiting for client TCP RTO.
+			replayed := 0
+			if len(bufferedFrames) > 0 {
+				targetMachineID := req.MachineID
+				if targetMachineID == "" && hasMeta {
+					targetMachineID = meta.ServerMachineID
+				}
+				daemon.syncAttachments()
+				snap := daemon.collectSnapshot()
+				var pgTapIfindex uint32
+				for _, ifc := range snap.Interfaces {
+					if !IsVmTapInterface(ifc.IfName) {
+						continue
+					}
+					if (targetMachineID != "" && ifc.MachineID == targetMachineID) || (req.ServerIP != "" && ifc.GuestIP == req.ServerIP) {
+						pgTapIfindex = ifc.IfIndex
+						break
+					}
+				}
+				srvMAC := meta.ServerMAC
+				if (srvMAC[0]|srvMAC[1]|srvMAC[2]|srvMAC[3]|srvMAC[4]|srvMAC[5]) == 0 && pgTapIfindex > 0 {
+					daemon.mu.Lock()
+					srvMAC = daemon.lookupServerMACLocked(targetMachineID, req.ServerIP)
+					daemon.mu.Unlock()
+				}
+				if pgTapIfindex > 0 && (srvMAC[0]|srvMAC[1]|srvMAC[2]|srvMAC[3]|srvMAC[4]|srvMAC[5]) != 0 {
+					for _, raw := range bufferedFrames {
+						if frame, ok := RewriteFrameForServerTap(raw, srvMAC); ok {
+							if err := injectRawL2Frame(pgTapIfindex, frame); err == nil {
+								replayed++
+								daemon.mu.Lock()
+								daemon.wakePacketsReplayed++
+								daemon.mu.Unlock()
+								log.Printf("vxpg-tap-probe: zero-RTO AF_PACKET replayed %dB wake frame -> branch=%q ifindex=%d dstMAC=%s",
+									len(frame), req.Branch, pgTapIfindex, FormatMACFromBPF(srvMAC))
+							}
+						}
+					}
+				}
+			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "action": "disarm-server", "branch": req.Branch, "serverIp": req.ServerIP})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"action":   "disarm-server",
+				"branch":   req.Branch,
+				"serverIp": req.ServerIP,
+				"replayed": replayed,
+			})
 		default:
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "unknown action (use attach|detach|register|unregister|arm-server|disarm-server)"})

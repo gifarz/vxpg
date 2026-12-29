@@ -175,9 +175,10 @@ function makeShadowMockClient(handler: QueryHandler, password = "vxpg") {
                 );
               }
             } else if (stage === "ready" && f.type === "P") {
-              // Extended Query Parse: enforce real PostgreSQL 42P05 duplicate-statement semantics!
+              // Extended Query Parse: enforce real PostgreSQL NAMEDATALEN-1 (63B) truncation & 42P05 semantics!
               const nul1 = f.payload.indexOf(0);
-              const stmtName = f.payload.toString("utf8", 0, nul1);
+              const rawStmtName = f.payload.toString("utf8", 0, nul1);
+              const stmtName = Buffer.from(rawStmtName, "utf8").subarray(0, 63).toString("utf8");
               const nul2 = f.payload.indexOf(0, nul1 + 1);
               const parsedSql = f.payload.toString("utf8", nul1 + 1, nul2).trim();
               if (stmtName && preparedOnBackend.has(stmtName)) {
@@ -192,15 +193,17 @@ function makeShadowMockClient(handler: QueryHandler, password = "vxpg") {
             } else if (stage === "ready" && f.type === "C") {
               if (f.payload[0] === 0x53) {
                 const nul = f.payload.indexOf(0, 1);
-                const stmtName = f.payload.toString("utf8", 1, nul);
+                const rawStmtName = f.payload.toString("utf8", 1, nul);
+                const stmtName = Buffer.from(rawStmtName, "utf8").subarray(0, 63).toString("utf8");
                 preparedOnBackend.delete(stmtName);
               }
               reply(encodePgFrame("3", Buffer.alloc(0))); // CloseComplete
             } else if (stage === "ready" && f.type === "B") {
-              // Enforce real PostgreSQL 26000 missing-statement semantics!
+              // Enforce real PostgreSQL NAMEDATALEN-1 (63B) truncation & 26000 missing-statement semantics!
               const pNul = f.payload.indexOf(0);
               const sNul = f.payload.indexOf(0, pNul + 1);
-              const stmtName = f.payload.toString("utf8", pNul + 1, sNul);
+              const rawStmtName = f.payload.toString("utf8", pNul + 1, sNul);
+              const stmtName = Buffer.from(rawStmtName, "utf8").subarray(0, 63).toString("utf8");
               const found = preparedOnBackend.get(stmtName);
               if (found === undefined) {
                 boundStmtErr = { sqlState: "26000", message: `prepared statement "${stmtName}" does not exist` };
@@ -822,6 +825,61 @@ describe("TLS+SCRAM Wire-Level Traffic Shadowing & Promote Gate", () => {
     } finally {
       cliA.close();
       cliB.close();
+    }
+  });
+
+  it("hashes prepared statement names exceeding PostgreSQL 63-byte NAMEDATALEN so long prefix-sharing names never collide", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vxpg-shadow-63b-"));
+    tempDirs.push(dir);
+    const store = new StateStore(join(dir, "state.db"));
+    setupBranches(store, [
+      { name: "main", machineId: "mch_main", parentBranch: null },
+      { name: "cand-63b", machineId: "mch_63b", parentBranch: "main" },
+    ]);
+
+    const mock = makeShadowMockClient(async (_machineId, sql) => ({ rows: [`long:${sql}`] }));
+    const proxy = await startProxy({ client: mock.client, store, pgPort: 0, uiPort: 0, reaperIntervalMs: 60_000 });
+    proxies.push(proxy);
+
+    // Two 60-character statement names differing ONLY in the final character!
+    // Prepending "__vxs_1_" would produce 68 bytes and truncate to identical 63-byte identifiers without hashing.
+    const prefix59 = "pgx_prepared_statement_with_a_very_long_shared_prefix_0000_";
+    expect(prefix59.length).toBe(59);
+    const longNameA = `${prefix59}A`;
+    const longNameB = `${prefix59}B`;
+
+    const cli1 = await openTlsClient(proxy.pgPort, "main");
+    const cli2 = await openTlsClient(proxy.pgPort, "main");
+    try {
+      await proxy.startShadow("main", "cand-63b");
+
+      const mkParse = (name: string, sql: string) =>
+        encodePgFrame("P", Buffer.concat([Buffer.from(`${name}\0${sql}\0`, "utf8"), Buffer.alloc(2)]));
+      const mkBind = (name: string) =>
+        encodePgFrame("B", Buffer.concat([Buffer.from(`\0${name}\0`, "utf8"), Buffer.alloc(6)]));
+      const execFrame = encodePgFrame("E", Buffer.concat([Buffer.from([0]), Buffer.alloc(4)]));
+      const syncFrame = encodePgFrame("S", Buffer.alloc(0));
+
+      // Client 1 prepares BOTH longNameA and longNameB; Client 2 prepares longNameA with different SQL.
+      const r1a = await cli1.sendRaw(Buffer.concat([mkParse(longNameA, "SELECT 'c1_a'"), mkBind(longNameA), execFrame, syncFrame]));
+      expect(r1a.rows).toEqual(["long:SELECT 'c1_a'"]);
+      const r1b = await cli1.sendRaw(Buffer.concat([mkParse(longNameB, "SELECT 'c1_b'"), mkBind(longNameB), execFrame, syncFrame]));
+      expect(r1b.rows).toEqual(["long:SELECT 'c1_b'"]);
+      const r2a = await cli2.sendRaw(Buffer.concat([mkParse(longNameA, "SELECT 'c2_a'"), mkBind(longNameA), execFrame, syncFrame]));
+      expect(r2a.rows).toEqual(["long:SELECT 'c2_a'"]);
+
+      // Cross-turn Bind-only execution verifies zero truncation collisions across all three statements.
+      expect((await cli1.sendRaw(Buffer.concat([mkBind(longNameA), execFrame, syncFrame]))).rows).toEqual(["long:SELECT 'c1_a'"]);
+      expect((await cli1.sendRaw(Buffer.concat([mkBind(longNameB), execFrame, syncFrame]))).rows).toEqual(["long:SELECT 'c1_b'"]);
+      expect((await cli2.sendRaw(Buffer.concat([mkBind(longNameA), execFrame, syncFrame]))).rows).toEqual(["long:SELECT 'c2_a'"]);
+
+      const report = await proxy.drainShadow("main");
+      expect(report!.replayedQueries).toBe(6);
+      expect(report!.errorDivergences).toBe(0);
+      expect(report!.checksumDivergences).toBe(0);
+    } finally {
+      cli1.close();
+      cli2.close();
     }
   });
 });

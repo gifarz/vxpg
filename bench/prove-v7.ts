@@ -17,6 +17,11 @@ import {
   SSL_REQUEST_CODE,
   type PgFrame,
 } from "../src/pg-wire.js";
+import {
+  buildMergeTransactionSql,
+  mergeBranch,
+  type MergeBranchResult,
+} from "../src/merge.js";
 import { startProxy, type RunningProxy } from "../src/proxy.js";
 import type { StateStore } from "../src/store.js";
 import type { BranchRecord } from "../src/types.js";
@@ -149,6 +154,7 @@ export interface MultiWorkerFailoverRun {
   rpoSeconds: number;
   walReplayMode?: "hot-standby-sync-rpo0" | "sync-wal-disk-rpo0" | "point-only";
   walReplayMs?: number;
+  promoteFlipMs?: number;
   walSegmentsReplayed?: number;
   activeWritersDuringKill?: number;
   commitsBeforeKill?: number;
@@ -1048,6 +1054,7 @@ export async function runMultiWorkerStressExpL(params: {
         rpoSeconds: number;
         walReplayMode?: "hot-standby-sync-rpo0" | "sync-wal-disk-rpo0" | "point-only";
         walReplayMs?: number;
+        promoteFlipMs?: number;
         walSegmentsReplayed?: number;
         policyPersisted?: boolean;
         rearmed?: boolean;
@@ -1153,7 +1160,7 @@ export async function runMultiWorkerStressExpL(params: {
           // Now await background standby auto-rearm cleanly before the next kill -9 iteration.
           await proxy.waitForStandbyRearm(mwName, 180_000);
           console.log(
-            `  [Exp L] failover ${f}/${failoversCount}: AUTONOMOUS ${autoRec.fromWorker}->${autoRec.toWorker} failoverMs=${autoRec.failoverMs}ms (promote=${autoRec.promoteMs ?? "n/a"}ms, detect=${autoRec.detectionMs}ms, killToDetect=${killToDetectMs}ms, writers=${activeWritersDuringKill}, pre=${commitsBeforeKill}, inFlightRetry=${inFlightInterruptedDuringKill}, post=${commitsAfterKill}, rearmed=${autoRec.rearmed ?? false}${autoRec.rearmMs ? ` in ${autoRec.rearmMs}ms` : ""})`,
+            `  [Exp L] failover ${f}/${failoversCount}: AUTONOMOUS ${autoRec.fromWorker}->${autoRec.toWorker} failoverMs=${autoRec.failoverMs}ms (promote=${autoRec.promoteMs ?? "n/a"}ms, flip=${autoRec.promoteFlipMs ?? "n/a"}ms, detect=${autoRec.detectionMs}ms, killToDetect=${killToDetectMs}ms, writers=${activeWritersDuringKill}, pre=${commitsBeforeKill}, inFlightRetry=${inFlightInterruptedDuringKill}, post=${commitsAfterKill}, rearmed=${autoRec.rearmed ?? false}${autoRec.rearmMs ? ` in ${autoRec.rearmMs}ms` : ""})`,
           );
           fo = {
             fromWorker: autoRec.fromWorker,
@@ -1165,6 +1172,7 @@ export async function runMultiWorkerStressExpL(params: {
             rpoSeconds: autoRec.rpoSeconds,
             walReplayMode: autoRec.walReplayMode,
             walReplayMs: autoRec.promoteMs,
+            promoteFlipMs: autoRec.promoteFlipMs,
             policyPersisted: autoRec.policyPersisted,
             rearmed: autoRec.rearmed,
             rearmStandbyWorker: autoRec.rearmStandbyWorker,
@@ -1254,6 +1262,7 @@ export async function runMultiWorkerStressExpL(params: {
         rpoSeconds: fo.rpoSeconds,
         walReplayMode: fo.walReplayMode,
         ...(fo.walReplayMs !== undefined ? { walReplayMs: fo.walReplayMs } : {}),
+        ...(fo.promoteFlipMs !== undefined ? { promoteFlipMs: fo.promoteFlipMs } : {}),
         ...(fo.walSegmentsReplayed !== undefined ? { walSegmentsReplayed: fo.walSegmentsReplayed } : {}),
         ...(activeWritersDuringKill > 0
           ? {
@@ -1623,7 +1632,7 @@ export async function runProofV7Extensions(params: {
   );
 
   // ─── Experiment J: Per-Branch eBPF Isolation (egress=false) + Secret Store Rotation + API Auth ───
-  console.log(`[prove] Experiment J · Per-branch VirtaX eBPF network isolation + Secret Store rotation + Bearer auth...`);
+  console.log(`[prove] Experiment J · Per-branch virtax eBPF network isolation + Secret Store rotation + Bearer auth...`);
   await ensureBaseTemplate(client, store, { cpus: 1, memoryMiB: 384 });
   const isoAName = `prove-iso-a-${stamp}`;
   const isoBName = `prove-iso-b-${stamp}`;
@@ -2984,7 +2993,7 @@ print("RAW_ADVERSARIAL_SENT")
           "appdb",
         );
 
-        // Advance real VirtaX CoW layer chain up to targetCompactDepth right under MOST_LAYERS=64!
+        // Advance real virtax CoW layer chain up to targetCompactDepth right under MOST_LAYERS=64!
         const startDepth = cmpBr.cowDepth ?? 1;
         for (let g = startDepth + 1; g <= targetCompactDepth; g++) {
           const p = (await withTransientRetry(() =>
@@ -3436,9 +3445,15 @@ export interface LiveEbpfHibernateGateProofResult {
   keepaliveSleepSec: number;
   vmPhaseDuringKeepalives: string;
   vmPhaseAfterWake: string;
+  tcpTimestampsEnabled: boolean;
   kernelKeepalivesAnswered: number;
+  rfc7323KeepalivesAnswered: number;
+  rfc7323TimestampsEchoed: boolean;
   wakePacketsSeen: number;
   wakeEventsTotal: number;
+  ringbufCapturedBytes: number;
+  wakePacketsReplayed: number;
+  replayedOnWake: boolean;
   proxyRingbufWakes: number;
   ringbufWakeDetectMs: number;
   endToEndWakeQueryMs: number;
@@ -3591,10 +3606,18 @@ sleep 600`;
     // Give eBPF passive tracker a brief beat so server ACK updates hibernated_conns cleanly.
     await new Promise((r) => setTimeout(r, 300));
 
+    const tsCheckRes = await client.machine
+      .exec(cliVm.id, ["sh", "-c", "cat /proc/sys/net/ipv4/tcp_timestamps 2>/dev/null || echo 0"], { timeout: 5 })
+      .catch(() => null);
+    const tcpTimestampsEnabled = tsCheckRes ? new TextDecoder().decode(tsCheckRes.output).trim() === "1" : false;
+
     const beforeStats = await getHostHibernateGateStatus(pgBr.workerNode);
     const kaBefore = beforeStats.kernelKeepalivesAnswered ?? 0;
+    const rfc7323Before = beforeStats.rfc7323KeepalivesAnswered ?? 0;
     const wakePktsBefore = beforeStats.wakePacketsSeen ?? 0;
     const wakeEvsBefore = beforeStats.wakeEventsTotal ?? 0;
+    const capturedBytesBefore = beforeStats.wakeCapturedBytes ?? 0;
+    const replayedBefore = beforeStats.wakePacketsReplayed ?? 0;
 
     // Step 2: REAL client.machine.hibernate() via hibernateBranch() (arms eBPF hibernated_servers!).
     const hibRes = await hibernateBranch(client, store, branchName);
@@ -3612,9 +3635,11 @@ sleep 600`;
     const vmPhaseDuringKeepalives = (await client.machine.get(pgBr.machineId as MachineId)).phase;
     const midStats = await getHostHibernateGateStatus(pgBr.workerNode);
     const kernelKeepalivesAnswered = Math.max(0, (midStats.kernelKeepalivesAnswered ?? 0) - kaBefore);
+    const rfc7323KeepalivesAnswered = Math.max(0, (midStats.rfc7323KeepalivesAnswered ?? 0) - rfc7323Before);
+    const rfc7323TimestampsEchoed = rfc7323KeepalivesAnswered >= 3;
 
     console.log(
-      `  [Exp O] After ${keepaliveSleepSec}s: vmPhase=${vmPhaseDuringKeepalives}, kernelKeepalivesAnswered=${kernelKeepalivesAnswered}, wakeEvents=${(midStats.wakeEventsTotal ?? 0) - wakeEvsBefore}`,
+      `  [Exp O] After ${keepaliveSleepSec}s: vmPhase=${vmPhaseDuringKeepalives}, tcpTimestamps=${tcpTimestampsEnabled}, kernelKeepalivesAnswered=${kernelKeepalivesAnswered} (rfc7323=${rfc7323KeepalivesAnswered}), wakeEvents=${(midStats.wakeEventsTotal ?? 0) - wakeEvsBefore}`,
     );
 
     // Step 4: Send real SQL query over the EXACT SAME TCP SOCKET (zero reconnect, zero proxy in data path!).
@@ -3658,6 +3683,9 @@ sleep 600`;
     const vmPhaseAfterWake = (await client.machine.get(pgBr.machineId as MachineId)).phase;
     const wakePacketsSeen = Math.max(0, (afterStats.wakePacketsSeen ?? 0) - wakePktsBefore);
     const wakeEventsTotal = Math.max(0, (afterStats.wakeEventsTotal ?? 0) - wakeEvsBefore);
+    const ringbufCapturedBytes = Math.max(0, (afterStats.wakeCapturedBytes ?? 0) - capturedBytesBefore);
+    const wakePacketsReplayed = Math.max(0, (afterStats.wakePacketsReplayed ?? 0) - replayedBefore);
+    const replayedOnWake = wakePacketsReplayed >= 1;
     const proxyRingbufWakes = Math.max(0, proxy.getMetrics().totalEbpfRingbufWakes - beforeProxyWakes);
     const clientPortAfter = step2.includes("|") ? Number(step2.split("|")[0]) : 0;
     const sameClientPort = clientPortBefore > 0 && clientPortAfter === clientPortBefore;
@@ -3672,13 +3700,15 @@ sleep 600`;
       vmPhaseDuringKeepalives === "hibernated" &&
       vmPhaseAfterWake === "running" &&
       kernelKeepalivesAnswered >= 3 &&
+      (!tcpTimestampsEnabled || rfc7323TimestampsEchoed) &&
       wakeEventsTotal >= 1 &&
+      ringbufCapturedBytes >= 54 &&
       proxyRingbufWakes >= 1 &&
       sameClientPort &&
       queryDeliveredOnRetransmitAfterWake;
 
     console.log(
-      `  -> Exp O (Live Real-VM eBPF Hibernate Gate): allPassed=${allPassed} | pgVm=${pgBr.machineId} (${vmPhaseDuringKeepalives}->${vmPhaseAfterWake}) | port=${clientPortBefore}->${clientPortAfter} (same=${sameClientPort}) | kernelKeepalives=${kernelKeepalivesAnswered} | wakeEvents=${wakeEventsTotal} (proxyWakes=${proxyRingbufWakes}, detect=${ringbufWakeDetectMs}ms, queryAfterWake=${endToEndWakeQueryMs}ms) | resp="${step2}"`,
+      `  -> Exp O (Live Real-VM eBPF Hibernate Gate): allPassed=${allPassed} | pgVm=${pgBr.machineId} (${vmPhaseDuringKeepalives}->${vmPhaseAfterWake}) | port=${clientPortBefore}->${clientPortAfter} (same=${sameClientPort}) | kernelKeepalives=${kernelKeepalivesAnswered} (rfc7323=${rfc7323KeepalivesAnswered}) | ringbufCaptured=${ringbufCapturedBytes}B replayed=${wakePacketsReplayed} | wakeEvents=${wakeEventsTotal} (proxyWakes=${proxyRingbufWakes}, detect=${ringbufWakeDetectMs}ms, queryAfterWake=${endToEndWakeQueryMs}ms) | resp="${step2}"`,
     );
 
     return {
@@ -3697,9 +3727,15 @@ sleep 600`;
       keepaliveSleepSec,
       vmPhaseDuringKeepalives,
       vmPhaseAfterWake,
+      tcpTimestampsEnabled,
       kernelKeepalivesAnswered,
+      rfc7323KeepalivesAnswered,
+      rfc7323TimestampsEchoed,
       wakePacketsSeen,
       wakeEventsTotal,
+      ringbufCapturedBytes,
+      wakePacketsReplayed,
+      replayedOnWake,
       proxyRingbufWakes,
       ringbufWakeDetectMs: ringbufWakeDetectMs >= 0 ? ringbufWakeDetectMs : endToEndWakeQueryMs,
       endToEndWakeQueryMs,
@@ -3713,5 +3749,320 @@ sleep 600`;
     await proxy.close().catch(() => undefined);
     await removeMachineQuiet(client, cliVm.id);
     await destroyBranch(client, store, branchName).catch(() => undefined);
+  }
+}
+
+export interface LiveBranchMergeProofResult {
+  allPassed: boolean;
+  mainSlotsBefore: number;
+  mainSlotsAfter: number;
+  frozenRowsVerifiedPreFork: boolean;
+  conflictDetected: boolean;
+  conflictKinds: string[];
+  conflictZeroMutationsOnTarget: boolean;
+  rehearsalPassed: boolean;
+  rehearsalForkMs: number;
+  rehearsalApplyMs: number;
+  rehearsalAmcheckSupported: boolean;
+  rehearsalAmcheckCorruptions: number;
+  rehearsalAmcheckIndexesChecked: number;
+  atomicXminCasApplied: boolean;
+  xminCasGuardedOps: number;
+  tablesCreated: number;
+  columnsAdded: number;
+  coalescedInserts: number;
+  coalescedUpdates: number;
+  coalescedDeletes: number;
+  targetFinalRowCount: number;
+  targetFinalBalanceSum: number;
+  concurrentMainWritesPreserved: number;
+  agentNewTableRowsOnMain: number;
+  xminCasRaceAborted40001: boolean;
+  xminCasRacePreservedMainValue: boolean;
+  leakedRehearsalMachines: number;
+  applyMs: number;
+  totalDurationMs: number;
+}
+
+/**
+ * Experiment P (Live Conflict-Checked, Throwaway-Fork-Rehearsed, Atomic xmin-CAS Branch Merge):
+ * Proves zero-WAL-bloat branch merging on live virtax 0.1.26 PostgreSQL 17 microVMs:
+ *   1. Child-local test_decoding logical slot (0 slots on main before/after).
+ *   2. FrozenTransactionId=2 (VACUUM FREEZE) pre-fork rows do NOT trigger false conflicts.
+ *   3. WRITE_WRITE_CONFLICT + INSERT_CONFLICT abort cleanly with 0 mutations on live main.
+ *   4. Disjoint agent branch (additive table + column + 25 updates + 5 inserts + 1 delete)
+ *      rehearses on an isolated throwaway CoW fork with amcheck (0 corruptions), commits
+ *      atomically via REPEATABLE READ xmin-CAS, and preserves all 50 concurrent writes on main.
+ *   5. Live concurrent target modification between Stage 2 and Stage 4 triggers SQLSTATE 40001
+ *      (VXPG_XMIN_CAS_CONFLICT) and rolls back atomically with 0 leaked rehearsal VMs.
+ */
+export async function runLiveBranchMergeProof(params: {
+  client: Client;
+  store: StateStore;
+}): Promise<LiveBranchMergeProofResult> {
+  const { client, store } = params;
+  const t0 = Date.now();
+  const stamp = Date.now().toString(36).slice(-5);
+  const mainName = `mrg-main-${stamp}`;
+  const conflictName = `mrg-conf-${stamp}`;
+  const cleanName = `mrg-clean-${stamp}`;
+  const casName = `mrg-cas-${stamp}`;
+
+  const tpl = store.getTemplate();
+  if (!tpl) {
+    throw new Error("Warm template not initialized. Run `vxpg init` first.");
+  }
+
+  console.log(`[prove-merge] Booting live virtax PG17 primary "${mainName}" for Exp P...`);
+  const mainBr = await createBranchFromTemplate(client, store, mainName, {
+    autoHibernateSec: 0,
+    isolateNetwork: true,
+    allowEgress: false,
+  });
+
+  const psqlMain = async (sql: string): Promise<string> =>
+    execPsqlInVm(client, mainBr.machineId, mainBr.password, sql);
+
+  const createdBranches: string[] = [mainName];
+  try {
+    // Ensure amcheck is present on main (template1 already installs it on custom pg17 image).
+    await psqlMain(`CREATE EXTENSION IF NOT EXISTS amcheck;`).catch(() => undefined);
+
+    // Seed 200 accounts (sum = 200,000) and VACUUM (FREEZE) so pre-fork rows carry xmin = 2!
+    await psqlMain(`
+      CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY,
+        owner TEXT NOT NULL,
+        balance INTEGER NOT NULL,
+        updated_note TEXT NOT NULL DEFAULT 'init'
+      );
+      INSERT INTO accounts (id, owner, balance)
+      SELECT g, 'user_' || g, 1000 FROM generate_series(1, 200) g;
+      VACUUM (FREEZE, ANALYZE) accounts;
+    `);
+    const frozenSample = Number(
+      (await psqlMain(`SELECT count(*) FROM accounts WHERE id BETWEEN 1 AND 25 AND xmin::text::bigint <= 2;`)).trim(),
+    );
+    const frozenRowsVerifiedPreFork = frozenSample === 25;
+    const mainSlotsBefore = Number((await psqlMain(`SELECT count(*) FROM pg_replication_slots;`)).trim());
+
+    // ─── Scenario A: Conflict detection (WRITE_WRITE_CONFLICT + INSERT_CONFLICT, 0 target mutations) ───
+    const { branch: confBr } = await forkBranch(client, store, mainName, conflictName, {
+      isolateNetwork: true,
+      allowEgress: false,
+      autoHibernateSec: 0,
+      trackDelta: true,
+    });
+    createdBranches.push(conflictName);
+
+    // Concurrent production writes on live main: update id=120 (+500) and insert id=201 (+1000).
+    await psqlMain(`
+      UPDATE accounts SET balance = 1500, updated_note = 'live-main-write' WHERE id = 120;
+      INSERT INTO accounts (id, owner, balance, updated_note) VALUES (201, 'prod_201', 1000, 'live-main-insert');
+    `);
+
+    // Conflicting writes on child branch on the same PKs (120 and 201).
+    await execPsqlInVm(
+      client,
+      confBr.machineId,
+      confBr.password,
+      `UPDATE accounts SET balance = 9999, updated_note = 'conflicting-agent' WHERE id = 120;
+       INSERT INTO accounts (id, owner, balance, updated_note) VALUES (201, 'agent_201', 7777, 'dup-pk');`,
+    );
+
+    const confRes: MergeBranchResult = await mergeBranch(client, store, conflictName, mainName);
+    const conflictKinds = Array.from(new Set(confRes.conflicts.map((c) => c.kind)));
+    const mainRow120 = (
+      await psqlMain(`SELECT balance::text || '|' || updated_note FROM accounts WHERE id = 120;`)
+    ).trim();
+    const mainRow201 = (
+      await psqlMain(`SELECT balance::text || '|' || updated_note FROM accounts WHERE id = 201;`)
+    ).trim();
+    const conflictDetected =
+      !confRes.ok &&
+      !confRes.applied &&
+      conflictKinds.includes("WRITE_WRITE_CONFLICT") &&
+      conflictKinds.includes("INSERT_CONFLICT");
+    const conflictZeroMutationsOnTarget =
+      mainRow120 === "1500|live-main-write" && mainRow201 === "1000|live-main-insert";
+
+    console.log(
+      `  [Exp P · Scenario A] conflictDetected=${conflictDetected} kinds=${conflictKinds.join(",")} targetUnchanged=${conflictZeroMutationsOnTarget} (row120=${mainRow120})`,
+    );
+
+    // ─── Scenario B: Disjoint live merge + additive DDL + frozen rows + throwaway rehearsal + amcheck ───
+    const { branch: cleanBr } = await forkBranch(client, store, mainName, cleanName, {
+      isolateNetwork: true,
+      allowEgress: false,
+      autoHibernateSec: 0,
+      trackDelta: true,
+    });
+    createdBranches.push(cleanName);
+
+    // 50 concurrent live production writes on main (id 101..150, +10 each => +500 total -> 202,000).
+    await psqlMain(`
+      UPDATE accounts SET balance = balance + 10, updated_note = 'prod-live' WHERE id BETWEEN 101 AND 150;
+    `);
+
+    // Disjoint AI-agent work on child branch:
+    // - additive column on accounts + new table agent_runs (2 rows)
+    // - 25 updates on frozen pre-fork rows (id 1..25, +50 each => +1,250)
+    // - 5 new rows (id 301..305, 500 each => +2,500)
+    // - 1 delete on disjoint row (id 26, -1,000)
+    // Expected final on main: 201 + 5 - 1 = 205 rows, balance sum = 202,000 + 1,250 + 2,500 - 1,000 = 204,750.
+    await execPsqlInVm(
+      client,
+      cleanBr.machineId,
+      cleanBr.password,
+      `ALTER TABLE accounts ADD COLUMN agent_tag TEXT DEFAULT 'none';
+       CREATE TABLE agent_runs (run_id INTEGER PRIMARY KEY, summary TEXT NOT NULL);
+       INSERT INTO agent_runs (run_id, summary) VALUES (1, 'rehearsed-on-cow-fork'), (2, 'xmin-cas-applied');
+       UPDATE accounts SET balance = balance + 50, agent_tag = 'agent-v1', updated_note = 'merged-from-agent' WHERE id BETWEEN 1 AND 25;
+       INSERT INTO accounts (id, owner, balance, updated_note, agent_tag)
+       SELECT g, 'agent_' || g, 500, 'agent-insert', 'agent-new' FROM generate_series(301, 305) g;
+       DELETE FROM accounts WHERE id = 26;`,
+    );
+
+    const mergeRes = await mergeBranch(client, store, cleanName, mainName, {
+      verifySql: "SELECT (count(*) = 205 AND sum(balance) = 204750)::text FROM accounts;",
+    });
+
+    const mainSummary = (
+      await psqlMain(
+        `SELECT count(*)::text || '|' || sum(balance)::text || '|' ||
+                (SELECT count(*) FROM accounts WHERE id BETWEEN 101 AND 150 AND updated_note = 'prod-live')::text || '|' ||
+                (SELECT count(*) FROM agent_runs)::text
+         FROM accounts;`,
+      )
+    ).trim();
+    const [cntStr, sumStr, prodPresStr, runsStr] = mainSummary.split("|");
+    const targetFinalRowCount = Number(cntStr ?? 0);
+    const targetFinalBalanceSum = Number(sumStr ?? 0);
+    const concurrentMainWritesPreserved = Number(prodPresStr ?? 0);
+    const agentNewTableRowsOnMain = Number(runsStr ?? 0);
+
+    console.log(
+      `  [Exp P · Scenario B] ok=${mergeRes.ok} applied=${mergeRes.applied} rehearsal=${mergeRes.rehearsal?.rehearsalBranch} (fork=${mergeRes.rehearsal?.forkMs}ms, amcheck=${mergeRes.rehearsal?.amcheckHeapCorruptions} corrupt / ${mergeRes.rehearsal?.amcheckIndexesChecked} idx) apply=${mergeRes.applyMs}ms | main: rows=${targetFinalRowCount} sum=${targetFinalBalanceSum} prodPreserved=${concurrentMainWritesPreserved}/50 agentRuns=${agentNewTableRowsOnMain}`,
+    );
+
+    // ─── Scenario C: Live xmin-CAS race guard (concurrent target write between Stage 2 & Stage 4) ───
+    const { branch: casBr } = await forkBranch(client, store, mainName, casName, {
+      isolateNetwork: true,
+      allowEgress: false,
+      autoHibernateSec: 0,
+      trackDelta: true,
+    });
+    createdBranches.push(casName);
+
+    const preRaceXmin = (await psqlMain(`SELECT xmin::text FROM accounts WHERE id = 30;`)).trim();
+    // Concurrent writer updates row 30 on live main AFTER Stage 2 observed preRaceXmin!
+    await psqlMain(`UPDATE accounts SET balance = 2222, updated_note = 'concurrent-race-winner' WHERE id = 30;`);
+
+    const casSql = buildMergeTransactionSql({
+      schemaDelta: { createTables: [], addColumns: [], createIndexes: [], conflicts: [] },
+      ops: [
+        {
+          schema: "public",
+          table: "accounts",
+          pkKey: "id=30",
+          pkValues: [{ name: "id", type: "integer", isNull: false, value: "30", quoted: false }],
+          op: "UPDATE",
+          columns: [
+            { name: "id", type: "integer", isNull: false, value: "30", quoted: false },
+            { name: "balance", type: "integer", isNull: false, value: "8888", quoted: false },
+            { name: "updated_note", type: "text", isNull: false, value: "stale-cas-loser", quoted: true },
+          ],
+          expectedTargetXmin: preRaceXmin,
+        },
+      ],
+    });
+    const b64Cas = Buffer.from(casSql, "utf8").toString("base64");
+    const casExec = await client.machine.exec(
+      mainBr.machineId as MachineId,
+      [
+        "sh",
+        "-c",
+        `echo '${b64Cas}' | base64 -d | psql -U postgres -h 127.0.0.1 -d postgres -X -q -t -A -v ON_ERROR_STOP=1`,
+      ],
+      { env: { PGPASSWORD: mainBr.password }, timeout: 20 },
+    );
+    const casErr = new TextDecoder().decode(casExec.errors);
+    const xminCasRaceAborted40001 = casExec.code !== 0 && casErr.includes("VXPG_XMIN_CAS_CONFLICT");
+    const row30AfterRace = (
+      await psqlMain(`SELECT balance::text || '|' || updated_note FROM accounts WHERE id = 30;`)
+    ).trim();
+    const xminCasRacePreservedMainValue = row30AfterRace === "2222|concurrent-race-winner";
+
+    const mainSlotsAfter = Number((await psqlMain(`SELECT count(*) FROM pg_replication_slots;`)).trim());
+    const leakedRehearsalMachines =
+      (confRes.leakedRehearsalMachines ?? 0) + (mergeRes.leakedRehearsalMachines ?? 0);
+
+    const rehearsalPassed =
+      Boolean(mergeRes.rehearsal) &&
+      !mergeRes.rehearsal?.error &&
+      mergeRes.rehearsal?.destroyedCleanly === true &&
+      mergeRes.rehearsal?.verifySqlPassed === true &&
+      mergeRes.rehearsal?.amcheckHeapCorruptions === 0;
+
+    const allPassed =
+      mainSlotsBefore === 0 &&
+      mainSlotsAfter === 0 &&
+      frozenRowsVerifiedPreFork &&
+      conflictDetected &&
+      conflictZeroMutationsOnTarget &&
+      mergeRes.ok &&
+      mergeRes.applied &&
+      rehearsalPassed &&
+      mergeRes.dmlCounts.xminCasGuardedOps === 26 &&
+      mergeRes.schemaChanges.tablesCreated === 1 &&
+      mergeRes.schemaChanges.columnsAdded === 1 &&
+      targetFinalRowCount === 205 &&
+      targetFinalBalanceSum === 204750 &&
+      concurrentMainWritesPreserved === 50 &&
+      agentNewTableRowsOnMain === 2 &&
+      xminCasRaceAborted40001 &&
+      xminCasRacePreservedMainValue &&
+      leakedRehearsalMachines === 0;
+
+    console.log(
+      `  -> Exp P (Live Branch Merge): allPassed=${allPassed} | mainSlots=${mainSlotsBefore}->${mainSlotsAfter} | frozen25=${frozenRowsVerifiedPreFork} | conflict=${conflictDetected} | rehearsal=${rehearsalPassed} | xminCasOps=${mergeRes.dmlCounts.xminCasGuardedOps} | casRace40001=${xminCasRaceAborted40001} | leaked=${leakedRehearsalMachines}`,
+    );
+
+    void casBr;
+    return {
+      allPassed,
+      mainSlotsBefore,
+      mainSlotsAfter,
+      frozenRowsVerifiedPreFork,
+      conflictDetected,
+      conflictKinds,
+      conflictZeroMutationsOnTarget,
+      rehearsalPassed,
+      rehearsalForkMs: mergeRes.rehearsal?.forkMs ?? 0,
+      rehearsalApplyMs: mergeRes.rehearsal?.applyMs ?? 0,
+      rehearsalAmcheckSupported: mergeRes.rehearsal?.amcheckSupported ?? false,
+      rehearsalAmcheckCorruptions: mergeRes.rehearsal?.amcheckHeapCorruptions ?? 0,
+      rehearsalAmcheckIndexesChecked: mergeRes.rehearsal?.amcheckIndexesChecked ?? 0,
+      atomicXminCasApplied: mergeRes.applied,
+      xminCasGuardedOps: mergeRes.dmlCounts.xminCasGuardedOps,
+      tablesCreated: mergeRes.schemaChanges.tablesCreated,
+      columnsAdded: mergeRes.schemaChanges.columnsAdded,
+      coalescedInserts: mergeRes.dmlCounts.coalescedInserts,
+      coalescedUpdates: mergeRes.dmlCounts.coalescedUpdates,
+      coalescedDeletes: mergeRes.dmlCounts.coalescedDeletes,
+      targetFinalRowCount,
+      targetFinalBalanceSum,
+      concurrentMainWritesPreserved,
+      agentNewTableRowsOnMain,
+      xminCasRaceAborted40001,
+      xminCasRacePreservedMainValue,
+      leakedRehearsalMachines,
+      applyMs: mergeRes.applyMs ?? 0,
+      totalDurationMs: Date.now() - t0,
+    };
+  } finally {
+    for (const b of createdBranches.reverse()) {
+      await destroyBranch(client, store, b).catch(() => undefined);
+    }
   }
 }
