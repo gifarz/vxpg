@@ -3254,7 +3254,9 @@ export async function runHighDensityBranchesProof(params: {
       const slice = createdMachines.slice(i, i + scanBatchSize);
       const results = await Promise.all(
         slice.map(async (mid) => {
-          for (let attempt = 1; attempt <= 2; attempt++) {
+          const backoffsMs = [1000, 2000, 4000, 6000];
+          let lastErr = "";
+          for (let attempt = 1; attempt <= 5; attempt++) {
             try {
               const out = await execPsqlInVm(
                 client,
@@ -3263,10 +3265,15 @@ export async function runHighDensityBranchesProof(params: {
                 `SELECT count(*)::text || ':' || sum(length(payload))::text FROM d50_rows;`,
               );
               if (out.startsWith(`${rows}:`)) return true;
-            } catch {
-              if (attempt === 1) await new Promise((r) => setTimeout(r, 500));
+              lastErr = `unexpected output: ${out}`;
+            } catch (err) {
+              lastErr = err instanceof Error ? err.message : String(err);
+            }
+            if (attempt <= backoffsMs.length) {
+              await new Promise((r) => setTimeout(r, backoffsMs[attempt - 1]));
             }
           }
+          console.warn(`  [warn] prove-density50 branch ${mid} failed after 5 scan attempts: ${lastErr}`);
           return false;
         }),
       );
@@ -3274,7 +3281,13 @@ export async function runHighDensityBranchesProof(params: {
     }
     const scanAllMs = Date.now() - tScan0;
     const hostMemAfterScanMiB = await readMemUsedMiB();
-    const { virtaxControl } = await queryHostFullTelemetryFromVm(client, createdMachines[0] ?? "");
+    let { virtaxControl } = await queryHostFullTelemetryFromVm(client, createdMachines[0] ?? "");
+    // Allow virtax's background put_away sweeper a brief settle window if it hasn't flushed yet.
+    for (let poll = 0; poll < 5 && virtaxControl && (virtaxControl.heldPutAwayMiB ?? 0) === 0; poll++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      const refreshed = await queryHostFullTelemetryFromVm(client, createdMachines[0] ?? "");
+      if (refreshed.virtaxControl) virtaxControl = refreshed.virtaxControl;
+    }
 
     const totalVirtualMemoryMiB = count * memoryMiB;
     const hostDeltaBootMiB = round(Math.max(0, hostMemAfterBootMiB - hostMemBeforeMiB), 2);
