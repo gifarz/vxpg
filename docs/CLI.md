@@ -35,8 +35,9 @@ Complete command and flag reference for `vxpg`. Run `node dist/cli.js help` (or 
 
 | Command | Description |
 |---|---|
+| `vxpg sync-wal <enable\|disable> <branch> [--mode hot-standby\|wal-disk] [--standby-worker <worker>] [--wal-gib 1]` | Arm or tear down RPO = 0 synchronous replication (`hot-standby` warm PG17 streaming standby default, or `wal-disk` `pg_receivewal --synchronous` onto a standalone VirtaX Disk) |
 | `vxpg move <branch> [--to <worker>] [--held-still-ms 50]` | Zero-disconnect live multi-worker migration (`machine.move()` + `moving()` stream) with pre-cutover stateful eBPF policy handoff |
-| `vxpg failover <branch> [--to <worker>] [--from-point <pointId>]` | Cross-worker failover from pinned Point or RPO = 0 synchronous WAL-disk replay (`pg_receivewal --synchronous`) keeping active TLS `Parse`/`Bind` sessions alive |
+| `vxpg failover <branch> [--to <worker>] [--from-point <pointId>] [--auto-rearm]` | Cross-worker failover via in-place `pg_promote(true, 30)` hot-standby promotion (`< 4.5 s`, RPO = 0, optional `--auto-rearm`), cold-PITR WAL disk replay, or pinned Point restore — keeping active TLS `Parse`/`Bind` sessions alive |
 | `vxpg compact <branch> [--no-safety-point] [--to <worker>]` | Zero-downtime VM-to-VM binary `pg_basebackup` lineage compaction rebasing deep CoW branches (`58→1`) onto a fresh depth-1 base disk while preserving roles, GRANTs, multi-DB, and open TLS sessions |
 | `vxpg deploy [--image ghcr.io/gifarz/vxpg/controlplane:latest] [--hostname <dns>] [--public-port-range ports] [--wakes] [--json]` | Deploy `vxpg` itself as a VirtaX microVM with detached SQLite WAL `Disk`, VirtaX Secret Store, Bearer auth, and optional Ingress `--wakes` |
 

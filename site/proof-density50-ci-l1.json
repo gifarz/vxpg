@@ -1,14 +1,14 @@
 {
-  "timestamp": "2026-12-28T00:50:26.995Z",
-  "commit": "4bb8e7ac5e0977c5f858f93cd1d924a1451539f4",
-  "serviceImagesTag": "latest",
+  "timestamp": "2026-12-28T23:53:10.755Z",
+  "commit": "ef7bda7fea6d709fc31e60c548307bd01331a768",
+  "serviceImagesTag": "ef7bda7fea6d709fc31e60c548307bd01331a768",
   "serviceImages": {
-    "guest": "ghcr.io/gifarz/vxpg/guest:latest",
-    "host": "ghcr.io/gifarz/vxpg/host:latest"
+    "guest": "ghcr.io/gifarz/vxpg/guest:ef7bda7fea6d709fc31e60c548307bd01331a768",
+    "host": "ghcr.io/gifarz/vxpg/host:ef7bda7fea6d709fc31e60c548307bd01331a768"
   },
   "environment": "GitHub Actions ubuntu-26.04 L1 KVM (7.0.0-1024-azure, 4 vCPU, 15 GiB RAM)",
-  "clusterBuild": "725b80e7220e75ca",
-  "clusterRules": 12,
+  "clusterBuild": "14b855de77d891b0",
+  "clusterRules": 13,
   "highDensityBranches": {
     "branchCount": 50,
     "guestMemoryMiB": 512,
@@ -16,29 +16,29 @@
     "rows": 200000,
     "tableSizeMiB": 115.97,
     "sharedBuffers": "128MB",
-    "bootAllMs": 16612,
-    "scanAllMs": 32781,
+    "bootAllMs": 17336,
+    "scanAllMs": 57531,
     "verifiedBranches": 50,
-    "hostMemBeforeMiB": 2628.99,
-    "hostMemAfterBootMiB": 4622.55,
-    "hostMemAfterScanMiB": 5289.07,
-    "hostDeltaBootMiB": 1993.56,
-    "hostDeltaScanMiB": 2660.08,
-    "perBranchPhysicalMiB": 39.17,
-    "ramSavingsPctVsVirtual": 92.4,
+    "hostMemBeforeMiB": 2615.43,
+    "hostMemAfterBootMiB": 4656.59,
+    "hostMemAfterScanMiB": 6580.65,
+    "hostDeltaBootMiB": 2041.16,
+    "hostDeltaScanMiB": 3965.22,
+    "perBranchPhysicalMiB": 70.57,
+    "ramSavingsPctVsVirtual": 86.2,
     "virtaxControlAfterScan": {
       "available": true,
       "device": "/dev/virtax-control",
       "abiVersion": 2,
       "mostLayers": 64,
-      "heldInMemoryMiB": 1958.27,
+      "heldInMemoryMiB": 3528.44,
       "heldPutAwayMiB": 0,
       "heldLayers": 51,
       "heldRegions": 50,
       "regionCount": 50,
       "totalVirtualMiB": 25600,
-      "totalOwnHeldMiB": 1448.25,
-      "dedupRatio": 13.07
+      "totalOwnHeldMiB": 3017.84,
+      "dedupRatio": 7.26
     },
     "allPassed": true
   }

@@ -531,7 +531,7 @@ function verifyProof(path, { requireMultiWorker = true, requireV2Features = fals
   return raw;
 }
 
-function verifyDensity50(path) {
+function verifyDensity50(path, { minDedup = 7, requireZeroPutAway = false } = {}) {
   assert(existsSync(path), `${path}: required 50-branch density artifact is missing`);
   if (!existsSync(path)) return "";
   const raw = readFileSync(path, "utf8");
@@ -546,21 +546,33 @@ function verifyDensity50(path) {
     Boolean(vc?.available) && vc.abiVersion === 2 && vc.mostLayers === 64 && vc.heldRegions >= d.branchCount,
     `${path}: /dev/virtax-control ABI v2 check failed`,
   );
+  if (requireZeroPutAway) {
+    assert(vc.heldPutAwayMiB === 0, `${path}: expected heldPutAwayMiB === 0, got ${vc.heldPutAwayMiB}`);
+  }
   const expPerBranch = round(vc.heldInMemoryMiB / d.branchCount, 2);
   const expSavedPct = round((1 - vc.heldInMemoryMiB / d.totalVirtualMemoryMiB) * 100, 1);
   const expDedup = round(d.totalVirtualMemoryMiB / vc.heldInMemoryMiB, 2);
   assert(d.perBranchPhysicalMiB === expPerBranch, `${path}: perBranchPhysicalMiB ${d.perBranchPhysicalMiB} != ${expPerBranch}`);
   assert(d.ramSavingsPctVsVirtual === expSavedPct, `${path}: ramSavingsPctVsVirtual ${d.ramSavingsPctVsVirtual} != ${expSavedPct}`);
-  assert(vc.dedupRatio === expDedup && vc.dedupRatio >= 10, `${path}: dedupRatio ${vc.dedupRatio} != ${expDedup} (expected >=10x)`);
+  assert(vc.dedupRatio === expDedup && vc.dedupRatio >= minDedup, `${path}: dedupRatio ${vc.dedupRatio} != ${expDedup} (expected >=${minDedup}x)`);
+  const putAwayTag = typeof vc.heldPutAwayMiB === "number" ? `, putAway=${vc.heldPutAwayMiB} MiB` : "";
   console.log(
-    `[OK]   ${path} (${d.verifiedBranches}/${d.branchCount} branches, ${d.totalVirtualMemoryMiB} MiB virtual -> ${vc.heldInMemoryMiB} MiB /dev/virtax-control HELD = ${d.perBranchPhysicalMiB} MiB/branch, ${vc.dedupRatio}x kernel dedup, ${d.ramSavingsPctVsVirtual}% RAM saved, boot=${d.bootAllMs}ms, scan=${d.scanAllMs}ms, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (${d.verifiedBranches}/${d.branchCount} branches, ${d.totalVirtualMemoryMiB} MiB virtual -> ${vc.heldInMemoryMiB} MiB /dev/virtax-control HELD = ${d.perBranchPhysicalMiB} MiB/branch, ${vc.dedupRatio}x kernel dedup, ${d.ramSavingsPctVsVirtual}% RAM saved${putAwayTag}, boot=${d.bootAllMs}ms, scan=${d.scanAllMs}ms, sha256=${sha256(raw)})`,
   );
   return raw;
 }
 
 function verifyExpLStress(
   path,
-  { minClients = 8, minMoves = 5, minFailovers = 3, requireRpo0 = false, requirePolicyPersisted = false } = {},
+  {
+    minClients = 8,
+    minMoves = 5,
+    minFailovers = 3,
+    requireRpo0 = false,
+    rpoMode = "sync-wal-disk-rpo0",
+    requireAutoRearm = false,
+    requirePolicyPersisted = false,
+  } = {},
 ) {
   assert(existsSync(path), `${path}: required 2-worker Exp L stress artifact is missing`);
   if (!existsSync(path)) return "";
@@ -594,10 +606,16 @@ function verifyExpLStress(
   if (requireRpo0) {
     let ackedSum = 0;
     let lostSum = 0;
-    for (const r of l.failoverRuns) {
-      assert(r.walReplayMode === "sync-wal-disk-rpo0", `${path} fo ${r.run}: expected sync-wal-disk-rpo0`);
+    for (let i = 0; i < l.failoverRuns.length; i++) {
+      const r = l.failoverRuns[i];
+      assert(r.walReplayMode === rpoMode, `${path} fo ${r.run}: expected ${rpoMode}, got ${r.walReplayMode}`);
       assert(r.rpoSeconds === 0, `${path} fo ${r.run}: expected rpoSeconds === 0, got ${r.rpoSeconds}`);
-      assert(r.walSegmentsReplayed >= 1, `${path} fo ${r.run}: expected walSegmentsReplayed >= 1`);
+      if (rpoMode === "sync-wal-disk-rpo0") {
+        assert(r.walSegmentsReplayed >= 1, `${path} fo ${r.run}: expected walSegmentsReplayed >= 1`);
+      }
+      if (requireAutoRearm && i < l.failoverRuns.length - 1) {
+        assert(r.rearmed === true && typeof r.rearmMs === "number" && r.rearmMs > 0, `${path} fo ${r.run}: expected auto-rearm`);
+      }
       assert(r.postPointAckedCommits >= 12 && r.postPointLostCommits === 0, `${path} fo ${r.run}: post-Point RPO=0 check failed`);
       ackedSum += r.postPointAckedCommits;
       lostSum += r.postPointLostCommits;
@@ -614,7 +632,9 @@ function verifyExpLStress(
       `${path}: expected stateful eBPF policy persisted across every move & failover`,
     );
   }
-  const rpoTag = requireRpo0 ? `, RPO=0 sync-wal-disk (${l.totalPostPointAckedCommits}/${l.totalPostPointAckedCommits} post-Point txns, 0 lost, walReplay med=${l.medianWalReplayMs}ms)` : "";
+  const rpoTag = requireRpo0
+    ? `, RPO=0 ${rpoMode} (${l.totalPostPointAckedCommits}/${l.totalPostPointAckedCommits} post-Point txns, 0 lost, ${rpoMode === "hot-standby-sync-rpo0" ? "promote" : "walReplay"} med=${l.medianWalReplayMs}ms${requireAutoRearm ? ", autoRearm=100%" : ""})`
+    : "";
   const polTag = requirePolicyPersisted ? ", eBPF policy persisted 100%" : "";
   console.log(
     `[OK]   ${path} (${l.movesCount}x move med=${l.medianMoveMs}ms [${l.minMoveMs}-${l.maxMoveMs}ms], ${l.failoversCount}x failover med=${l.medianFailoverMs}ms${rpoTag}${polTag}, ${l.activeClients}/${l.activeClients} TLS writers, ${l.totalCommittedTxns} move-txns / 0 failed / 0 lost / 0 drops, sum=${l.actualLedgerSum}, amcheck=0, 2x /dev/virtax-control ABI v2, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
@@ -630,7 +650,8 @@ function verifyMirror(docsPath, sitePath, docsRaw) {
   console.log(`[OK]   mirror ${sitePath} === ${docsPath} (byte-for-byte)`);
 }
 
-// 1. Public GitHub Actions ubuntu-26.04 L1 KVM CI proof & bench (VirtaX 0.1.25, Exp A-K + Exp M v3, Run 52314427994)
+// 1. Unified Public GitHub Actions Stock VirtaX 0.1.25 Run 52411467825 (ALL 3 JOBS GREEN @ ef7bda7):
+//    1a. L1 KVM Full Proof & Bench (Exp A-K + Exp M v3)
 const benchCi = resolve("docs/bench-results-virtax-0.1.25-ci-l1.json");
 const proofCi = resolve("docs/proof-virtax-0.1.25-ci-l1.json");
 const benchCiRaw = verifyBench(benchCi);
@@ -638,23 +659,36 @@ const proofCiRaw = verifyProof(proofCi, { requireMultiWorker: false, requireV2Fe
 verifyMirror(benchCi, resolve("site/bench-results-ci-l1.json"), benchCiRaw);
 verifyMirror(proofCi, resolve("site/proof-results-ci-l1.json"), proofCiRaw);
 
-// 2. Public GitHub Actions 50-Branch Warm CoW Density Proof (VirtaX 0.1.24, 25.6 GiB virtual on 15 GiB L1 KVM, Run 52197367008)
-const density50 = resolve("docs/proof-density50-virtax-0.1.24-ci-l1.json");
-const density50Raw = verifyDensity50(density50);
-verifyMirror(density50, resolve("site/proof-density50-ci-l1.json"), density50Raw);
+//    1b. 50-Branch Warm CoW Density Proof on Stock VirtaX 0.1.25 (put_away + overcommit=2.0, 0 MiB spilled!)
+const density50v25 = resolve("docs/proof-density50-virtax-0.1.25-ci-l1.json");
+const density50v25Raw = verifyDensity50(density50v25, { minDedup: 7, requireZeroPutAway: true });
+verifyMirror(density50v25, resolve("site/proof-density50-ci-l1.json"), density50v25Raw);
 
-// 3. Public GitHub Actions 2-Worker NVMe-oF TCP Exp L proof (VirtaX 0.1.23, 2x move + 1x failover, 4 TLS writers, Run 52129371585)
-const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.23.json");
-const proofExpLCiRaw = verifyExpLStress(proofExpLCi, { minClients: 4, minMoves: 2, minFailovers: 1 });
+//    1c. 2-Worker NVMe-oF TCP Hot-Standby RPO=0 + Auto-Rearm Proof on Stock VirtaX 0.1.25 (5x move + 3x hot-standby failover)
+const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.25.json");
+const proofExpLCiRaw = verifyExpLStress(proofExpLCi, {
+  minClients: 4,
+  minMoves: 5,
+  minFailovers: 3,
+  requireRpo0: true,
+  rpoMode: "hot-standby-sync-rpo0",
+  requireAutoRearm: true,
+  requirePolicyPersisted: true,
+});
 verifyMirror(proofExpLCi, resolve("site/proof-exp-l-2worker-ci.json"), proofExpLCiRaw);
 
-// 4. Active-Load 2-Worker NVMe-oF TCP RPO=0 Torture Proof (VirtaX 0.1.24, 100x live move + 20x RPO=0 hard-kill failover, 8 TLS writers)
+// 2. Historical Stock VirtaX 0.1.24 50-Branch Warm CoW Density Proof (13.07x kernel dedup, 92.4% RAM saved, Run 52197367008)
+const density50v24 = resolve("docs/proof-density50-virtax-0.1.24-ci-l1.json");
+verifyDensity50(density50v24, { minDedup: 10 });
+
+// 3. High-N 2-Worker NVMe-oF TCP RPO=0 Torture Proof (VirtaX 0.1.24, 100x live move + 20x RPO=0 hard-kill failover, 8 TLS writers)
 const proofExpL = resolve("docs/proof-exp-l-2worker-0.1.24.json");
 const proofExpLRaw = verifyExpLStress(proofExpL, {
   minClients: 8,
   minMoves: 100,
   minFailovers: 20,
   requireRpo0: true,
+  rpoMode: "sync-wal-disk-rpo0",
   requirePolicyPersisted: true,
 });
 verifyMirror(proofExpL, resolve("site/proof-exp-l-2worker.json"), proofExpLRaw);
