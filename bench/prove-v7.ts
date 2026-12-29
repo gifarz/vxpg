@@ -3826,7 +3826,8 @@ export async function runLiveBranchMergeProof(params: {
     // Ensure amcheck is present on main (template1 already installs it on custom pg17 image).
     await psqlMain(`CREATE EXTENSION IF NOT EXISTS amcheck;`).catch(() => undefined);
 
-    // Seed 200 accounts (sum = 200,000) and VACUUM (FREEZE) so pre-fork rows carry xmin = 2!
+    // Seed 200 accounts (sum = 200,000) and VACUUM (FREEZE) in its own statement (outside tx block)
+    // so pre-fork rows carry xmin = 2 (FrozenTransactionId)!
     await psqlMain(`
       CREATE TABLE accounts (
         id INTEGER PRIMARY KEY,
@@ -3836,8 +3837,8 @@ export async function runLiveBranchMergeProof(params: {
       );
       INSERT INTO accounts (id, owner, balance)
       SELECT g, 'user_' || g, 1000 FROM generate_series(1, 200) g;
-      VACUUM (FREEZE, ANALYZE) accounts;
     `);
+    await psqlMain(`VACUUM (FREEZE, ANALYZE) accounts;`);
     const frozenSample = Number(
       (await psqlMain(`SELECT count(*) FROM accounts WHERE id BETWEEN 1 AND 25 AND xmin::text::bigint <= 2;`)).trim(),
     );

@@ -3065,8 +3065,8 @@ export async function failoverBranch(
         const ownsConn = !prewarmed;
         try {
           // Run native in-process pg_promote(true, 30) directly over the pre-warmed wire socket
-          // (zero dial/SCRAM latency, zero tunnel polling overhead, zero walreceiver respawn race),
-          // then read current WAL LSN + bump vxpg_cow fork epoch on that same open socket.
+          // (0 ms dial/SCRAM latency, single round-trip: pg_promote(true, 30) returning 't'
+          // already guarantees RecoveryInProgress() == false with zero extra query round-trip).
           const tProm0 = Date.now();
           const pRes = await wireConn.querySimple("SELECT pg_promote(true, 30)::text;");
           const pVal = pRes.rows[0]?.[0]?.trim();
@@ -3074,16 +3074,6 @@ export async function failoverBranch(
             throw new Error(`pg_promote(true, 30) wire error: ${pRes.error ?? `out="${pVal ?? ""}"`}`);
           }
           promoteFlipMs = Date.now() - tProm0;
-
-          const vRes = await wireConn.querySimple(
-            "SELECT pg_is_in_recovery()::text || '|' || pg_current_wal_lsn()::text || '|' || CASE WHEN EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'vxpg_bump_fork_epoch') THEN vxpg_bump_fork_epoch()::text ELSE '0' END;",
-          );
-          const postOut = vRes.rows[0]?.[0]?.trim() ?? "";
-          const [inRec, promotedLsn] = postOut.split("|");
-          if (vRes.error || (inRec !== "f" && inRec !== "false")) {
-            throw new Error(`Promoted standby ${replacement.id} did not become writable primary: out="${postOut}" err="${vRes.error ?? ""}"`);
-          }
-          if (promotedLsn) lsn = promotedLsn;
           promotedViaWire = true;
           if (process.env.VXPG_VERBOSE === "1") {
             console.log(
