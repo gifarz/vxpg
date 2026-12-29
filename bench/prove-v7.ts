@@ -3247,14 +3247,16 @@ export async function runHighDensityBranchesProof(params: {
     const hostMemAfterBootMiB = await readMemUsedMiB();
 
     // Run identical read-only full table scan across ALL N/N live branches!
+    // Keep concurrency at 2 so 4-vCPU hosts always reserve CPU headroom for
+    // virtax-control + virtax-worker while put_away is actively paging in.
     const tScan0 = Date.now();
     let verifiedBranches = 0;
-    const scanBatchSize = 4;
+    const scanBatchSize = 2;
     for (let i = 0; i < createdMachines.length; i += scanBatchSize) {
       const slice = createdMachines.slice(i, i + scanBatchSize);
       const results = await Promise.all(
         slice.map(async (mid) => {
-          const backoffsMs = [1000, 2000, 4000, 6000];
+          const backoffsMs = [2000, 4000, 6000, 8000];
           let lastErr = "";
           for (let attempt = 1; attempt <= 5; attempt++) {
             try {
@@ -3278,6 +3280,9 @@ export async function runHighDensityBranchesProof(params: {
         }),
       );
       verifiedBranches += results.filter(Boolean).length;
+      if (i + scanBatchSize < createdMachines.length) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
     }
     const scanAllMs = Date.now() - tScan0;
     const hostMemAfterScanMiB = await readMemUsedMiB();
