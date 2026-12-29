@@ -1,15 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Preload vxpg_cow and enable logical delta tracking + commit timestamps on real postmaster startup.
+# Preload vxpg_cow on real postmaster startup after initdb completes.
 if ! grep -q "vxpg_cow" "$PGDATA/postgresql.conf" 2>/dev/null; then
-  cat >> "$PGDATA/postgresql.conf" <<'EOF'
-shared_preload_libraries = 'vxpg_cow'
-wal_level = logical
-max_replication_slots = 16
-max_wal_senders = 16
-track_commit_timestamp = on
-EOF
+  echo "shared_preload_libraries = 'vxpg_cow'" >> "$PGDATA/postgresql.conf"
   sync "$PGDATA/postgresql.conf" 2>/dev/null || sync
 fi
 

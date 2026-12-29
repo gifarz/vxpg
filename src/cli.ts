@@ -66,7 +66,7 @@ function usage(): void {
   console.log(`vxpg — Branchable, Scale-to-Zero Postgres on Virtax
 
 Usage:
-  vxpg init [--memory 512] [--cpus 1] [--force]
+  vxpg init [--memory 512] [--cpus 1] [--logical] [--force]
   vxpg create <name> [--idle 120] [--shared-network] [--allow-egress] [--rotate-password]
   vxpg branch <parent> <child> [--idle 120] [--freeze] [--track-delta] [--shared-network] [--allow-egress] [--rotate-password]
   vxpg merge <source> --into <target> [--db postgres] [--verify "<SQL>"] [--dry-run] [--json]
@@ -123,7 +123,8 @@ async function main(): Promise<void> {
         const memoryMiB = flags.memory ? Number(flags.memory) : 512;
         const cpus = flags.cpus ? Number(flags.cpus) : 1;
         const force = Boolean(flags.force);
-        const { template, reused } = await ensureBaseTemplate(client, store, { memoryMiB, cpus, force });
+        const logical = Boolean(flags.logical);
+        const { template, reused } = await ensureBaseTemplate(client, store, { memoryMiB, cpus, force, logical });
         console.log(reused ? "Reused existing warm template:" : "Built & pinned warm PG17 template:");
         console.log(JSON.stringify(template, null, 2));
         break;
@@ -627,8 +628,8 @@ async function main(): Promise<void> {
 
       case "prove-merge": {
         const out = typeof flags.out === "string" ? flags.out : "docs/proof-live-merge.json";
-        const modPath = new URL("../bench/prove-v7.js", import.meta.url).href;
-        const mod = (await import(modPath)) as {
+        const compiled = new URL("../dist-bench/bench/prove-v7.js", import.meta.url).href;
+        const mod = (await import(compiled).catch(() => import(new URL("../bench/prove-v7.ts", import.meta.url).href))) as {
           runLiveBranchMergeProof: (args: { client: typeof client; store: StateStore }) => Promise<{ allPassed: boolean }>;
         };
         const ver = await client.cluster.version();

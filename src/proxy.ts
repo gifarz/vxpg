@@ -188,6 +188,7 @@ export interface RunningProxy {
     rearmMs?: number;
     rearmDeferredReason?: string;
   } | null>;
+  prewarmStandby(branchName: string): Promise<boolean>;
   getForkOffloads(): ForkOffloadRecord[];
   getMetrics(): {
     parkedConnections: Record<string, number>;
@@ -408,7 +409,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     string,
     { machineId: string; conn: PgBackendConnection; lastKeepaliveAt: number }
   >();
-  const standbyPrewarmInflight = new Set<string>();
+  const standbyPrewarmPromises = new Map<string, Promise<void>>();
 
   const closeStandbyPromoter = async (branchName?: string): Promise<void> => {
     const names = branchName ? [branchName] : Array.from(standbyPromoterConns.keys());
@@ -447,28 +448,44 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         await existing.conn.close().catch(() => undefined);
       }
     }
-    if (standbyPrewarmInflight.has(b.name)) return;
-    standbyPrewarmInflight.add(b.name);
-    try {
-      const targetId = b.syncWal.walMachineId;
-      const conn = await openBackendConnection(client, targetId, "postgres", "postgres", b.password, {
-        application_name: "vxpg-promoter",
-      });
-      if (!conn.isAlive()) {
-        await conn.close().catch(() => undefined);
-        return;
-      }
-      const prev = standbyPromoterConns.get(b.name);
-      if (prev) await prev.conn.close().catch(() => undefined);
-      standbyPromoterConns.set(b.name, { machineId: targetId, conn, lastKeepaliveAt: Date.now() });
-    } catch {
-      // Standby may still be booting or hibernated; retry on next supervisor tick.
-    } finally {
-      standbyPrewarmInflight.delete(b.name);
+    const existingTask = standbyPrewarmPromises.get(b.name);
+    if (existingTask) {
+      await existingTask;
+      return;
     }
+    const task = (async () => {
+      try {
+        const targetId = b.syncWal!.walMachineId;
+        const conn = await openBackendConnection(client, targetId, "postgres", "postgres", b.password, {
+          application_name: "vxpg-promoter",
+        });
+        if (!conn.isAlive()) {
+          await conn.close().catch(() => undefined);
+          return;
+        }
+        const prev = standbyPromoterConns.get(b.name);
+        if (prev) await prev.conn.close().catch(() => undefined);
+        standbyPromoterConns.set(b.name, { machineId: targetId, conn, lastKeepaliveAt: Date.now() });
+      } catch {
+        // Standby may still be booting or hibernated; retry on next supervisor tick.
+      } finally {
+        standbyPrewarmPromises.delete(b.name);
+      }
+    })();
+    standbyPrewarmPromises.set(b.name, task);
+    await task;
   };
 
-  const takePrewarmedStandbyConn = (branchName: string, expectedMachineId?: string): PgBackendConnection | undefined => {
+  const takePrewarmedStandbyConn = async (
+    branchName: string,
+    expectedMachineId?: string,
+  ): Promise<PgBackendConnection | undefined> => {
+    if (!standbyPromoterConns.has(branchName)) {
+      const inflight = standbyPrewarmPromises.get(branchName);
+      if (inflight) {
+        await Promise.race([inflight, new Promise<void>((r) => setTimeout(r, 1000))]);
+      }
+    }
     const entry = standbyPromoterConns.get(branchName);
     if (!entry) return undefined;
     standbyPromoterConns.delete(branchName);
@@ -973,7 +990,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       // Close dead primary idle pool in background so cutover isn't delayed waiting for dead tunnels.
       void closeIdleBackendsForMachine(existing.machineId).catch(() => undefined);
       const parked = parkedConns.get(branchName) ?? 0;
-      const prewarmed = takePrewarmedStandbyConn(branchName, existing.syncWal?.walMachineId);
+      const prewarmed = await takePrewarmedStandbyConn(branchName, existing.syncWal?.walMachineId);
       // Cut over while holding the drain lock, then release parked clients BEFORE optional auto-rearm.
       result = await virtaxFailoverBranch(client, store, branchName, {
         to: foOpts?.to,
@@ -1143,14 +1160,14 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           mode: prevSyncWalMode,
           slotName: prevSyncWalSlot,
         })
-          .then((rearm) => {
+          .then(async (rearm) => {
             rec.rearmed = rearm.rearmed;
             if (rearm.rearmMs !== undefined) rec.rearmMs = rearm.rearmMs;
             if (rearm.rearmStandbyWorker) rec.rearmStandbyWorker = rearm.rearmStandbyWorker;
             if (rearm.rearmed) {
               store.reload();
               const refreshed = store.getBranch(branchName);
-              if (refreshed) void ensurePrewarmedStandbyConn(refreshed);
+              if (refreshed) await ensurePrewarmedStandbyConn(refreshed);
             }
             return rearm;
           })
@@ -2787,6 +2804,14 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           t.unref?.();
         }),
       ]);
+    },
+    async prewarmStandby(branchName: string) {
+      store.reload();
+      const b = store.getBranch(branchName);
+      if (!b || !b.syncWal) return false;
+      await ensurePrewarmedStandbyConn(b);
+      const entry = standbyPromoterConns.get(branchName);
+      return Boolean(entry && entry.machineId === b.syncWal.walMachineId && entry.conn.isAlive());
     },
     getForkOffloads() {
       return [...forkOffloads];

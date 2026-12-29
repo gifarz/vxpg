@@ -1074,6 +1074,8 @@ export async function runMultiWorkerStressExpL(params: {
         } else {
           pointIdForFo = curBr.syncWal.baselinePointId ?? curBr.sourcePointId ?? "hot-standby";
         }
+        // Ensure the proxy's dedicated standby promoter socket is authenticated and warm BEFORE kill -9!
+        await proxy.prewarmStandby(mwName).catch(() => false);
 
         if (killVmmCmd) {
           // Run ALL active TLS clients in a continuous concurrent write loop ACROSS the exact
@@ -3808,12 +3810,8 @@ export async function runLiveBranchMergeProof(params: {
   const cleanName = `mrg-clean-${stamp}`;
   const casName = `mrg-cas-${stamp}`;
 
-  const tpl = store.getTemplate();
-  if (!tpl) {
-    throw new Error("Warm template not initialized. Run `vxpg init` first.");
-  }
-
-  console.log(`[prove-merge] Booting live virtax PG17 primary "${mainName}" for Exp P...`);
+  console.log(`[prove-merge] Booting live virtax PG17 logical-delta template + primary "${mainName}" for Exp P...`);
+  await ensureBaseTemplate(client, store, { cpus: 1, memoryMiB: 384, force: true, logical: true });
   const mainBr = await createBranchFromTemplate(client, store, mainName, {
     autoHibernateSec: 0,
     isolateNetwork: true,

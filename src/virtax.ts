@@ -298,6 +298,7 @@ export async function ensureBaseTemplate(
     memoryMiB?: number;
     password?: string;
     force?: boolean;
+    logical?: boolean;
   } = {},
 ): Promise<{
   template: NonNullable<ReturnType<StateStore["getTemplate"]>>;
@@ -351,14 +352,18 @@ export async function ensureBaseTemplate(
         "shared_buffers=64MB",
         "-c",
         "max_connections=64",
-        "-c",
-        "wal_level=logical",
-        "-c",
-        "max_replication_slots=16",
-        "-c",
-        "max_wal_senders=16",
-        "-c",
-        "track_commit_timestamp=on",
+        ...(options.logical
+          ? [
+              "-c",
+              "wal_level=logical",
+              "-c",
+              "max_replication_slots=16",
+              "-c",
+              "max_wal_senders=16",
+              "-c",
+              "track_commit_timestamp=on",
+            ]
+          : []),
       ],
       services: guestEnabled
         ? [
@@ -2456,8 +2461,8 @@ for cf in "$PGDATA/postgresql.conf" "$PGDATA/pg_hba.conf" "$PGDATA/postgresql.au
   fi
 done
 rm -f "$PGDATA/postmaster.pid" "$PGDATA/recovery.signal"
-sed -i '/synchronous_standby_names/d;/primary_conninfo/d;/primary_slot_name/d;/hot_standby/d;/restore_command/d;/recovery_target/d;/wal_retrieve_retry_interval/d;/wal_receiver_status_interval/d;/wal_receiver_timeout/d;/checkpoint_timeout/d;/checkpoint_completion_target/d;/max_wal_size/d' "$PGDATA/postgresql.auto.conf" 2>/dev/null || true
-printf "synchronous_standby_names = ''\\nhot_standby = on\\nrecovery_target_timeline = 'latest'\\nwal_retrieve_retry_interval = '50ms'\\nwal_receiver_status_interval = '100ms'\\nwal_receiver_timeout = '1s'\\ncheckpoint_timeout = '30s'\\ncheckpoint_completion_target = 0.9\\nmax_wal_size = '256MB'\\nprimary_conninfo = 'host=%s port=5432 user=postgres password=%s application_name=%s connect_timeout=1 tcp_user_timeout=1000 keepalives=1 keepalives_idle=1 keepalives_interval=1 keepalives_count=2'\\nprimary_slot_name = '%s'\\n" "$VXPG_PRIMARY_IP" "$VXPG_PG_PASSWORD" "$VXPG_SLOT" "$VXPG_SLOT" >> "$PGDATA/postgresql.auto.conf"
+sed -i '/synchronous_standby_names/d;/primary_conninfo/d;/primary_slot_name/d;/hot_standby/d;/restore_command/d;/recovery_target/d;/wal_retrieve_retry_interval/d;/wal_receiver_status_interval/d;/wal_receiver_timeout/d' "$PGDATA/postgresql.auto.conf" 2>/dev/null || true
+printf "synchronous_standby_names = ''\\nhot_standby = on\\nrecovery_target_timeline = 'latest'\\nwal_retrieve_retry_interval = '50ms'\\nwal_receiver_status_interval = '100ms'\\nwal_receiver_timeout = '30s'\\nprimary_conninfo = 'host=%s port=5432 user=postgres password=%s application_name=%s connect_timeout=2 tcp_user_timeout=2000 keepalives=1 keepalives_idle=1 keepalives_interval=1 keepalives_count=3'\\nprimary_slot_name = '%s'\\n" "$VXPG_PRIMARY_IP" "$VXPG_PG_PASSWORD" "$VXPG_SLOT" "$VXPG_SLOT" >> "$PGDATA/postgresql.auto.conf"
 touch "$PGDATA/standby.signal"
 mkdir -p /var/run/postgresql
 chown -R postgres:postgres /var/run/postgresql "$PGDATA"
@@ -2734,7 +2739,7 @@ fi`;
   );
 
   // Confirm sync_state = 'sync'
-  const syncCheckDeadline = Date.now() + 10_000;
+  const syncCheckDeadline = Date.now() + 25_000;
   let syncConfirmed = false;
   while (Date.now() < syncCheckDeadline) {
     const res = await client.machine.exec(
@@ -2998,13 +3003,11 @@ export async function failoverBranch(
 
   if (syncWal && syncWalMode === "hot-standby") {
     // Fast path: promote the already-running synchronous streaming hot standby in-place
-    // using a pre-warmed wire socket (0 ms dial/auth), immediate walreceiver termination,
-    // non-blocking pg_promote(false) + 15 ms recovery-exit polling, and parallel fencing!
+    // using a pre-warmed wire socket (0 ms dial/SCRAM) and parallel eBPF policy tightening
+    // (old dead VM fencing happens right after cutover so zero Raft/storage locks stall promote).
     const walReplayT0 = Date.now();
     const prewarmed = options.prewarmedStandbyConn?.isAlive() ? options.prewarmedStandbyConn : undefined;
 
-    // Parallel non-blocking fencing of old primary + eBPF policy tightening on standby!
-    void client.machine.stop(oldMachineId as MachineId, { force: true }).catch(() => undefined);
     if (branch.tapPolicy?.mode === "pg-only") {
       parallelPolicyPromise = (async (): Promise<boolean> => {
         try {
@@ -3061,38 +3064,26 @@ export async function failoverBranch(
         const dialMs = prewarmed ? 0 : Date.now() - tDial0;
         const ownsConn = !prewarmed;
         try {
-          // Kill stalled walreceiver immediately (no TCP FIN arrives after SIGKILL on primary)
-          // and fire non-blocking pg_promote(false) in a single PG wire round-trip!
+          // Run native in-process pg_promote(true, 30) directly over the pre-warmed wire socket
+          // (zero dial/SCRAM latency, zero tunnel polling overhead, zero walreceiver respawn race),
+          // then read current WAL LSN + bump vxpg_cow fork epoch on that same open socket.
           const tProm0 = Date.now();
-          const pRes = await wireConn.querySimple(
-            "SELECT (SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_wal_receiver) _w)::text, pg_promote(false)::text;",
-          );
-          const pVal = pRes.rows[0]?.[1]?.trim();
+          const pRes = await wireConn.querySimple("SELECT pg_promote(true, 30)::text;");
+          const pVal = pRes.rows[0]?.[0]?.trim();
           if (pRes.error || (pVal !== "t" && pVal !== "true")) {
-            throw new Error(`pg_promote(false) wire error: ${pRes.error ?? `out="${pVal ?? ""}"`}`);
-          }
-
-          // Poll pg_is_in_recovery() every 15 ms on the same socket until PG17 exits recovery,
-          // capturing current WAL LSN and bumping vxpg_cow fork epoch in that exact round-trip.
-          const pollDeadline = Date.now() + 30_000;
-          let flipped = false;
-          while (Date.now() < pollDeadline) {
-            const vRes = await wireConn.querySimple(
-              "SELECT pg_is_in_recovery()::text || '|' || CASE WHEN pg_is_in_recovery() THEN '' ELSE pg_current_wal_lsn()::text || '|' || CASE WHEN EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'vxpg_bump_fork_epoch') THEN vxpg_bump_fork_epoch()::text ELSE '0' END END;",
-            );
-            const postOut = vRes.rows[0]?.[0]?.trim() ?? "";
-            const [inRec, promotedLsn] = postOut.split("|");
-            if (!vRes.error && (inRec === "f" || inRec === "false")) {
-              if (promotedLsn) lsn = promotedLsn;
-              flipped = true;
-              break;
-            }
-            await new Promise((r) => setTimeout(r, 15));
-          }
-          if (!flipped) {
-            throw new Error(`Promoted standby ${replacement.id} did not exit recovery within 30s`);
+            throw new Error(`pg_promote(true, 30) wire error: ${pRes.error ?? `out="${pVal ?? ""}"`}`);
           }
           promoteFlipMs = Date.now() - tProm0;
+
+          const vRes = await wireConn.querySimple(
+            "SELECT pg_is_in_recovery()::text || '|' || pg_current_wal_lsn()::text || '|' || CASE WHEN EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'vxpg_bump_fork_epoch') THEN vxpg_bump_fork_epoch()::text ELSE '0' END;",
+          );
+          const postOut = vRes.rows[0]?.[0]?.trim() ?? "";
+          const [inRec, promotedLsn] = postOut.split("|");
+          if (vRes.error || (inRec !== "f" && inRec !== "false")) {
+            throw new Error(`Promoted standby ${replacement.id} did not become writable primary: out="${postOut}" err="${vRes.error ?? ""}"`);
+          }
+          if (promotedLsn) lsn = promotedLsn;
           promotedViaWire = true;
           if (process.env.VXPG_VERBOSE === "1") {
             console.log(

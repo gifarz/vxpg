@@ -209,6 +209,8 @@ jobs:
             .kernelKeepalivesAnswered >= 3 and
             (if .tcpTimestampsEnabled then .rfc7323TimestampsEchoed == true else true end) and
             .ringbufCapturedBytes >= 54 and
+            .replayedOnWake == true and
+            .wakePacketsReplayed >= 1 and
             .wakeEventsTotal >= 1 and
             .proxyRingbufWakes >= 1 and
             .queryDeliveredOnRetransmitAfterWake == true

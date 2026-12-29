@@ -348,8 +348,8 @@ describe("Hot-standby RPO=0 failover, auto-rearm, reconcile protection, and boun
     // Verify fast-failover standby tuning GUCs & no hardcoded shared_buffers overwrite
     const stbyBoot = mock.createCmds.find((c) => c.cmd.includes("standby.signal"));
     expect(stbyBoot?.cmd).toContain("wal_retrieve_retry_interval = '50ms'");
-    expect(stbyBoot?.cmd).toContain("checkpoint_timeout = '30s'");
-    expect(stbyBoot?.cmd).toContain("connect_timeout=1");
+    expect(stbyBoot?.cmd).toContain("wal_receiver_timeout = '30s'");
+    expect(stbyBoot?.cmd).toContain("connect_timeout=2");
     expect(stbyBoot?.cmd).not.toContain("-c shared_buffers=128MB");
 
     await hibernateBranch(mock.client, store, "main");
