@@ -9,12 +9,12 @@ npm ci && npm run build && npm test && npm run verify:evidence
 ```
 (On an Ubuntu 24.04/26.04 KVM host, run `./try` — or `./try --prove` — for one-command `virtax` bootstrap, stateful eBPF probe startup, offline tests, and live demo.)
 
-- Runs `58` Vitest tests (including autonomous hot-standby failover with `< 2 s` detection assertion, concurrent multi-client `lrupsc_1_0` shadow statement isolation, coordinated hibernate/wake, cross-turn shadow prepared statements, O(1) diff, 10-kill OS `SIGKILL` chaos matrix, 65-generation `pg_basebackup` compaction, fail-closed `acquireDrain()`, and auto-pinning + eBPF idle deferral; plus `25` Go/eBPF tests and live PG 17.12 `vxpg_cow.so` + `/proc/self/pagemap` container tests in CI = `83` unit/integration tests).
-- `scripts/verify-evidence.mjs` recomputes every median, min/max, ratio, invariant count, `vxpg_cow.so` `n=5` (`data_checksums=on`), `32MB/appdb` (`sharedBlksRead === 0`, `buffersSkippedEvicted > 0`, `visibilityMapPagesSet > 0`, `relallvisibleUpdates > 0`, `indexOnlyScanWithoutAnalyze === true`, `indexOnlyScanHeapFetches === 0`, `sharedCatalogBuffersScanned > 0`, `opensslReseeds > 0`), auth-time `mmapEpochActive === true` + `atforkAuthReseeds > 0` + `10/10` cross-fork SCRAM nonces (`0` collisions), Netlink `0 ms` attach + IPv6 anti-spoofing, `169.254.169.254` `403` admin lockdown, stateful eBPF `TCX_DROP` (`nonTcp`, `frag`, `spoof`, `conntrack`), **live real-VM eBPF hibernated TCP keepalive + ringbuf wake gate (`Exp O`: `realVirtaxVm === true`, `sameClientPort === true`, `proxyRingbufWakes >= 1`)**, live VM-to-VM binary `pg_basebackup` `58→1→65` compaction preserving `work_mem=17MB` + `/*+ vxpg_fork */` offload, 50-branch active `put_away` (`heldPutAwayMiB = 1,879.21 MiB`), mid-write concurrent real `kill -9 virtax-vmm` + autonomous failover (`3/3`, `detectionMs < 5000`, `activeWritersDuringKill >= 4`), and all **8** byte-for-byte `docs/` ↔ `site/` mirrors across:
-  - Unified 3/3 Green Public GitHub Actions Stock `virtax 0.1.26` Run `52521926403` (`55b801a`):
-    - `docs/proof-virtax-0.1.26-ci-l1.json` + `docs/bench-results-virtax-0.1.26-ci-l1.json` + `docs/proof-ebpf-hibernate-gate-0.1.26-ci.json`
-    - `docs/proof-density50-virtax-0.1.26-ci-l1.json` (`put_away = 25GiB`, `keep = 1850MiB`, `overcommit = 2.0`, `1,879.21 MiB` actively paged, `14.02×` kernel RAM dedup)
-    - `docs/proof-exp-l-2worker-ci-0.1.26.json` (`5× move + 3× mid-write real kill -9 virtax-vmm + autonomous hot-standby RPO = 0 + auto-rearm`)
+- Runs `66` Vitest tests (including `vxpg merge` parser/coalescer/conflict/`xmin`-CAS rollback tests, autonomous hot-standby failover + safe read-only replay classification, 63-byte `NAMEDATALEN` shadow statement isolation, coordinated hibernate/wake, cross-turn shadow prepared statements, O(1) diff, 10-kill OS `SIGKILL` chaos matrix, 65-generation `pg_basebackup` compaction, fail-closed `acquireDrain()`, and auto-pinning + eBPF idle deferral; plus `26` Go/eBPF tests including `AF_PACKET` L2/IPv4 frame rewriting and live PG 17.12 `vxpg_cow.so` + `/proc/self/pagemap` container tests in CI = `92` unit/integration tests).
+- `scripts/verify-evidence.mjs` recomputes every median, min/max, ratio, invariant count, `vxpg_cow.so` `n=5` (`data_checksums=on`), `32MB/appdb` (`sharedBlksRead === 0`, `buffersSkippedEvicted > 0`, `visibilityMapPagesSet > 0`, `relallvisibleUpdates > 0`, `indexOnlyScanWithoutAnalyze === true`, `indexOnlyScanHeapFetches === 0`, `sharedCatalogBuffersScanned > 0`, `opensslReseeds > 0`), auth-time `mmapEpochActive === true` + `atforkAuthReseeds > 0` + `10/10` cross-fork SCRAM nonces (`0` collisions), Netlink `0 ms` attach + IPv6 anti-spoofing, `169.254.169.254` `403` admin lockdown, stateful eBPF `TCX_DROP`, **live real-VM RFC 7323 eBPF keepalive + zero-RTO `AF_PACKET` replay (`Exp O`: `rfc7323TimestampsEchoed === true`, `ringbufCapturedBytes >= 54`, `replayedOnWake === true`)**, **live conflict-checked fork-rehearsed `xmin`-CAS branch merge (`Exp P`: `0` slots on `main`, `WRITE_WRITE`+`INSERT` conflict abort, `amcheck = 0`, `40001` race abort, `0` leaked VMs)**, live VM-to-VM binary `pg_basebackup` `58→1→65` compaction preserving `work_mem=17MB` + `/*+ vxpg_fork */` offload, 50-branch active `put_away` (`heldPutAwayMiB = 1,864.53 MiB`), mid-write concurrent real `kill -9 virtax-vmm` + pre-warmed autonomous failover (`3/3`, `detectionMs < 5000`, `activeWritersDuringKill >= 4`), and all **9** byte-for-byte `docs/` ↔ `site/` mirrors across:
+  - Unified 3/3 Green Public GitHub Actions Stock `virtax 0.1.26` Run `52564860254` (`d153b56`):
+    - `docs/proof-virtax-0.1.26-ci-l1.json` + `docs/bench-results-virtax-0.1.26-ci-l1.json` + `docs/proof-ebpf-hibernate-gate-0.1.26-ci.json` + `docs/proof-live-merge-0.1.26-ci.json`
+    - `docs/proof-density50-virtax-0.1.26-ci-l1.json` (`put_away = 25GiB`, `keep = 1850MiB`, `overcommit = 2.0`, `1,864.53 MiB` actively paged, `14.03×` kernel RAM dedup)
+    - `docs/proof-exp-l-2worker-ci-0.1.26.json` (`5× move + 3× mid-write real kill -9 virtax-vmm + pre-warmed autonomous hot-standby RPO = 0 + auto-rearm`)
   - Historical `virtax 0.1.24` 50-Branch Warm CoW Density (`docs/proof-density50-virtax-0.1.24-ci-l1.json`, Run `52197367008`)
   - High-N 2-Worker NVMe-oF TCP RPO = 0 Torture Proof (`docs/proof-exp-l-2worker-0.1.24.json`)
   - 2-Worker NVMe-oF TCP 450k-row / 12-branch proof (`docs/proof-virtax-0.1.21.json` + `docs/bench-results-virtax-0.1.21-l3.json`)
@@ -22,13 +22,13 @@ npm ci && npm run build && npm test && npm run verify:evidence
 ## 2. Public Free GitHub Actions Live KVM CI (`.github/workflows/live-virtax.yml`)
 
 Every successful `CI & Publish GHCR Service Images` run on `main` (or manual `workflow_dispatch`) triggers `.github/workflows/live-virtax.yml` running **all 3 live stock `virtax 0.1.26` jobs in parallel** on `ubuntu-26.04` (Linux `7.0.0-1024-azure` with `/dev/kvm`):
-1. **`live-kvm-proof`:** builds `vxpg` + `services/ebpf/vxpg_tap.bpf.o`, bootstraps stock `virtax 0.1.26` via `scripts/ci-bootstrap-virtax.sh`, launches `vxpg-tap-probe` (`Anchor: link.Head()` + Netlink), runs `vxpg init`, `vxpg doctor`, `vxpg bench --runs 3`, `vxpg prove --ext-trials 5` (`Exp A–K`, `Exp M v4`), and `node dist/cli.js prove-hibernate-gate` (Live Real-VM `Exp O`), asserting every invariant with `jq -e`.
+1. **`live-kvm-proof`:** builds `vxpg` + `services/ebpf/vxpg_tap.bpf.o`, bootstraps stock `virtax 0.1.26` via `scripts/ci-bootstrap-virtax.sh`, launches `vxpg-tap-probe` (`Anchor: link.Head()` + Netlink), runs `vxpg init`, `vxpg doctor`, `vxpg bench --runs 3`, `vxpg prove --ext-trials 5` (`Exp A–K`, `Exp M v4`), `node dist/cli.js prove-hibernate-gate` (Live Real-VM RFC 7323 + `AF_PACKET` Replay `Exp O`), and `node dist/cli.js prove-merge` (Live Conflict-Checked `xmin`-CAS Merge `Exp P`), asserting every invariant with `jq -e`.
 2. **`live-density50`:** pre-zeroes `/var/lib/virtax/put-away` (`25 GiB`) for `virtax 0.1.26` FIEMAP `Prepared::Kept`, configures `keep = "1850MiB"` + `overcommit = 2.0`, boots 50 live `512 MiB` PG17 branches (`25.6 GiB` virtual on `15 GiB` RAM), verifies `50/50` full table scans, and asserts `/dev/virtax-control` ABI v2 `HELD RAM` + `heldPutAwayMiB > 0`.
 3. **`live-2worker-exp-l`:** spins up a nested 2-worker NVMe-oF TCP stock `virtax 0.1.26` cluster via `scripts/ci-bootstrap-2worker-nvmeof.sh` and runs `5× live move + 3× mid-write real kill -9 virtax-vmm` (`scripts/kill-worker-vmm.sh`) under 4 concurrent active TLS writers, survived autonomously by `startProxy({ autoFailover: { enabled: true } })` (`0` lost commits, `0` drops, `3/3` auto-rearms, `pg_amcheck = 0`).
 
 ## 3. Self-Hosted `virtax 0.1.21+` Cluster (1-Worker or 2-Worker NVMe-oF TCP)
 
-1. Append [`cluster/services.snippet.toml`](../cluster/services.snippet.toml) (pinned to `55b801a9cc38d0abf6fb71feb2ba17efe6195a0a`) to your `cluster.toml`, setting `adminToken` for `vxpg-host`'s `:9465` host-only admin listener, then apply:
+1. Append [`cluster/services.snippet.toml`](../cluster/services.snippet.toml) (pinned to `d153b564368b8316c503c5a59338a19ff5d5849f`) to your `cluster.toml`, setting `adminToken` for `vxpg-host`'s `:9465` host-only admin listener, then apply:
 
 ```bash
 ./virtax-install up cluster.toml
@@ -69,17 +69,20 @@ node dist/cli.js bench --runs 3 --out docs/bench-results-virtax-0.1.26-ci-l1.jso
 node dist/cli.js prove \
   --rows 80000 --writers 4 --trials 2 --cache-pairs 2 --density-count 4 --ext-trials 5 \
   --memory 512 --shared-buffers 128MB \
-  --pg-cow-image ghcr.io/gifarz/vxpg/pg17:55b801a9cc38d0abf6fb71feb2ba17efe6195a0a \
+  --pg-cow-image ghcr.io/gifarz/vxpg/pg17:d153b564368b8316c503c5a59338a19ff5d5849f \
   --worker-mem-cmd "cat /proc/meminfo" \
   --out docs/proof-virtax-0.1.26-ci-l1.json
 
-# Live Real-VM eBPF Hibernated TCP Keepalive + Ringbuf Wake Gate (Exp O):
+# Live Real-VM RFC 7323 eBPF Hibernated TCP Keepalive + Ringbuf + AF_PACKET Replay (Exp O):
 node dist/cli.js prove-hibernate-gate --probe-url http://127.0.0.1:9464 --sleep-sec 5 \
   --out docs/proof-ebpf-hibernate-gate-0.1.26-ci.json
 
+# Live Conflict-Checked, Fork-Rehearsed, Atomic xmin-CAS Branch Merge (Exp P):
+node dist/cli.js prove-merge --out docs/proof-live-merge-0.1.26-ci.json
+
 # 50-Branch warm CoW density proof (25.6 GiB virtual RAM on 0.1.26 with put_away + keep=1850MiB + overcommit=2.0):
 node dist/cli.js prove-density50 --count 50 --rows 200000 --memory 512 --shared-buffers 128MB \
-  --pg-cow-image ghcr.io/gifarz/vxpg/pg17:55b801a9cc38d0abf6fb71feb2ba17efe6195a0a \
+  --pg-cow-image ghcr.io/gifarz/vxpg/pg17:d153b564368b8316c503c5a59338a19ff5d5849f \
   --out docs/proof-density50-virtax-0.1.26-ci-l1.json
 
 # 2-Worker NVMe-oF TCP Real OS kill -9 + Autonomous Hot-Standby RPO = 0 proof:

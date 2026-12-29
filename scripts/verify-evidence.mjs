@@ -576,12 +576,65 @@ function verifyEbpfHibernateGate(path) {
   assert(d.vmPhaseDuringKeepalives === "hibernated", `${path}: expected vmPhaseDuringKeepalives === "hibernated", got ${d.vmPhaseDuringKeepalives}`);
   assert(d.vmPhaseAfterWake === "running", `${path}: expected vmPhaseAfterWake === "running", got ${d.vmPhaseAfterWake}`);
   assert(d.kernelKeepalivesAnswered >= 3, `${path}: expected >= 3 kernel keepalives answered, got ${d.kernelKeepalivesAnswered}`);
+  assert(
+    !d.tcpTimestampsEnabled || (d.rfc7323KeepalivesAnswered >= 3 && d.rfc7323TimestampsEchoed === true),
+    `${path}: expected RFC 7323 TSval/TSecr keepalives echoed (got ${d.rfc7323KeepalivesAnswered})`,
+  );
+  assert(d.ringbufCapturedBytes >= 54, `${path}: expected ringbufCapturedBytes >= 54, got ${d.ringbufCapturedBytes}`);
+  assert(d.replayedOnWake === true && d.wakePacketsReplayed >= 1, `${path}: expected AF_PACKET post-wake replay >= 1, got ${d.wakePacketsReplayed}`);
   assert(d.wakeEventsTotal >= 1, `${path}: expected wakeEventsTotal >= 1`);
   assert(d.proxyRingbufWakes >= 1, `${path}: expected proxyRingbufWakes >= 1, got ${d.proxyRingbufWakes}`);
   assert(typeof d.ringbufWakeDetectMs === "number" && d.ringbufWakeDetectMs < 50, `${path}: unexpected ringbufWakeDetectMs ${d.ringbufWakeDetectMs}`);
   assert(d.queryDeliveredOnRetransmitAfterWake === true, `${path}: expected queryDeliveredOnRetransmitAfterWake === true`);
   console.log(
-    `[OK]   ${path} (realVirtaxVm=true, port=${d.clientPortBefore}->${d.clientPortAfter}, phase=${d.vmPhaseDuringKeepalives}->${d.vmPhaseAfterWake}, kernelKeepalivesAnswered=${d.kernelKeepalivesAnswered}, wakeEvents=${d.wakeEventsTotal}, proxyRingbufWakes=${d.proxyRingbufWakes}, ringbufWakeDetectMs=${d.ringbufWakeDetectMs}ms, endToEndWakeQueryMs=${d.endToEndWakeQueryMs}ms, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (realVirtaxVm=true, port=${d.clientPortBefore}->${d.clientPortAfter}, phase=${d.vmPhaseDuringKeepalives}->${d.vmPhaseAfterWake}, kernelKeepalives=${d.kernelKeepalivesAnswered} (rfc7323=${d.rfc7323KeepalivesAnswered}), ringbufCaptured=${d.ringbufCapturedBytes}B, afPacketReplayed=${d.wakePacketsReplayed}, detect=${d.ringbufWakeDetectMs}ms, wakeQuery=${d.endToEndWakeQueryMs}ms, sha256=${sha256(raw)})`,
+  );
+  return raw;
+}
+
+function verifyLiveMerge(path) {
+  assert(existsSync(path), `${path}: required live branch merge (Exp P) artifact is missing`);
+  if (!existsSync(path)) return "";
+  const raw = readFileSync(path, "utf8");
+  const data = JSON.parse(raw);
+  assert(typeof data.commit === "string" && data.commit.length >= 7, `${path}: missing commit provenance`);
+  const m = data.liveBranchMerge;
+  assert(Boolean(m) && m.allPassed === true, `${path}: liveBranchMerge.allPassed must be true`);
+  assert(m.mainSlotsBefore === 0 && m.mainSlotsAfter === 0, `${path}: expected 0 logical slots on main (got ${m.mainSlotsBefore}->${m.mainSlotsAfter})`);
+  assert(m.frozenRowsVerifiedPreFork === true, `${path}: expected frozenRowsVerifiedPreFork === true`);
+  assert(
+    m.conflictDetected === true &&
+      Array.isArray(m.conflictKinds) &&
+      m.conflictKinds.includes("WRITE_WRITE_CONFLICT") &&
+      m.conflictKinds.includes("INSERT_CONFLICT") &&
+      m.conflictZeroMutationsOnTarget === true,
+    `${path}: conflict detection / zero-mutation assertion failed`,
+  );
+  assert(
+    m.rehearsalPassed === true &&
+      m.rehearsalAmcheckSupported === true &&
+      m.rehearsalAmcheckCorruptions === 0 &&
+      m.rehearsalAmcheckIndexesChecked >= 1,
+    `${path}: throwaway fork rehearsal + amcheck assertion failed`,
+  );
+  assert(
+    m.atomicXminCasApplied === true &&
+      m.xminCasGuardedOps === 26 &&
+      m.tablesCreated === 1 &&
+      m.columnsAdded === 1 &&
+      m.targetFinalRowCount === 205 &&
+      m.targetFinalBalanceSum === 204750 &&
+      m.concurrentMainWritesPreserved === 50 &&
+      m.agentNewTableRowsOnMain === 2,
+    `${path}: atomic xmin-CAS merge apply invariant failed`,
+  );
+  assert(
+    m.xminCasRaceAborted40001 === true && m.xminCasRacePreservedMainValue === true,
+    `${path}: xmin-CAS 40001 concurrent race abort check failed`,
+  );
+  assert(m.leakedRehearsalMachines === 0, `${path}: leakedRehearsalMachines=${m.leakedRehearsalMachines}`);
+  console.log(
+    `[OK]   ${path} (0 slots on main, frozen=true, conflicts=WRITE_WRITE+INSERT (0 mutations), rehearsal fork=${m.rehearsalForkMs}ms amcheck=0/${m.rehearsalAmcheckIndexesChecked}idx, xmin-CAS apply=${m.applyMs}ms (${m.xminCasGuardedOps} guarded), 40001 race abort=true, leaked=0, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
   );
   return raw;
 }
@@ -727,11 +780,12 @@ function verifyMirror(docsPath, sitePath, docsRaw) {
   console.log(`[OK]   mirror ${sitePath} === ${docsPath} (byte-for-byte)`);
 }
 
-// 1. Unified Public GitHub Actions Stock virtax 0.1.26 Run 52521926403 (ALL 3 JOBS GREEN @ 55b801a):
-//    1a. L1 KVM Full Proof & Bench (Exp A-K + Exp M v4) + Live Real-VM Exp O eBPF Hibernated TCP Keepalive Gate
+// 1. Unified Public GitHub Actions Stock virtax 0.1.26 Run 52564860254 (ALL 3 JOBS GREEN @ d153b56):
+//    1a. L1 KVM Full Proof & Bench (Exp A-K + Exp M v4) + Live Real-VM Exp O (RFC 7323 + AF_PACKET Replay) + Live Merge Exp P
 const benchCi = resolve("docs/bench-results-virtax-0.1.26-ci-l1.json");
 const proofCi = resolve("docs/proof-virtax-0.1.26-ci-l1.json");
 const ebpfHibCi = resolve("docs/proof-ebpf-hibernate-gate-0.1.26-ci.json");
+const liveMergeCi = resolve("docs/proof-live-merge-0.1.26-ci.json");
 const benchCiRaw = verifyBench(benchCi);
 const proofCiRaw = verifyProof(proofCi, {
   requireMultiWorker: false,
@@ -740,9 +794,11 @@ const proofCiRaw = verifyProof(proofCi, {
   requireV4Features: true,
 });
 const ebpfHibCiRaw = verifyEbpfHibernateGate(ebpfHibCi);
+const liveMergeCiRaw = verifyLiveMerge(liveMergeCi);
 verifyMirror(benchCi, resolve("site/bench-results-ci-l1.json"), benchCiRaw);
 verifyMirror(proofCi, resolve("site/proof-results-ci-l1.json"), proofCiRaw);
 verifyMirror(ebpfHibCi, resolve("site/proof-ebpf-hibernate-gate-ci.json"), ebpfHibCiRaw);
+verifyMirror(liveMergeCi, resolve("site/proof-live-merge-ci.json"), liveMergeCiRaw);
 
 //    1b. 50-Branch Warm CoW Density Proof on Stock virtax 0.1.26 (put_away=25GiB + keep=2GiB + overcommit=2.0, active put_away eviction!)
 const density50v26 = resolve("docs/proof-density50-virtax-0.1.26-ci-l1.json");

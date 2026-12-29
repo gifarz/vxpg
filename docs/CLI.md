@@ -8,9 +8,10 @@ Complete command and flag reference for `vxpg`. Run `node dist/cli.js help` (or 
 |---|---|
 | `vxpg doctor [--json]` | Verify `virtax` API connectivity, worker health, registered `vxpg-host` / `vxpg-guest` services, template Point, and `psql` |
 | `vxpg reconcile [--apply] [--json]` | Detect & clean orphan `vxpg` machines, disks, points, isolated eBPF networks, Secret Store entries, and interrupted SQLite WAL pending ops |
-| `vxpg init [--memory 512] [--cpus 1] [--force]` | Build and pin the warm PostgreSQL 17 template Point |
+| `vxpg init [--memory 512] [--cpus 1] [--logical] [--force]` | Build and pin the warm PostgreSQL 17 template Point (`--logical` enables `wal_level=logical` + `track_commit_timestamp=on` for `vxpg merge`) |
 | `vxpg create <name> [--idle 120] [--rotate-password] [--shared-network] [--allow-egress]` | Start a branch from the pinned template on an isolated `virtax` eBPF network (`egress: false` default) |
-| `vxpg branch <parent> <child> [--freeze] [--rotate-password] [--idle 120] [--shared-network] [--allow-egress]` | Two-phase `PrepareCapture` (optional `--freeze` using `vxpg_cow.so` in-memory scrub with `VACUUM FREEZE` fallback) + isolated CoW fork + optional Secret Store password rotation |
+| `vxpg branch <parent> <child> [--freeze] [--track-delta] [--rotate-password] [--idle 120] [--shared-network] [--allow-egress]` | Two-phase `PrepareCapture` (`--freeze` uses `vxpg_cow.so` scrub; `--track-delta` creates child-local `test_decoding` slot `vxpg_branch_delta` with `0` slots on parent) + isolated CoW fork |
+| `vxpg merge <source> --into <target> [--db postgres] [--verify "<SQL>"] [--dry-run] [--json]` | Conflict-checked (`xmin` + `HEAP_XMIN_FROZEN`), throwaway-fork-rehearsed (`pg_amcheck`), atomic `REPEATABLE READ` `xmin`-CAS branch merge back into a live parent branch |
 | `vxpg capture <name> [--freeze] [--note "..."]` | Capture a named checkpoint-coordinated Point (with optional CoW hint-bit scrub/freeze) |
 | `vxpg list` / `vxpg tree` | Show live branch phase and parent/child lineage DAG |
 | `vxpg status <name>` | Query `/vxpg.Guest/Status` directly via `virtax` Control API |
@@ -49,5 +50,5 @@ Complete command and flag reference for `vxpg`. Run `node dist/cli.js help` (or 
 | `vxpg cow-telemetry [name]` | Query authenticated worker host-admin `/cow-telemetry` (`/proc/meminfo`, `/proc/vmstat`, per-VMM `minflt`/RSS, `/dev/virtax-control` ABI v2 `HELD`/`REGIONS`/`HOLDS`, and stateful CO-RE eBPF TCX stats) |
 | `vxpg demo [--keep]` | Run the 7-stage narrated showcase end-to-end |
 | `vxpg bench [--runs 3] [--out bench-results.json]` | Run reproducible micro-benchmarks (`n=3`) |
-| `vxpg prove [...]` / `vxpg prove-density50` / `vxpg prove-hibernate-gate` | Run the full proof harness (`Exp A–M`), standalone 2-worker mid-write real `kill -9` + autonomous failover (`--only-exp-l --kill-vmm-cmd`), standalone 50-branch density (`vxpg prove-density50`), or live real-VM eBPF hibernated TCP keepalive + ringbuf wake gate (`vxpg prove-hibernate-gate`) |
-| `./try [--prove] [--keep]` / `npm run verify:evidence` | `./try` runs one-command Ubuntu KVM bootstrap + eBPF + tests + live demo; `npm run verify:evidence` verifies all 9 receipts and 8 byte-for-byte `docs/` ↔ `site/` mirrors offline |
+| `vxpg prove [...]` / `vxpg prove-density50` / `vxpg prove-hibernate-gate` / `vxpg prove-merge` | Run the full proof harness (`Exp A–M`), 2-worker mid-write real `kill -9` failover (`--only-exp-l --kill-vmm-cmd`), 50-branch density (`prove-density50`), live-VM RFC 7323 + `AF_PACKET` keepalive gate (`prove-hibernate-gate`), or live `xmin`-CAS merge proof (`prove-merge`) |
+| `./try [--prove] [--keep]` / `npm run verify:evidence` | `./try` runs one-command Ubuntu KVM bootstrap + eBPF + tests + live demo; `npm run verify:evidence` verifies all 10 receipts and 9 byte-for-byte `docs/` ↔ `site/` mirrors offline |

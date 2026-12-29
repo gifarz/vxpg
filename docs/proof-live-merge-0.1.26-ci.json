@@ -1,0 +1,42 @@
+{
+  "timestamp": "2026-12-29T16:44:20.105Z",
+  "commit": "d153b564368b8316c503c5a59338a19ff5d5849f",
+  "serviceImagesTag": "d153b564368b8316c503c5a59338a19ff5d5849f",
+  "environment": "GitHub Actions ubuntu-26.04 L1 KVM (7.0.0-1024-azure, 4 vCPU, 15 GiB RAM)",
+  "clusterBuild": "8879778c328afbbf",
+  "clusterRules": 14,
+  "liveBranchMerge": {
+    "allPassed": true,
+    "mainSlotsBefore": 0,
+    "mainSlotsAfter": 0,
+    "frozenRowsVerifiedPreFork": true,
+    "conflictDetected": true,
+    "conflictKinds": [
+      "WRITE_WRITE_CONFLICT",
+      "INSERT_CONFLICT"
+    ],
+    "conflictZeroMutationsOnTarget": true,
+    "rehearsalPassed": true,
+    "rehearsalForkMs": 1012,
+    "rehearsalApplyMs": 140,
+    "rehearsalAmcheckSupported": true,
+    "rehearsalAmcheckCorruptions": 0,
+    "rehearsalAmcheckIndexesChecked": 2,
+    "atomicXminCasApplied": true,
+    "xminCasGuardedOps": 26,
+    "tablesCreated": 1,
+    "columnsAdded": 1,
+    "coalescedInserts": 7,
+    "coalescedUpdates": 25,
+    "coalescedDeletes": 1,
+    "targetFinalRowCount": 205,
+    "targetFinalBalanceSum": 204750,
+    "concurrentMainWritesPreserved": 50,
+    "agentNewTableRowsOnMain": 2,
+    "xminCasRaceAborted40001": true,
+    "xminCasRacePreservedMainValue": true,
+    "leakedRehearsalMachines": 0,
+    "applyMs": 382,
+    "totalDurationMs": 11740
+  }
+}
