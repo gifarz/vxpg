@@ -48,7 +48,10 @@ function verifyBench(path) {
   return raw;
 }
 
-function verifyProof(path, { requireMultiWorker = true, requireV2Features = false, requireV3Features = false } = {}) {
+function verifyProof(
+  path,
+  { requireMultiWorker = true, requireV2Features = false, requireV3Features = false, requireV4Features = false } = {},
+) {
   assert(existsSync(path), `${path}: required proof artifact is missing`);
   if (!existsSync(path)) return "";
   const raw = readFileSync(path, "utf8");
@@ -516,6 +519,37 @@ function verifyProof(path, { requireMultiWorker = true, requireV2Features = fals
             cmp.kernelLayersBefore > cmp.kernelLayersAfter,
           `${path}: Exp M v3 live VM-to-VM binary pg_basebackup compaction (58->1->65) assertion failed`,
         );
+
+        if (requireV4Features) {
+          assert(
+            p.relallvisibleUpdates > 0 &&
+              p.relallvisibleWithoutAnalyze > 0 &&
+              p.indexOnlyScanWithoutAnalyze === true &&
+              p.indexOnlyScanHeapFetches === 0,
+            `${path}: Exp M v4 zero-ANALYZE relallvisible Index Only Scan assertion failed`,
+          );
+          assert(
+            m.prngEpochCheck.mmapEpochActive === true &&
+              m.prngEpochCheck.atforkAuthReseeds > 0 &&
+              m.prngEpochCheck.clientAuthReseeds > 0 &&
+              m.prngEpochCheck.scramNoncesTested >= 10 &&
+              m.prngEpochCheck.scramNonceCollisions === 0,
+            `${path}: Exp M v4 auth-time mmap/atfork CSPRNG + cross-fork SCRAM nonce assertion failed`,
+          );
+          assert(
+            m.ebpfTap.netlinkActive === true &&
+              m.ebpfTap.netlinkAttachments >= 10 &&
+              m.ebpfTap.ipv6AntiSpoofEnabled === true,
+            `${path}: Exp M v4 Netlink 0ms attach + IPv6 anti-spoof assertion failed`,
+          );
+          assert(
+            cmp.customGucWorkMemPreserved === true &&
+              cmp.forkOffloadVerified === true &&
+              typeof cmp.forkOffloadMs === "number" &&
+              cmp.forkOffloadMs > 0,
+            `${path}: Exp M v4 user GUC preservation + /*+ vxpg_fork */ offload assertion failed`,
+          );
+        }
       }
     }
   }
@@ -531,7 +565,24 @@ function verifyProof(path, { requireMultiWorker = true, requireV2Features = fals
   return raw;
 }
 
-function verifyDensity50(path, { minDedup = 7, requireZeroPutAway = false } = {}) {
+function verifyEbpfHibernateGate(path) {
+  assert(existsSync(path), `${path}: required eBPF hibernate gate artifact is missing`);
+  if (!existsSync(path)) return "";
+  const raw = readFileSync(path, "utf8");
+  const d = JSON.parse(raw);
+  assert(d.allPassed === true, `${path}: allPassed must be true`);
+  assert(d.kernelKeepalivesAnswered >= 3, `${path}: expected >= 3 kernel keepalives answered, got ${d.kernelKeepalivesAnswered}`);
+  assert(d.tcpKeepaliveThresholdSurvived === true, `${path}: expected tcpKeepaliveThresholdSurvived === true`);
+  assert(d.wakeEventsTotal >= 1, `${path}: expected wakeEventsTotal >= 1`);
+  assert(typeof d.ringbufWakeDetectMs === "number" && d.ringbufWakeDetectMs < 50, `${path}: unexpected ringbufWakeDetectMs ${d.ringbufWakeDetectMs}`);
+  assert(d.queryDeliveredOnRetransmitAfterWake === true, `${path}: expected queryDeliveredOnRetransmitAfterWake === true`);
+  console.log(
+    `[OK]   ${path} (kernelKeepalivesAnswered=${d.kernelKeepalivesAnswered}, wakeEvents=${d.wakeEventsTotal}, ringbufWakeDetectMs=${d.ringbufWakeDetectMs}ms, queryDeliveredAfterWake=true, sha256=${sha256(raw)})`,
+  );
+  return raw;
+}
+
+function verifyDensity50(path, { minDedup = 7, requireZeroPutAway = false, requireActivePutAway = false } = {}) {
   assert(existsSync(path), `${path}: required 50-branch density artifact is missing`);
   if (!existsSync(path)) return "";
   const raw = readFileSync(path, "utf8");
@@ -548,6 +599,9 @@ function verifyDensity50(path, { minDedup = 7, requireZeroPutAway = false } = {}
   );
   if (requireZeroPutAway) {
     assert(vc.heldPutAwayMiB === 0, `${path}: expected heldPutAwayMiB === 0, got ${vc.heldPutAwayMiB}`);
+  }
+  if (requireActivePutAway) {
+    assert(typeof vc.heldPutAwayMiB === "number" && vc.heldPutAwayMiB > 0, `${path}: expected active put_away (heldPutAwayMiB > 0), got ${vc.heldPutAwayMiB}`);
   }
   const expPerBranch = round(vc.heldInMemoryMiB / d.branchCount, 2);
   const expSavedPct = round((1 - vc.heldInMemoryMiB / d.totalVirtualMemoryMiB) * 100, 1);
@@ -572,6 +626,7 @@ function verifyExpLStress(
     rpoMode = "sync-wal-disk-rpo0",
     requireAutoRearm = false,
     requirePolicyPersisted = false,
+    requireOsSigkillAutonomous = false,
   } = {},
 ) {
   assert(existsSync(path), `${path}: required 2-worker Exp L stress artifact is missing`);
@@ -616,6 +671,12 @@ function verifyExpLStress(
       if (requireAutoRearm && i < l.failoverRuns.length - 1) {
         assert(r.rearmed === true && typeof r.rearmMs === "number" && r.rearmMs > 0, `${path} fo ${r.run}: expected auto-rearm`);
       }
+      if (requireOsSigkillAutonomous) {
+        assert(
+          r.killMethod === "os-sigkill-virtax-vmm" && typeof r.killedVmmPid === "number" && r.killedVmmPid > 0 && r.autonomousFailover === true,
+          `${path} fo ${r.run}: expected real os-sigkill-virtax-vmm + autonomousFailover`,
+        );
+      }
       assert(r.postPointAckedCommits >= 12 && r.postPointLostCommits === 0, `${path} fo ${r.run}: post-Point RPO=0 check failed`);
       ackedSum += r.postPointAckedCommits;
       lostSum += r.postPointLostCommits;
@@ -650,22 +711,30 @@ function verifyMirror(docsPath, sitePath, docsRaw) {
   console.log(`[OK]   mirror ${sitePath} === ${docsPath} (byte-for-byte)`);
 }
 
-// 1. Unified Public GitHub Actions Stock VirtaX 0.1.25 Run 52411467825 (ALL 3 JOBS GREEN @ ef7bda7):
-//    1a. L1 KVM Full Proof & Bench (Exp A-K + Exp M v3)
-const benchCi = resolve("docs/bench-results-virtax-0.1.25-ci-l1.json");
-const proofCi = resolve("docs/proof-virtax-0.1.25-ci-l1.json");
+// 1. Unified Public GitHub Actions Stock virtax 0.1.26 Run 52475539662 (ALL 3 JOBS GREEN @ cbae369):
+//    1a. L1 KVM Full Proof & Bench (Exp A-K + Exp M v4) + Exp O eBPF Hibernated TCP Keepalive Gate
+const benchCi = resolve("docs/bench-results-virtax-0.1.26-ci-l1.json");
+const proofCi = resolve("docs/proof-virtax-0.1.26-ci-l1.json");
+const ebpfHibCi = resolve("docs/proof-ebpf-hibernate-gate-0.1.26-ci.json");
 const benchCiRaw = verifyBench(benchCi);
-const proofCiRaw = verifyProof(proofCi, { requireMultiWorker: false, requireV2Features: true, requireV3Features: true });
+const proofCiRaw = verifyProof(proofCi, {
+  requireMultiWorker: false,
+  requireV2Features: true,
+  requireV3Features: true,
+  requireV4Features: true,
+});
+const ebpfHibCiRaw = verifyEbpfHibernateGate(ebpfHibCi);
 verifyMirror(benchCi, resolve("site/bench-results-ci-l1.json"), benchCiRaw);
 verifyMirror(proofCi, resolve("site/proof-results-ci-l1.json"), proofCiRaw);
+verifyMirror(ebpfHibCi, resolve("site/proof-ebpf-hibernate-gate-ci.json"), ebpfHibCiRaw);
 
-//    1b. 50-Branch Warm CoW Density Proof on Stock VirtaX 0.1.25 (put_away + overcommit=2.0, 0 MiB spilled!)
-const density50v25 = resolve("docs/proof-density50-virtax-0.1.25-ci-l1.json");
-const density50v25Raw = verifyDensity50(density50v25, { minDedup: 7, requireZeroPutAway: true });
-verifyMirror(density50v25, resolve("site/proof-density50-ci-l1.json"), density50v25Raw);
+//    1b. 50-Branch Warm CoW Density Proof on Stock virtax 0.1.26 (put_away=25GiB + keep=2GiB + overcommit=2.0, active put_away eviction!)
+const density50v26 = resolve("docs/proof-density50-virtax-0.1.26-ci-l1.json");
+const density50v26Raw = verifyDensity50(density50v26, { minDedup: 10, requireActivePutAway: true });
+verifyMirror(density50v26, resolve("site/proof-density50-ci-l1.json"), density50v26Raw);
 
-//    1c. 2-Worker NVMe-oF TCP Hot-Standby RPO=0 + Auto-Rearm Proof on Stock VirtaX 0.1.25 (5x move + 3x hot-standby failover)
-const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.25.json");
+//    1c. 2-Worker NVMe-oF TCP Real OS kill -9 virtax-vmm + Autonomous Hot-Standby RPO=0 + Auto-Rearm Proof on Stock virtax 0.1.26
+const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.26.json");
 const proofExpLCiRaw = verifyExpLStress(proofExpLCi, {
   minClients: 4,
   minMoves: 5,
@@ -674,6 +743,7 @@ const proofExpLCiRaw = verifyExpLStress(proofExpLCi, {
   rpoMode: "hot-standby-sync-rpo0",
   requireAutoRearm: true,
   requirePolicyPersisted: true,
+  requireOsSigkillAutonomous: true,
 });
 verifyMirror(proofExpLCi, resolve("site/proof-exp-l-2worker-ci.json"), proofExpLCiRaw);
 

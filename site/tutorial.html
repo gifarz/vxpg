@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Tutorial · vxpg</title>
-  <meta name="description" content="Step by step interactive tutorial to install vxpg native services on stock Virtax 0.1.25, fork CoW scrubbed PostgreSQL 17 branches with stateful eBPF isolation, roll back safely, compact via binary pg_basebackup, and test TLS Wake on Connect." />
+  <meta name="description" content="Step by step interactive tutorial to install vxpg native services on stock virtax 0.1.26, fork CoW scrubbed PostgreSQL 17 branches with Netlink stateful eBPF isolation, roll back safely, compact via binary pg_basebackup, and test autonomous failover and TLS Wake-on-Connect." />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -50,7 +50,7 @@
     <header class="page-top">
       <span class="badge badge-accent caption-3">Interactive walkthrough</span>
       <h1 class="heading-2">Step by step tutorial</h1>
-      <p class="body-3 section-sub" style="max-width:680px">Go from a fresh stock Virtax 0.1.25 cluster to zero TOCTOU CoW scrubbed PostgreSQL 17 forks on isolated stateful eBPF networks, reversible rollbacks, binary <code class="ic">pg_basebackup</code> compaction, and zero disconnect TLS Wake on Connect.</p>
+      <p class="body-3 section-sub" style="max-width:680px">Go from a fresh stock <code class="ic">virtax 0.1.26</code> cluster to zero-ANALYZE CoW-scrubbed PostgreSQL 17 forks on isolated stateful eBPF networks, reversible rollbacks, binary <code class="ic">pg_basebackup</code> compaction, and autonomous RPO 0 failover.</p>
     </header>
 
     <div class="docs-layout">
@@ -112,12 +112,12 @@ worker-0   worker   x86-64        10.255.255.249  alive</pre>
             <pre id="c2a">[[cluster.host_services]]
 name = "vxpg-host"
 at = "169.254.169.254"
-image = "ghcr.io/gifarz/vxpg/host:ef7bda7fea6d709fc31e60c548307bd01331a768"
+image = "ghcr.io/gifarz/vxpg/host:cbae369caf5ebf4a4a988b4631990767ca9378ff"
 config = { service = "vxpg-host", version = "0.8.0", adminListen = "127.0.0.1:9465" }
 
 [[cluster.guest_services]]
 name = "vxpg-guest"
-image = "ghcr.io/gifarz/vxpg/guest:ef7bda7fea6d709fc31e60c548307bd01331a768"
+image = "ghcr.io/gifarz/vxpg/guest:cbae369caf5ebf4a4a988b4631990767ca9378ff"
 command = ["/vxpg-guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]</pre>
           </div>
@@ -130,9 +130,9 @@ vx guest-service list</pre>
           <details class="output-toggle">
             <summary class="caption-1"><span>Expected output</span><span class="toggle-plus" aria-hidden="true">+</span></summary>
             <pre>NAME       ADDRESS          IMAGE
-vxpg-host  169.254.169.254  ghcr.io/gifarz/vxpg/host:ef7bda7fea6d709fc31e60c548307bd01331a768
+vxpg-host  169.254.169.254  ghcr.io/gifarz/vxpg/host:cbae369caf5ebf4a4a988b4631990767ca9378ff
 NAME        IMAGE                                                              HOOKS
-vxpg-guest  ghcr.io/gifarz/vxpg/guest:ef7bda7fea6d709fc31e60c548307bd01331a768  before-capture, after-start-from-point, after-wake</pre>
+vxpg-guest  ghcr.io/gifarz/vxpg/guest:cbae369caf5ebf4a4a988b4631990767ca9378ff  before-capture, after-start-from-point, after-wake</pre>
           </details>
         </section>
 
@@ -163,7 +163,7 @@ node dist/cli.js doctor   # or run ./try on an Ubuntu KVM host</pre>
             </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s4" aria-pressed="false">Mark complete</button>
           </div>
-          <p class="body-3" style="color:var(--ink-3)">This pulls <code class="ic">postgres:17-alpine</code> once, boots a seed microVM with <code class="ic">vxpg-guest</code> attached, creates the <code class="ic">_vxpg_lineage</code> table, captures a Point, and pins it on workers. Each branch starts on its own isolated VirtaX eBPF network (<code class="ic">egress: false</code>).</p>
+          <p class="body-3" style="color:var(--ink-3)">This pulls <code class="ic">postgres:17-alpine</code> once, boots a seed microVM with <code class="ic">vxpg-guest</code> attached, creates the <code class="ic">_vxpg_lineage</code> table, captures a Point, and pins it on workers. Each branch starts on its own isolated <code class="ic">virtax</code> eBPF network (<code class="ic">egress: false</code>).</p>
           <div class="code-box">
             <div class="code-head caption-4"><span>shell</span><button class="copy-btn caption-5" type="button" data-copy-target="c4">Copy</button></div>
             <pre id="c4">node dist/cli.js init --memory 512 --cpus 1
@@ -225,7 +225,7 @@ public.users                          3          -  only-a</pre>
             </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s7" aria-pressed="false">Mark complete</button>
           </div>
-          <p class="body-3" style="color:var(--ink-3)">Hibernate <code class="ic">main</code> to release worker RAM, reconnect over TLS to wake transparently (even keeping named <code class="ic">Parse</code>/<code class="ic">Bind</code> statements alive), inspect live host CoW telemetry, or deploy the vxpg control plane itself inside VirtaX.</p>
+          <p class="body-3" style="color:var(--ink-3)">Hibernate <code class="ic">main</code> to release worker RAM, reconnect over TLS to wake transparently (even keeping named <code class="ic">Parse</code>/<code class="ic">Bind</code> statements alive), inspect live host CoW telemetry, or deploy the vxpg control plane itself inside <code class="ic">virtax</code>.</p>
           <div class="code-box">
             <div class="code-head caption-4"><span>shell</span><button class="copy-btn caption-5" type="button" data-copy-target="c7">Copy</button></div>
             <pre id="c7">node dist/cli.js hibernate main
@@ -238,8 +238,8 @@ node dist/cli.js tree
 # Compact deep CoW lineage back to depth 1 via binary pg_basebackup without dropping TLS clients
 node dist/cli.js compact main
 
-# Optional: deploy vxpg control plane natively inside VirtaX with detached WAL Disk &amp; Secret Store
-node dist/cli.js deploy --image ghcr.io/gifarz/vxpg/controlplane:ef7bda7fea6d709fc31e60c548307bd01331a768 --wakes</pre>
+# Optional: deploy vxpg control plane natively inside virtax with detached WAL Disk &amp; Secret Store
+node dist/cli.js deploy --image ghcr.io/gifarz/vxpg/controlplane:cbae369caf5ebf4a4a988b4631990767ca9378ff --wakes</pre>
           </div>
         </section>
       </div>

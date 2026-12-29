@@ -1,0 +1,45 @@
+{
+  "timestamp": "2026-12-29T07:52:28.736Z",
+  "commit": "cbae369caf5ebf4a4a988b4631990767ca9378ff",
+  "serviceImagesTag": "cbae369caf5ebf4a4a988b4631990767ca9378ff",
+  "serviceImages": {
+    "guest": "ghcr.io/gifarz/vxpg/guest:cbae369caf5ebf4a4a988b4631990767ca9378ff",
+    "host": "ghcr.io/gifarz/vxpg/host:cbae369caf5ebf4a4a988b4631990767ca9378ff"
+  },
+  "environment": "GitHub Actions ubuntu-26.04 L1 KVM (7.0.0-1024-azure, 4 vCPU, 15 GiB RAM)",
+  "clusterBuild": "8879778c328afbbf",
+  "clusterRules": 14,
+  "highDensityBranches": {
+    "branchCount": 50,
+    "guestMemoryMiB": 512,
+    "totalVirtualMemoryMiB": 25600,
+    "rows": 200000,
+    "tableSizeMiB": 115.97,
+    "sharedBuffers": "128MB",
+    "bootAllMs": 20962,
+    "scanAllMs": 100302,
+    "verifiedBranches": 50,
+    "hostMemBeforeMiB": 2431.89,
+    "hostMemAfterBootMiB": 4894.71,
+    "hostMemAfterScanMiB": 5106.34,
+    "hostDeltaBootMiB": 2462.82,
+    "hostDeltaScanMiB": 2674.45,
+    "perBranchPhysicalMiB": 40.33,
+    "ramSavingsPctVsVirtual": 92.1,
+    "virtaxControlAfterScan": {
+      "available": true,
+      "device": "/dev/virtax-control",
+      "abiVersion": 2,
+      "mostLayers": 64,
+      "heldInMemoryMiB": 2016.54,
+      "heldPutAwayMiB": 1957.37,
+      "heldLayers": 51,
+      "heldRegions": 50,
+      "regionCount": 50,
+      "totalVirtualMiB": 25600,
+      "totalOwnHeldMiB": 1842.04,
+      "dedupRatio": 12.7
+    },
+    "allPassed": true
+  }
+}
