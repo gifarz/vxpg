@@ -247,13 +247,13 @@ jobs:
           sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
           make -C services/ebpf all
 
-      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.26 put_away + keep=1GiB + overcommit=2.0)
+      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.26 put_away + keep=2GiB + overcommit=2.0)
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
           VXPG_ENABLE_PUT_AWAY: "1"
           VXPG_OVERCOMMIT: "2.0"
           VXPG_PUT_AWAY_SIZE: "25GiB"
-          VXPG_PUT_AWAY_KEEP: "1GiB"
+          VXPG_PUT_AWAY_KEEP: "2GiB"
         run: |
           chmod +x scripts/ci-bootstrap-virtax.sh
           ./scripts/ci-bootstrap-virtax.sh "$IMAGE_TAG" "$HOME/virtax-ci"

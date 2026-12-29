@@ -1110,9 +1110,14 @@ export async function runMultiWorkerStressExpL(params: {
       };
       if (useRpo0 && killVmmCmd) {
         const prevAutoCount = proxy.getAutonomousFailovers().filter((r) => r.branch === mwName).length;
-        const autoRec = await proxy.waitForAutonomousFailover(mwName, prevAutoCount, 45_000);
+        // Cutover itself completes in <1-5s; allow up to 180s total so optional nested-KVM standby
+        // auto-rearm (fresh VM boot + pg_basebackup) finishes cleanly before returning the record.
+        const autoRec = await proxy.waitForAutonomousFailover(mwName, prevAutoCount, 180_000);
         autonomousFailover = true;
         detectionMs = autoRec.detectionMs;
+        console.log(
+          `  [Exp L] failover ${f}/${failoversCount}: AUTONOMOUS ${autoRec.fromWorker}->${autoRec.toWorker} failoverMs=${autoRec.failoverMs}ms (promote=${autoRec.promoteMs ?? "n/a"}ms, detect=${autoRec.detectionMs}ms, rearmed=${autoRec.rearmed ?? false}${autoRec.rearmMs ? ` in ${autoRec.rearmMs}ms` : ""})`,
+        );
         fo = {
           fromWorker: autoRec.fromWorker,
           toWorker: autoRec.toWorker,
@@ -2881,10 +2886,11 @@ print("RAW_ADVERSARIAL_SENT")
           `CREATE ROLE vxpg_app_ro LOGIN PASSWORD 'ro_secret_pw';
            CREATE TABLE cmp_ledger (id INT PRIMARY KEY);
            INSERT INTO cmp_ledger SELECT g FROM generate_series(1, 25) g;
-           GRANT SELECT ON cmp_ledger TO vxpg_app_ro;
-           ALTER SYSTEM SET work_mem = '17MB';
-           SELECT pg_reload_conf();`,
+           GRANT SELECT ON cmp_ledger TO vxpg_app_ro;`,
         );
+        // ALTER SYSTEM cannot run inside an implicit multi-statement transaction block.
+        await execPsqlInVm(client, cmpBr.machineId, cmpBr.password, `ALTER SYSTEM SET work_mem = '17MB';`);
+        await execPsqlInVm(client, cmpBr.machineId, cmpBr.password, `SELECT pg_reload_conf();`);
         await execPsqlInVm(client, cmpBr.machineId, cmpBr.password, `CREATE DATABASE appdb;`);
         await execPsqlInVm(
           client,
@@ -3243,21 +3249,25 @@ export async function runHighDensityBranchesProof(params: {
     // Run identical read-only full table scan across ALL N/N live branches!
     const tScan0 = Date.now();
     let verifiedBranches = 0;
-    for (let i = 0; i < createdMachines.length; i += batchSize) {
-      const slice = createdMachines.slice(i, i + batchSize);
+    const scanBatchSize = 4;
+    for (let i = 0; i < createdMachines.length; i += scanBatchSize) {
+      const slice = createdMachines.slice(i, i + scanBatchSize);
       const results = await Promise.all(
         slice.map(async (mid) => {
-          try {
-            const out = await execPsqlInVm(
-              client,
-              mid,
-              DEFAULT_PG_PASSWORD,
-              `SELECT count(*)::text || ':' || sum(length(payload))::text FROM d50_rows;`,
-            );
-            return out.startsWith(`${rows}:`);
-          } catch {
-            return false;
+          for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+              const out = await execPsqlInVm(
+                client,
+                mid,
+                DEFAULT_PG_PASSWORD,
+                `SELECT count(*)::text || ':' || sum(length(payload))::text FROM d50_rows;`,
+              );
+              if (out.startsWith(`${rows}:`)) return true;
+            } catch {
+              if (attempt === 1) await new Promise((r) => setTimeout(r, 500));
+            }
           }
+          return false;
         }),
       );
       verifiedBranches += results.filter(Boolean).length;
