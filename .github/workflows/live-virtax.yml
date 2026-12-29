@@ -167,6 +167,7 @@ jobs:
             .cowExtensionAndPrng.pressureAndMultiDb.opensslReseeds > 0 and
             .cowExtensionAndPrng.prngEpochCheck.mmapEpochActive == true and
             .cowExtensionAndPrng.prngEpochCheck.atforkAuthReseeds > 0 and
+            .cowExtensionAndPrng.prngEpochCheck.scramNoncesTested >= 10 and
             .cowExtensionAndPrng.prngEpochCheck.scramNonceCollisions == 0 and
             .cowExtensionAndPrng.virtaxControl.available == true and
             .cowExtensionAndPrng.ebpfActivePolicy.allPassed == true and
@@ -218,10 +219,10 @@ jobs:
           if-no-files-found: ignore
 
   live-density50:
-    name: "Live 50-Branch Warm CoW Density Proof (25.6 GiB Virtual on 16 GiB L1 KVM · 0.1.25 put_away)"
+    name: "Live 50-Branch Warm CoW Density Proof (25.6 GiB Virtual on 16 GiB L1 KVM · 0.1.26 put_away)"
     if: (github.event_name == 'workflow_dispatch' && inputs.run_density50 == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -246,13 +247,13 @@ jobs:
           sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
           make -C services/ebpf all
 
-      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.26 put_away + keep=2GiB + overcommit=2.0)
+      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.26 put_away + keep=1GiB + overcommit=2.0)
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
           VXPG_ENABLE_PUT_AWAY: "1"
           VXPG_OVERCOMMIT: "2.0"
           VXPG_PUT_AWAY_SIZE: "25GiB"
-          VXPG_PUT_AWAY_KEEP: "2GiB"
+          VXPG_PUT_AWAY_KEEP: "1GiB"
         run: |
           chmod +x scripts/ci-bootstrap-virtax.sh
           ./scripts/ci-bootstrap-virtax.sh "$IMAGE_TAG" "$HOME/virtax-ci"

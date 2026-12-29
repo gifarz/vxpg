@@ -1053,10 +1053,18 @@ export async function runMultiWorkerStressExpL(params: {
           const resolvedKill = killVmmCmd
             .replaceAll("{worker}", curWorker)
             .replaceAll("{machineId}", curBr.machineId);
-          const { stdout: killOut } = await execFileAsync("bash", ["-c", resolvedKill], { timeout: 20_000 });
+          const { stdout: killOut, stderr: killErr } = await execFileAsync("bash", ["-c", resolvedKill], { timeout: 20_000 });
           const pidMatch = killOut.match(/KILLED_PID=(\d+)/);
-          if (pidMatch) killedVmmPid = Number(pidMatch[1]);
+          if (!pidMatch) {
+            throw new Error(
+              `kill-vmm-cmd did not report KILLED_PID=... (stdout="${killOut.trim()}", stderr="${killErr.trim()}")`,
+            );
+          }
+          killedVmmPid = Number(pidMatch[1]);
           killMethod = "os-sigkill-virtax-vmm";
+          console.log(
+            `  [Exp L] failover ${f}/${failoversCount}: sent OS SIGKILL to virtax-vmm pid=${killedVmmPid} on ${curWorker} (${curBr.machineId}), awaiting autonomous proxy failover...`,
+          );
         } else {
           await client.machine.stop(curBr.machineId as MachineId, { force: true, wait: true }).catch(() => undefined);
         }
@@ -2493,49 +2501,101 @@ export async function runProofV7Extensions(params: {
           clientAuthReseeds?: number;
         };
 
-        // Probe raw SCRAM-SHA-256 server nonces directly from PG v3 AuthenticationSASLContinue
-        // frames across sibling forks (verifying zero auth-time nonce collision across forks!).
-        const captureScramServerNonce = async (machineId: string): Promise<string | null> => {
+        // Probe real SCRAM-SHA-256 server nonces directly from PostgreSQL AuthenticationSASLContinue
+        // frames across sibling forks over their non-loopback eth0 IPs (which always match
+        // `host all all all scram-sha-256` in pg_hba.conf), proving zero auth-time nonce collision
+        // across CoW forks AND exercising vxpg_atfork_child + ClientAuthentication_hook on both forks!
+        const ipARaw = await client.machine.exec(
+          forkA.id,
+          ["sh", "-c", "ip -4 addr show dev eth0 | awk '/inet /{sub(/\\/.*/,\"\",$2); print $2; exit}'"],
+          { timeout: 8 },
+        );
+        const forkAIp = new TextDecoder().decode(ipARaw.output).trim();
+        const ipBRaw = await client.machine.exec(
+          forkB.id,
+          ["sh", "-c", "ip -4 addr show dev eth0 | awk '/inet /{sub(/\\/.*/,\"\",$2); print $2; exit}'"],
+          { timeout: 8 },
+        );
+        const forkBIp = new TextDecoder().decode(ipBRaw.output).trim();
+
+        const captureScramNoncesRemote = async (
+          fromMachineId: string,
+          targetIp: string,
+          count: number,
+        ): Promise<string[]> => {
+          if (!targetIp) return [];
+          const py = `
+import socket, struct, re, sys
+host = sys.argv[1]
+n = int(sys.argv[2])
+def recv_exact(s, k):
+    b = bytearray()
+    while len(b) < k:
+        c = s.recv(k - len(b))
+        if not c: return None
+        b.extend(c)
+    return bytes(b)
+for i in range(n):
+    s = socket.create_connection((host, 5432), timeout=3.0)
+    s.settimeout(3.0)
+    body = b"user\\x00postgres\\x00database\\x00postgres\\x00\\x00"
+    s.sendall(struct.pack("!II", 8 + len(body), 196608) + body)
+    while True:
+        hdr = recv_exact(s, 5)
+        if not hdr: break
+        t = chr(hdr[0])
+        ln = struct.unpack("!I", hdr[1:5])[0]
+        pay = recv_exact(s, ln - 4) if ln > 4 else b""
+        if t in ("E", "Z"): break
+        if t == "R" and len(pay) >= 4:
+            at = struct.unpack("!I", pay[:4])[0]
+            if at == 0: break
+            if at == 10:
+                cfirst = f"n,,n=postgres,r=vxpgprobe{i:02d}abcdef".encode()
+                sasl = b"SCRAM-SHA-256\\x00" + struct.pack("!I", len(cfirst)) + cfirst
+                s.sendall(b"p" + struct.pack("!I", 4 + len(sasl)) + sasl)
+            elif at == 11:
+                sf = pay[4:].decode("utf-8", "ignore")
+                m = re.search(r"(?:^|,)r=([^,]+)", sf)
+                print(m.group(1) if m else sf)
+                break
+    s.close()
+`;
           try {
-            const tun = await client.machine.tunnel(machineId as MachineId, 5432);
-            try {
-              const scram = createScramClientSession(DEFAULT_PG_PASSWORD);
-              await tun.write(encodeStartupMessage({ user: "postgres", database: "postgres" }));
-              let buf: Buffer = Buffer.alloc(0);
-              for await (const chunk of tun.output) {
-                buf = Buffer.concat([buf, Buffer.from(chunk)]);
-                const { frames, rest } = extractPgMessages(buf);
-                buf = rest;
-                for (const f of frames) {
-                  if (f.type === "R" && f.payload.length >= 4) {
-                    const authType = f.payload.readInt32BE(0);
-                    if (authType === 10) {
-                      await tun.write(encodeSASLInitialResponse("SCRAM-SHA-256", scram.clientFirstMsg()));
-                    } else if (authType === 11) {
-                      const serverFirst = f.payload.subarray(4).toString("utf8");
-                      const m = /(?:^|,)r=([^,]+)/.exec(serverFirst);
-                      return m ? m[1]! : serverFirst;
-                    }
-                  }
-                }
-              }
-            } finally {
-              await tun.close().catch(() => undefined);
-            }
+            const res = await client.machine.exec(fromMachineId as MachineId, ["python3", "-c", py, targetIp, String(count)], {
+              timeout: 15,
+            });
+            return new TextDecoder()
+              .decode(res.output)
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean);
           } catch {
-            // optional
+            return [];
           }
-          return null;
         };
-        const scramNoncesA: string[] = [];
-        const scramNoncesB: string[] = [];
-        for (let sn = 0; sn < 5; sn++) {
-          const [na, nb] = await Promise.all([captureScramServerNonce(forkA.id), captureScramServerNonce(forkB.id)]);
-          if (na) scramNoncesA.push(na);
-          if (nb) scramNoncesB.push(nb);
-        }
+
+        const [scramNoncesA, scramNoncesB] = await Promise.all([
+          captureScramNoncesRemote(forkB.id, forkAIp, 5),
+          captureScramNoncesRemote(forkA.id, forkBIp, 5),
+        ]);
         const allScramNonces = [...scramNoncesA, ...scramNoncesB];
         const scramNonceCollisions = allScramNonces.length - new Set(allScramNonces).size;
+
+        // Re-read vxpg_cow_stats AFTER the cross-fork SCRAM handshakes so atforkAuthReseeds and
+        // clientAuthReseeds reflect every post-fork backend spawned on forkA and forkB.
+        const cowAFinal = JSON.parse(await execPsqlInVm(client, forkA.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_cow_stats()::text;`)) as typeof cowA;
+        const cowBFinal = JSON.parse(await execPsqlInVm(client, forkB.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_cow_stats()::text;`)) as typeof cowB;
+        cowA.forkEpoch = cowAFinal.forkEpoch ?? cowA.forkEpoch;
+        cowA.backendsReseeded = cowAFinal.backendsReseeded ?? cowA.backendsReseeded;
+        cowA.mmapEpochActive = cowAFinal.mmapEpochActive ?? cowA.mmapEpochActive;
+        cowA.atforkAuthReseeds = cowAFinal.atforkAuthReseeds ?? cowA.atforkAuthReseeds;
+        cowA.clientAuthReseeds = cowAFinal.clientAuthReseeds ?? cowA.clientAuthReseeds;
+        cowB.forkEpoch = cowBFinal.forkEpoch ?? cowB.forkEpoch;
+        cowB.backendsReseeded = cowBFinal.backendsReseeded ?? cowB.backendsReseeded;
+        cowB.mmapEpochActive = cowBFinal.mmapEpochActive ?? cowB.mmapEpochActive;
+        cowB.atforkAuthReseeds = cowBFinal.atforkAuthReseeds ?? cowB.atforkAuthReseeds;
+        cowB.clientAuthReseeds = cowBFinal.clientAuthReseeds ?? cowB.clientAuthReseeds;
 
         // 5b) Adversarial Guest-Metadata Isolation + Stateful Default-Deny eBPF TCX Firewall Proof!
         // First ensure BOTH forkA and forkB have hit vxpg-host /identity so Hosted/WhoIs registers both guest IPs
@@ -3215,7 +3275,7 @@ export async function runHighDensityBranchesProof(params: {
 
     const allPassed = verifiedBranches === count && ramSavingsPctVsVirtual >= 70;
     console.log(
-      `  -> Density-${count}: ${verifiedBranches}/${count} verified | boot=${bootAllMs}ms scan=${scanAllMs}ms | virtual=${totalVirtualMemoryMiB} MiB vs physical=${effectivePhysicalMiB} MiB (${perBranchPhysicalMiB} MiB/branch, ${ramSavingsPctVsVirtual}% saved, kernel dedup=${virtaxControl?.dedupRatio ?? "-"}x)`,
+      `  -> Density-${count}: ${verifiedBranches}/${count} verified | boot=${bootAllMs}ms scan=${scanAllMs}ms | virtual=${totalVirtualMemoryMiB} MiB vs physicalRAM=${effectivePhysicalMiB} MiB (${perBranchPhysicalMiB} MiB/branch, ${ramSavingsPctVsVirtual}% saved, putAway=${virtaxControl?.heldPutAwayMiB ?? 0} MiB, kernel dedup=${virtaxControl?.dedupRatio ?? "-"}x)`,
     );
 
     return {

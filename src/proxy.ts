@@ -34,6 +34,7 @@ import {
   parseReadyForQueryStatus,
   SSL_ACCEPT_BYTE,
   SSL_DENY_BYTE,
+  SSL_REQUEST_CODE,
   type PgFrame,
 } from "./pg-wire.js";
 import { getOrCreateSelfSignedCert, type SelfSignedCert } from "./tls-cert.js";
@@ -884,21 +885,8 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         const m = await client.machine.get(b.machineId as MachineId);
         if (m.phase !== "running") {
           confirmedDead = true;
-        } else if (trigger === "backend-eof") {
-          // Verify whether port 5432 is actually unreachable (e.g. kill -9 virtax-vmm before phase transition).
-          try {
-            const probeTun = await Promise.race([
-              client.machine.tunnel(b.machineId as MachineId, 5432),
-              new Promise<never>((_, rej) => setTimeout(() => rej(new Error("probe-timeout")), 1000)),
-            ]);
-            await probeTun.close().catch(() => undefined);
-            consecutiveHealthFailures.delete(branchName);
-            return null;
-          } catch {
-            confirmedDead = true;
-          }
         } else {
-          // Periodic health check: also check if primary worker node is marked dead.
+          // Check if primary worker node is already marked dead in Raft.
           try {
             const nodes = await client.node.list({ kind: "worker" });
             const myWorker = nodes.find((n) => n.name === (m.on ?? b.workerNode));
@@ -907,6 +895,52 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
             }
           } catch {
             // ignore transient node.list errors
+          }
+
+          // When the VM still reports running, verify port 5432 is actually reachable over
+          // a real PG SSLRequest probe (catches kill -9 virtax-vmm before Raft phase transition
+          // AND catches an in-guest postmaster crash!).
+          if (!confirmedDead && typeof client.machine.tunnel === "function") {
+            const probePg5432 = async (): Promise<boolean> => {
+              let probeTun: Awaited<ReturnType<Client["machine"]["tunnel"]>> | undefined;
+              try {
+                probeTun = await Promise.race([
+                  client.machine.tunnel(b.machineId as MachineId, 5432),
+                  new Promise<never>((_, rej) => setTimeout(() => rej(new Error("tunnel-timeout")), 1000)),
+                ]);
+                const sslReq = Buffer.alloc(8);
+                sslReq.writeInt32BE(8, 0);
+                sslReq.writeInt32BE(SSL_REQUEST_CODE, 4);
+                await probeTun.write(sslReq);
+                const gotReply = await Promise.race([
+                  (async () => {
+                    for await (const chunk of probeTun!.output) {
+                      if (chunk.length > 0) return true;
+                    }
+                    return false;
+                  })(),
+                  new Promise<boolean>((r) => setTimeout(() => r(false), 1000)),
+                ]);
+                return gotReply;
+              } catch {
+                return false;
+              } finally {
+                await probeTun?.close().catch(() => undefined);
+              }
+            };
+            const alive = await probePg5432();
+            if (alive) {
+              consecutiveHealthFailures.delete(branchName);
+              return null;
+            }
+            if (trigger === "backend-eof") {
+              confirmedDead = true;
+            } else {
+              const threshold = Math.max(1, autoFailoverCfg.failureThreshold ?? 2);
+              const count = (consecutiveHealthFailures.get(branchName) ?? 0) + 1;
+              consecutiveHealthFailures.set(branchName, count);
+              if (count >= threshold) confirmedDead = true;
+            }
           }
         }
       } catch {

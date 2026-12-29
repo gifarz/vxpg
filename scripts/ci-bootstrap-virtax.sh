@@ -89,6 +89,19 @@ if [ "${VXPG_ENABLE_PUT_AWAY:-0}" = "1" ]; then
   fi
   echo "Configuring virtax put_away: file=${PUT_AWAY_FILE} size=${PUT_AWAY_SIZE} keep=${VXPG_PUT_AWAY_KEEP:-default} overcommit=${OVERCOMMIT}"
   df -h / /mnt 2>/dev/null || df -h /
+  # Pre-zero the put_away backing file BEFORE virtax-install up so virtax 0.1.26's
+  # away::prepared() sees exact length + written FIEMAP extents (Prepared::Kept in <10 ms)
+  # instead of spending >120 s zeroing during worker startup and hitting virtax-install's timeout.
+  PUT_AWAY_GIB="$(echo "$PUT_AWAY_SIZE" | sed -E 's/^([0-9]+).*/\1/')"
+  if [ -n "$PUT_AWAY_GIB" ] && [ "$PUT_AWAY_GIB" -gt 0 ]; then
+    echo "Pre-zeroing ${PUT_AWAY_FILE} (${PUT_AWAY_GIB} GiB) for virtax 0.1.26 FIEMAP Prepared::Kept..."
+    sudo mkdir -p "$(dirname "$PUT_AWAY_FILE")"
+    sudo rm -f "$PUT_AWAY_FILE"
+    T0=$(date +%s)
+    sudo dd if=/dev/zero of="$PUT_AWAY_FILE" bs=16M count="$((PUT_AWAY_GIB * 64))" conv=fsync status=none
+    T1=$(date +%s)
+    echo "Pre-zeroed ${PUT_AWAY_FILE} ($(stat -c%s "$PUT_AWAY_FILE") bytes) in $((T1 - T0))s"
+  fi
   if [ -n "${VXPG_PUT_AWAY_KEEP:-}" ]; then
     PUT_AWAY_CFG="overcommit = ${OVERCOMMIT}
 put_away = { file = \"${PUT_AWAY_FILE}\", size = \"${PUT_AWAY_SIZE}\", keep = \"${VXPG_PUT_AWAY_KEEP}\" }"
