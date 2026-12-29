@@ -3,8 +3,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/sys/unix"
 )
@@ -40,27 +43,38 @@ type whoIsBinding struct {
 }
 
 type probeDaemon struct {
-	mu              sync.Mutex
-	coll            *ebpf.Collection
-	tapMap          *ebpf.Map
-	policyMap       *ebpf.Map
-	conntrackMap    *ebpf.Map
-	ingressProg     *ebpf.Program
-	egressProg      *ebpf.Program
-	attached        map[uint32]*attachedIface
-	policies        map[uint32]TapPolicy
-	pendingPolicies map[string]TapPolicy // machineId -> desired policy (persists across live move / arrival!)
-	ipBindings      map[string]whoIsBinding
-	machineToIP     map[string]string
-	defaultPolicy   uint32
-	retired         TapStats
-	totalIfacesSeen int
-	pinnedPath      string
-	statsFile       string
-	ctrlFile        string
-	prefixes        []string
-	explicitIfs     []string
-	lastSnapshot    TapProbeSnapshot
+	mu                   sync.Mutex
+	coll                 *ebpf.Collection
+	tapMap               *ebpf.Map
+	policyMap            *ebpf.Map
+	conntrackMap         *ebpf.Map
+	hibConnsMap          *ebpf.Map
+	hibWakeRing          *ebpf.Map
+	ingressProg          *ebpf.Program
+	egressProg           *ebpf.Program
+	hibGateProg          *ebpf.Program
+	hibGateLinks         map[uint32]link.Link
+	hibRingReader        *ringbuf.Reader
+	hibWakeEvents        []HibWakeEventRecord
+	hibWakeEventsTotal   uint64
+	attached             map[uint32]*attachedIface
+	policies             map[uint32]TapPolicy
+	pendingPolicies      map[string]TapPolicy // machineId -> desired policy (persists across live move / arrival!)
+	ipBindings           map[string]whoIsBinding
+	machineToIP          map[string]string
+	defaultPolicy        uint32
+	retired              TapStats
+	totalIfacesSeen      int
+	netlinkActive        bool
+	netlinkEventsHandled uint64
+	netlinkAttachments   uint64
+	netlinkLastAttachUs  uint64
+	pinnedPath           string
+	statsFile            string
+	ctrlFile             string
+	prefixes             []string
+	explicitIfs          []string
+	lastSnapshot         TapProbeSnapshot
 }
 
 func monotonicNowNs() uint64 {
@@ -90,6 +104,205 @@ func (d *probeDaemon) applyPolicyLocked(ifindex uint32, pol TapPolicy) error {
 	return nil
 }
 
+func (d *probeDaemon) isCandidateInterfaceName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, exp := range d.explicitIfs {
+		if strings.TrimSpace(exp) == name {
+			return true
+		}
+	}
+	for _, bad := range excludedPrefixes {
+		if name == bad || strings.HasPrefix(name, bad) {
+			return false
+		}
+	}
+	if _, err := os.Stat(filepath.Join("/sys/class/net", name, "tun_flags")); err == nil {
+		return true
+	}
+	for _, p := range d.prefixes {
+		p = strings.TrimSpace(p)
+		if p != "" && strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *probeDaemon) attachInterfaceByIndex(idx uint32, name string) bool {
+	numCPU, err := ebpf.PossibleCPU()
+	if err != nil || numCPU <= 0 {
+		numCPU = 1
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if _, exists := d.attached[idx]; exists {
+		return false
+	}
+	inLink, err := link.AttachTCX(link.TCXOptions{
+		Interface: int(idx),
+		Program:   d.ingressProg,
+		Attach:    ebpf.AttachTCXIngress,
+		Anchor:    link.Head(),
+	})
+	if err != nil {
+		log.Printf("vxpg-tap-probe: attach tcx/ingress on %s (ifindex=%d): %v", name, idx, err)
+		return false
+	}
+	egLink, err := link.AttachTCX(link.TCXOptions{
+		Interface: int(idx),
+		Program:   d.egressProg,
+		Attach:    ebpf.AttachTCXEgress,
+		Anchor:    link.Head(),
+	})
+	if err != nil {
+		_ = inLink.Close()
+		log.Printf("vxpg-tap-probe: attach tcx/egress on %s (ifindex=%d): %v", name, idx, err)
+		return false
+	}
+	zeros := make([]TapStats, numCPU)
+	_ = d.tapMap.Update(idx, zeros, ebpf.UpdateNoExist)
+	if d.defaultPolicy == PolicyModePgOnlyEgress && IsVmTapInterface(name) {
+		_ = d.applyPolicyLocked(idx, TapPolicy{Mode: PolicyModePgOnlyEgress, AllowedPort: 5432})
+	}
+	d.attached[idx] = &attachedIface{
+		ifindex: idx,
+		ifname:  name,
+		ingress: inLink,
+		egress:  egLink,
+	}
+	d.totalIfacesSeen++
+	log.Printf("vxpg-tap-probe: attached TCX ingress+egress on %s (ifindex=%d, policy=%s)", name, idx, PolicyModeName(d.defaultPolicy))
+	return true
+}
+
+func (d *probeDaemon) detachInterfaceByIndex(idx uint32) {
+	numCPU, err := ebpf.PossibleCPU()
+	if err != nil || numCPU <= 0 {
+		numCPU = 1
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.detachInterfaceLocked(idx, numCPU)
+}
+
+func (d *probeDaemon) detachInterfaceLocked(idx uint32, numCPU int) {
+	att, ok := d.attached[idx]
+	if !ok {
+		return
+	}
+	perCPU := make([]TapStats, numCPU)
+	if err := d.tapMap.Lookup(idx, &perCPU); err == nil {
+		agg := AggregatePerCPU(perCPU)
+		d.retired.PgRxBytes += agg.PgRxBytes
+		d.retired.PgTxBytes += agg.PgTxBytes
+		d.retired.PgPackets += agg.PgPackets
+		d.retired.PgTcpRstCount += agg.PgTcpRstCount
+		d.retired.AllTcpRxBytes += agg.AllTcpRxBytes
+		d.retired.AllTcpTxBytes += agg.AllTcpTxBytes
+		d.retired.AllTcpPackets += agg.AllTcpPackets
+		d.retired.AllTcpRstCount += agg.AllTcpRstCount
+		d.retired.Ipv6TcpPackets += agg.Ipv6TcpPackets
+		d.retired.PolicyDroppedPackets += agg.PolicyDroppedPackets
+		d.retired.PolicyDroppedBytes += agg.PolicyDroppedBytes
+		d.retired.PolicyDroppedNonTcp += agg.PolicyDroppedNonTcp
+		d.retired.PolicyDroppedFrag += agg.PolicyDroppedFrag
+		d.retired.PolicyDroppedSpoof += agg.PolicyDroppedSpoof
+		d.retired.PolicyDroppedConntrack += agg.PolicyDroppedConntrack
+		if agg.LastPgNs > d.retired.LastPgNs {
+			d.retired.LastPgNs = agg.LastPgNs
+		}
+	}
+	_ = d.tapMap.Delete(idx)
+	if d.policyMap != nil {
+		_ = d.policyMap.Delete(idx)
+	}
+	delete(d.policies, idx)
+	_ = att.ingress.Close()
+	_ = att.egress.Close()
+	delete(d.attached, idx)
+	log.Printf("vxpg-tap-probe: detached disappeared interface %s (ifindex=%d)", att.ifname, idx)
+}
+
+func (d *probeDaemon) runHibernateWakeRingReader(ctx context.Context) {
+	if d.hibWakeRing == nil {
+		return
+	}
+	rd, err := ringbuf.NewReader(d.hibWakeRing)
+	if err != nil {
+		log.Printf("vxpg-tap-probe: ringbuf reader init failed: %v", err)
+		return
+	}
+	d.mu.Lock()
+	d.hibRingReader = rd
+	d.mu.Unlock()
+	defer rd.Close()
+
+	go func() {
+		<-ctx.Done()
+		_ = rd.Close()
+	}()
+
+	for {
+		rec, err := rd.Read()
+		if err != nil {
+			if errors.Is(err, ringbuf.ErrClosed) {
+				return
+			}
+			continue
+		}
+		var ev HibWakeEvent
+		if err := binary.Read(bytes.NewReader(rec.RawSample), binary.NativeEndian, &ev); err != nil {
+			continue
+		}
+		entry := HibWakeEventRecord{
+			At:         time.Now().UTC().Format(time.RFC3339Nano),
+			KtimeNs:    ev.KtimeNs,
+			ClientIP:   FormatIPv4FromBPF(ev.ClientIP),
+			ServerIP:   FormatIPv4FromBPF(ev.ServerIP),
+			ClientPort: Ntohs16(ev.ClientPort),
+			ServerPort: Ntohs16(ev.ServerPort),
+			PayloadLen: ev.PayloadLen,
+			BranchHash: ev.BranchHash,
+			IfIndex:    ev.IfIndex,
+		}
+		d.mu.Lock()
+		d.hibWakeEventsTotal++
+		d.hibWakeEvents = append(d.hibWakeEvents, entry)
+		if len(d.hibWakeEvents) > 100 {
+			d.hibWakeEvents = d.hibWakeEvents[len(d.hibWakeEvents)-100:]
+		}
+		d.mu.Unlock()
+		log.Printf("vxpg-tap-probe: ringbuf wake_event %s:%d -> %s:%d payload=%dB branchHash=%#x",
+			entry.ClientIP, entry.ClientPort, entry.ServerIP, entry.ServerPort, entry.PayloadLen, entry.BranchHash)
+	}
+}
+
+func (d *probeDaemon) readHibernateGateTotals() (ifaces int, keepalives uint64, wakePkts uint64, wakeEvents uint64, activeConns int) {
+	d.mu.Lock()
+	ifaces = len(d.hibGateLinks)
+	wakeEvents = d.hibWakeEventsTotal
+	d.mu.Unlock()
+
+	if d.hibConnsMap != nil {
+		var k HibConnKey
+		var v HibConnVal
+		iter := d.hibConnsMap.Iterate()
+		for iter.Next(&k, &v) {
+			if v.Active != 0 {
+				activeConns++
+			}
+			keepalives += v.KeepalivesAnswered
+			wakePkts += v.WakePacketsSeen
+		}
+	}
+	return ifaces, keepalives, wakePkts, wakeEvents, activeConns
+}
+
 func (d *probeDaemon) syncAttachments() {
 	candidates := DiscoverCandidateTapInterfaces("/sys/class/net", d.prefixes, d.explicitIfs)
 	seen := make(map[uint32]string, len(candidates))
@@ -101,87 +314,25 @@ func (d *probeDaemon) syncAttachments() {
 		seen[uint32(ifi.Index)] = name
 	}
 
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
 	numCPU, err := ebpf.PossibleCPU()
 	if err != nil || numCPU <= 0 {
 		numCPU = 1
 	}
-	for idx, att := range d.attached {
+
+	d.mu.Lock()
+	var toDetach []uint32
+	for idx := range d.attached {
 		if _, ok := seen[idx]; !ok {
-			perCPU := make([]TapStats, numCPU)
-			if err := d.tapMap.Lookup(idx, &perCPU); err == nil {
-				agg := AggregatePerCPU(perCPU)
-				d.retired.PgRxBytes += agg.PgRxBytes
-				d.retired.PgTxBytes += agg.PgTxBytes
-				d.retired.PgPackets += agg.PgPackets
-				d.retired.PgTcpRstCount += agg.PgTcpRstCount
-				d.retired.AllTcpRxBytes += agg.AllTcpRxBytes
-				d.retired.AllTcpTxBytes += agg.AllTcpTxBytes
-				d.retired.AllTcpPackets += agg.AllTcpPackets
-				d.retired.AllTcpRstCount += agg.AllTcpRstCount
-				d.retired.Ipv6TcpPackets += agg.Ipv6TcpPackets
-				d.retired.PolicyDroppedPackets += agg.PolicyDroppedPackets
-				d.retired.PolicyDroppedBytes += agg.PolicyDroppedBytes
-				d.retired.PolicyDroppedNonTcp += agg.PolicyDroppedNonTcp
-				d.retired.PolicyDroppedFrag += agg.PolicyDroppedFrag
-				d.retired.PolicyDroppedSpoof += agg.PolicyDroppedSpoof
-				d.retired.PolicyDroppedConntrack += agg.PolicyDroppedConntrack
-				if agg.LastPgNs > d.retired.LastPgNs {
-					d.retired.LastPgNs = agg.LastPgNs
-				}
-			}
-			_ = d.tapMap.Delete(idx)
-			if d.policyMap != nil {
-				_ = d.policyMap.Delete(idx)
-			}
-			delete(d.policies, idx)
-			_ = att.ingress.Close()
-			_ = att.egress.Close()
-			delete(d.attached, idx)
-			log.Printf("vxpg-tap-probe: detached disappeared interface %s (ifindex=%d)", att.ifname, idx)
+			toDetach = append(toDetach, idx)
 		}
 	}
+	for _, idx := range toDetach {
+		d.detachInterfaceLocked(idx, numCPU)
+	}
+	d.mu.Unlock()
 
 	for idx, name := range seen {
-		if _, exists := d.attached[idx]; exists {
-			continue
-		}
-		inLink, err := link.AttachTCX(link.TCXOptions{
-			Interface: int(idx),
-			Program:   d.ingressProg,
-			Attach:    ebpf.AttachTCXIngress,
-			Anchor:    link.Head(),
-		})
-		if err != nil {
-			log.Printf("vxpg-tap-probe: attach tcx/ingress on %s (ifindex=%d): %v", name, idx, err)
-			continue
-		}
-		egLink, err := link.AttachTCX(link.TCXOptions{
-			Interface: int(idx),
-			Program:   d.egressProg,
-			Attach:    ebpf.AttachTCXEgress,
-			Anchor:    link.Head(),
-		})
-		if err != nil {
-			_ = inLink.Close()
-			log.Printf("vxpg-tap-probe: attach tcx/egress on %s (ifindex=%d): %v", name, idx, err)
-			continue
-		}
-		zeros := make([]TapStats, numCPU)
-		_ = d.tapMap.Update(idx, zeros, ebpf.UpdateNoExist)
-		if d.defaultPolicy == PolicyModePgOnlyEgress && IsVmTapInterface(name) {
-			_ = d.applyPolicyLocked(idx, TapPolicy{Mode: PolicyModePgOnlyEgress, AllowedPort: 5432})
-		}
-		d.attached[idx] = &attachedIface{
-			ifindex: idx,
-			ifname:  name,
-			ingress: inLink,
-			egress:  egLink,
-		}
-		d.totalIfacesSeen++
-		log.Printf("vxpg-tap-probe: attached TCX ingress+egress on %s (ifindex=%d, policy=%s)", name, idx, PolicyModeName(d.defaultPolicy))
+		d.attachInterfaceByIndex(idx, name)
 	}
 }
 
@@ -307,6 +458,8 @@ func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 			VmmPID:                 a.VmmPID,
 			GuestIP:                guestIP,
 			ExpectedGuestIP:        FormatIPv4FromBPF(pol.ExpectedGuestIPv4),
+			GuestIPv6:              FormatIPv6FromBPF(agg.LastGuestIPv6),
+			ExpectedGuestIPv6:      FormatIPv6FromBPF(pol.ExpectedGuestIPv6),
 			MachineID:              machineID,
 			BranchName:             branchName,
 			PolicyMode:             PolicyModeName(pol.Mode),
@@ -344,7 +497,15 @@ func (d *probeDaemon) collectSnapshot() TapProbeSnapshot {
 	}
 
 	snap := BuildSnapshotWithRetired(d.pinnedPath, monotonicNowNs(), entries, retired, totalSeen)
+	hibIfaces, hibKeepalives, _, hibWakeEvs, _ := d.readHibernateGateTotals()
 	d.mu.Lock()
+	snap.NetlinkActive = d.netlinkActive
+	snap.NetlinkEventsHandled = d.netlinkEventsHandled
+	snap.NetlinkAttachments = d.netlinkAttachments
+	snap.NetlinkLastAttachUs = d.netlinkLastAttachUs
+	snap.HibernateGateIfaces = hibIfaces
+	snap.KernelKeepalivesAnswered = hibKeepalives
+	snap.KernelWakeEventsEmitted = hibWakeEvs
 	d.lastSnapshot = snap
 	d.mu.Unlock()
 	if d.statsFile != "" {
@@ -367,6 +528,13 @@ func (d *probeDaemon) close() {
 		_ = att.ingress.Close()
 		_ = att.egress.Close()
 		delete(d.attached, idx)
+	}
+	for idx, l := range d.hibGateLinks {
+		_ = l.Close()
+		delete(d.hibGateLinks, idx)
+	}
+	if d.hibRingReader != nil {
+		_ = d.hibRingReader.Close()
 	}
 	d.mu.Unlock()
 	if d.pinnedPath != "" {
@@ -424,9 +592,12 @@ func main() {
 
 	inProg := coll.Programs["vxpg_tcx_ingress"]
 	egProg := coll.Programs["vxpg_tcx_egress"]
+	hibGateProg := coll.Programs["vxpg_tcx_hibernate_gate"]
 	tapMap := coll.Maps["tap_stats"]
 	policyMap := coll.Maps["tap_policy"]
 	conntrackMap := coll.Maps["pg_conntrack"]
+	hibConnsMap := coll.Maps["hibernated_conns"]
+	hibWakeRing := coll.Maps["hib_wake_events"]
 	if inProg == nil || egProg == nil || tapMap == nil || policyMap == nil || conntrackMap == nil {
 		coll.Close()
 		log.Fatalf("missing expected BPF symbols (vxpg_tcx_ingress, vxpg_tcx_egress, tap_stats, tap_policy, pg_conntrack) in %s", *bpfObj)
@@ -462,8 +633,12 @@ func main() {
 		tapMap:          tapMap,
 		policyMap:       policyMap,
 		conntrackMap:    conntrackMap,
+		hibConnsMap:     hibConnsMap,
+		hibWakeRing:     hibWakeRing,
 		ingressProg:     inProg,
 		egressProg:      egProg,
+		hibGateProg:     hibGateProg,
+		hibGateLinks:    make(map[uint32]link.Link),
 		attached:        make(map[uint32]*attachedIface),
 		policies:        make(map[uint32]TapPolicy),
 		pendingPolicies: make(map[string]TapPolicy),
@@ -478,6 +653,12 @@ func main() {
 	}
 	defer daemon.close()
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go daemon.runNetlinkLinkWatcher(ctx)
+	go daemon.runHibernateWakeRingReader(ctx)
+
 	daemon.syncAttachments()
 	daemon.collectSnapshot()
 	daemon.collectVirtaxControl()
@@ -486,9 +667,146 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		daemon.mu.Lock()
+		nlActive := daemon.netlinkActive
+		nlEvents := daemon.netlinkEventsHandled
+		nlAttached := daemon.netlinkAttachments
+		daemon.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"service":"vxpg-tap-probe","probeKind":"tcx-ebpf","statefulFirewall":true,"virtaxControl":true}`))
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":                   true,
+			"service":              "vxpg-tap-probe",
+			"probeKind":            "tcx-ebpf",
+			"statefulFirewall":     true,
+			"ipv6AntiSpoofEnabled": true,
+			"netlinkActive":        nlActive,
+			"netlinkEventsHandled": nlEvents,
+			"netlinkAttachments":   nlAttached,
+			"hibernateGate":        daemon.hibGateProg != nil,
+			"virtaxControl":        true,
+		})
 	})
+	mux.HandleFunc("GET /hibernate-gate", func(w http.ResponseWriter, _ *http.Request) {
+		ifaces, keepalives, wakePkts, wakeTotal, activeConns := daemon.readHibernateGateTotals()
+		daemon.mu.Lock()
+		evs := make([]HibWakeEventRecord, len(daemon.hibWakeEvents))
+		copy(evs, daemon.hibWakeEvents)
+		daemon.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":                       true,
+			"attachedIfaces":           ifaces,
+			"activeConns":              activeConns,
+			"kernelKeepalivesAnswered": keepalives,
+			"wakePacketsSeen":          wakePkts,
+			"wakeEventsTotal":          wakeTotal,
+			"wakeEvents":               evs,
+		})
+	})
+	mux.HandleFunc("POST /hibernate-gate", requireProbeAuth(tok, func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Action     string `json:"action"` // "attach" | "detach" | "register" | "unregister"
+			IfName     string `json:"ifname"`
+			ClientIP   string `json:"clientIp"`
+			ServerIP   string `json:"serverIp"`
+			ClientPort uint16 `json:"clientPort"`
+			ServerPort uint16 `json:"serverPort"`
+			RcvNxt     uint32 `json:"rcvNxt"`
+			SndNxt     uint32 `json:"sndNxt"`
+			RcvWnd     uint16 `json:"rcvWnd"`
+			BranchHash uint32 `json:"branchHash"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if daemon.hibGateProg == nil || daemon.hibConnsMap == nil {
+			w.WriteHeader(http.StatusNotImplemented)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "hibernate gate program not loaded"})
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(req.Action)) {
+		case "attach":
+			ifi, err := net.InterfaceByName(req.IfName)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			idx := uint32(ifi.Index)
+			daemon.mu.Lock()
+			if _, exists := daemon.hibGateLinks[idx]; !exists {
+				l, err := link.AttachTCX(link.TCXOptions{
+					Interface: ifi.Index,
+					Program:   daemon.hibGateProg,
+					Attach:    ebpf.AttachTCXIngress,
+					Anchor:    link.Head(),
+				})
+				if err != nil {
+					daemon.mu.Unlock()
+					w.WriteHeader(http.StatusInternalServerError)
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+					return
+				}
+				daemon.hibGateLinks[idx] = l
+			}
+			daemon.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "action": "attach", "ifname": req.IfName, "ifindex": idx})
+		case "detach":
+			ifi, err := net.InterfaceByName(req.IfName)
+			if err == nil {
+				idx := uint32(ifi.Index)
+				daemon.mu.Lock()
+				if l, ok := daemon.hibGateLinks[idx]; ok {
+					_ = l.Close()
+					delete(daemon.hibGateLinks, idx)
+				}
+				daemon.mu.Unlock()
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "action": "detach", "ifname": req.IfName})
+		case "register":
+			key := HibConnKey{
+				ClientIP:   ParseIPv4ToBPF(req.ClientIP),
+				ServerIP:   ParseIPv4ToBPF(req.ServerIP),
+				ClientPort: Htons16(req.ClientPort),
+				ServerPort: Htons16(req.ServerPort),
+			}
+			wnd := req.RcvWnd
+			if wnd == 0 {
+				wnd = 65535
+			}
+			val := HibConnVal{
+				RcvNxt:     req.RcvNxt,
+				SndNxt:     req.SndNxt,
+				RcvWnd:     wnd,
+				Active:     1,
+				BranchHash: req.BranchHash,
+			}
+			if err := daemon.hibConnsMap.Put(key, val); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "action": "register", "client": req.ClientIP, "server": req.ServerIP})
+		case "unregister":
+			key := HibConnKey{
+				ClientIP:   ParseIPv4ToBPF(req.ClientIP),
+				ServerIP:   ParseIPv4ToBPF(req.ServerIP),
+				ClientPort: Htons16(req.ClientPort),
+				ServerPort: Htons16(req.ServerPort),
+			}
+			_ = daemon.hibConnsMap.Delete(key)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "action": "unregister"})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "unknown action (use attach|detach|register|unregister)"})
+		}
+	}))
 	mux.HandleFunc("GET /tap-stats", func(w http.ResponseWriter, _ *http.Request) {
 		daemon.syncAttachments()
 		snap := daemon.collectSnapshot()
@@ -522,6 +840,7 @@ func main() {
 			IfName          string `json:"ifname"`
 			MachineID       string `json:"machineId"`
 			GuestIP         string `json:"guestIp"`
+			GuestIPv6       string `json:"guestIpv6"`
 			All             bool   `json:"all"`
 			Mode            string `json:"mode"` // "pg-only" | "observe"
 			AllowedPort     uint32 `json:"allowedPort"`
@@ -543,11 +862,18 @@ func main() {
 		if req.AllowOutboundPg {
 			flags |= PolicyFlagAllowOutboundPg
 		}
+		v6Words, hasV6 := ParseIPv6ToBPF(req.GuestIPv6)
+		var hasV6Flag uint32
+		if hasV6 {
+			hasV6Flag = 1
+		}
 		pol := TapPolicy{
 			Mode:              mode,
 			AllowedPort:       req.AllowedPort,
 			ExpectedGuestIPv4: ParseIPv4ToBPF(req.GuestIP),
 			Flags:             flags,
+			ExpectedGuestIPv6: v6Words,
+			HasExpectedIPv6:   hasV6Flag,
 		}
 
 		daemon.syncAttachments()
@@ -653,15 +979,12 @@ func main() {
 
 	srv := &http.Server{Addr: *listen, Handler: mux}
 	go func() {
-		log.Printf("vxpg-tap-probe serving stateful TCX eBPF firewall + /dev/virtax-control on http://%s (bpf=%s, pin=%s, auth=%v)",
+		log.Printf("vxpg-tap-probe serving Netlink+TCX eBPF firewall + hibernate gate + /dev/virtax-control on http://%s (bpf=%s, pin=%s, auth=%v)",
 			*listen, *bpfObj, pinned, tok != "")
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http listen %s: %v", *listen, err)
 		}
 	}()
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	interval := time.Duration(*pollMs) * time.Millisecond
 	if interval < 100*time.Millisecond {

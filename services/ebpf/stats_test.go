@@ -18,6 +18,13 @@ func TestAggregatePerCPUAndBuildSnapshot(t *testing.T) {
 	if parsed := ParseIPv4ToBPF("10.64.0.17"); parsed != ipRaw {
 		t.Fatalf("ParseIPv4ToBPF = %#x, want %#x", parsed, ipRaw)
 	}
+	v6Words, okV6 := ParseIPv6ToBPF("fd00:db8::42")
+	if !okV6 || FormatIPv6FromBPF(v6Words) != "fd00:db8::42" {
+		t.Fatalf("IPv6 roundtrip failed: ok=%v got=%q", okV6, FormatIPv6FromBPF(v6Words))
+	}
+	if Ntohs16(Htons16(5432)) != 5432 {
+		t.Fatalf("Htons16/Ntohs16 roundtrip failed for 5432")
+	}
 	perCPU := []TapStats{
 		{
 			PgRxBytes: 1200, PgTxBytes: 800, PgPackets: 10, PgTcpRstCount: 0,
@@ -185,19 +192,27 @@ func TestCompiledBpfObjectSpecWhenPresent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadCollectionSpec(vxpg_tap.bpf.o): %v", err)
 	}
-	if spec.Programs["vxpg_tcx_ingress"] == nil || spec.Programs["vxpg_tcx_egress"] == nil {
-		t.Fatalf("expected vxpg_tcx_ingress and vxpg_tcx_egress programs, got %v", spec.Programs)
+	if spec.Programs["vxpg_tcx_ingress"] == nil || spec.Programs["vxpg_tcx_egress"] == nil || spec.Programs["vxpg_tcx_hibernate_gate"] == nil {
+		t.Fatalf("expected vxpg_tcx_ingress, vxpg_tcx_egress, and vxpg_tcx_hibernate_gate programs, got %v", spec.Programs)
 	}
 	m := spec.Maps["tap_stats"]
-	if m == nil || m.Type != ebpf.PerCPUHash || m.KeySize != 4 || m.ValueSize != 136 {
+	if m == nil || m.Type != ebpf.PerCPUHash || m.KeySize != 4 || m.ValueSize != 152 {
 		t.Fatalf("unexpected tap_stats map spec: %+v", m)
 	}
 	pm := spec.Maps["tap_policy"]
-	if pm == nil || pm.Type != ebpf.Hash || pm.KeySize != 4 || pm.ValueSize != 16 {
+	if pm == nil || pm.Type != ebpf.Hash || pm.KeySize != 4 || pm.ValueSize != 36 {
 		t.Fatalf("unexpected tap_policy map spec: %+v", pm)
 	}
 	cm := spec.Maps["pg_conntrack"]
 	if cm == nil || cm.Type != ebpf.LRUHash || cm.KeySize != 28 || cm.ValueSize != 16 {
 		t.Fatalf("unexpected pg_conntrack map spec: %+v", cm)
+	}
+	hm := spec.Maps["hibernated_conns"]
+	if hm == nil || hm.Type != ebpf.Hash || hm.KeySize != 16 || hm.ValueSize != 32 {
+		t.Fatalf("unexpected hibernated_conns map spec: %+v", hm)
+	}
+	rm := spec.Maps["hib_wake_events"]
+	if rm == nil || rm.Type != ebpf.RingBuf {
+		t.Fatalf("unexpected hib_wake_events map spec: %+v", rm)
 	}
 }

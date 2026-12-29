@@ -137,6 +137,9 @@ function makeShadowMockClient(handler: QueryHandler, password = "vxpg") {
         const scram = createScramServerSession(password);
         const myPid = nextPid++;
         const mySecret = myPid * 19;
+        const preparedOnBackend = new Map<string, string>();
+        let boundStmtSql = "";
+        let boundStmtErr: { sqlState: string; message: string } | null = null;
 
         return makeInMemoryDuplex((buf, reply) => {
           acc = Buffer.concat([acc, buf]);
@@ -172,19 +175,46 @@ function makeShadowMockClient(handler: QueryHandler, password = "vxpg") {
                 );
               }
             } else if (stage === "ready" && f.type === "P") {
-              // Extended Query Parse: store SQL from Parse payload until Sync ('S')
+              // Extended Query Parse: enforce real PostgreSQL 42P05 duplicate-statement semantics!
               const nul1 = f.payload.indexOf(0);
+              const stmtName = f.payload.toString("utf8", 0, nul1);
               const nul2 = f.payload.indexOf(0, nul1 + 1);
               const parsedSql = f.payload.toString("utf8", nul1 + 1, nul2).trim();
-              const arr = queriesByMachine.get(machineId) ?? [];
-              arr.push(parsedSql);
-              queriesByMachine.set(machineId, arr);
-              (scram as unknown as { _lastParsedSql?: string })._lastParsedSql = parsedSql;
-              reply(encodePgFrame("1", Buffer.alloc(0))); // ParseComplete
+              if (stmtName && preparedOnBackend.has(stmtName)) {
+                reply(encodeErrorResponse(`prepared statement "${stmtName}" already exists`, "42P05", "ERROR"));
+              } else {
+                preparedOnBackend.set(stmtName, parsedSql);
+                const arr = queriesByMachine.get(machineId) ?? [];
+                arr.push(parsedSql);
+                queriesByMachine.set(machineId, arr);
+                reply(encodePgFrame("1", Buffer.alloc(0))); // ParseComplete
+              }
+            } else if (stage === "ready" && f.type === "C") {
+              if (f.payload[0] === 0x53) {
+                const nul = f.payload.indexOf(0, 1);
+                const stmtName = f.payload.toString("utf8", 1, nul);
+                preparedOnBackend.delete(stmtName);
+              }
+              reply(encodePgFrame("3", Buffer.alloc(0))); // CloseComplete
             } else if (stage === "ready" && f.type === "B") {
-              reply(encodePgFrame("2", Buffer.alloc(0))); // BindComplete
+              // Enforce real PostgreSQL 26000 missing-statement semantics!
+              const pNul = f.payload.indexOf(0);
+              const sNul = f.payload.indexOf(0, pNul + 1);
+              const stmtName = f.payload.toString("utf8", pNul + 1, sNul);
+              const found = preparedOnBackend.get(stmtName);
+              if (found === undefined) {
+                boundStmtErr = { sqlState: "26000", message: `prepared statement "${stmtName}" does not exist` };
+                reply(encodeErrorResponse(boundStmtErr.message, boundStmtErr.sqlState, "ERROR"));
+              } else {
+                boundStmtErr = null;
+                boundStmtSql = found;
+                reply(encodePgFrame("2", Buffer.alloc(0))); // BindComplete
+              }
             } else if (stage === "ready" && f.type === "E") {
-              const parsedSql = (scram as unknown as { _lastParsedSql?: string })._lastParsedSql ?? "";
+              if (boundStmtErr) {
+                continue;
+              }
+              const parsedSql = boundStmtSql;
               void (async () => {
                 const res = await handler(machineId, parsedSql);
                 if (res.error) {
@@ -318,6 +348,24 @@ class TestTlsPgClient {
     while (true) {
       const f = await this.nextFrame();
       if (!f) throw new Error("EOF during query");
+      if (f.type === "D") {
+        const len = f.payload.readInt32BE(2);
+        rows.push(f.payload.subarray(6, 6 + len).toString("utf8"));
+      } else if (f.type === "E") {
+        errored = true;
+      } else if (f.type === "Z") {
+        return { rows, errored };
+      }
+    }
+  }
+
+  async sendRaw(buf: Buffer): Promise<{ rows: string[]; errored: boolean }> {
+    this.stream.write(buf);
+    const rows: string[] = [];
+    let errored = false;
+    while (true) {
+      const f = await this.nextFrame();
+      if (!f) throw new Error("EOF during raw extended query");
       if (f.type === "D") {
         const len = f.payload.readInt32BE(2);
         rows.push(f.payload.subarray(6, 6 + len).toString("utf8"));
@@ -663,6 +711,53 @@ describe("TLS+SCRAM Wire-Level Traffic Shadowing & Promote Gate", () => {
       expect(report!.errorDivergences).toBe(1);
       expect(report!.samples[0]?.shadowSqlState).toBe("42703");
       expect(report!.samples[0]?.sql).toContain("bad_col");
+    } finally {
+      tlsClient.close();
+    }
+  });
+
+  it("tracks named prepared statements across turns in ShadowSession with zero 26000 or 42P05 errors", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vxpg-shadow-cross-turn-"));
+    tempDirs.push(dir);
+    const store = new StateStore(join(dir, "state.db"));
+    setupBranches(store, [
+      { name: "main", machineId: "mch_main", parentBranch: null },
+      { name: "cand-prep", machineId: "mch_prep", parentBranch: "main" },
+    ]);
+
+    const mock = makeShadowMockClient(async (_machineId, sql) => ({ rows: [`val:${sql}`] }));
+    const proxy = await startProxy({ client: mock.client, store, pgPort: 0, uiPort: 0, reaperIntervalMs: 60_000 });
+    proxies.push(proxy);
+
+    const tlsClient = await openTlsClient(proxy.pgPort, "main");
+    try {
+      // Turn 1 BEFORE shadow starts: Parse named statement "pgx_s1" on primary client session!
+      const parseFrame = encodePgFrame(
+        "P",
+        Buffer.concat([Buffer.from("pgx_s1\0SELECT 42\0", "utf8"), Buffer.alloc(2)]),
+      );
+      const bindFrame = encodePgFrame(
+        "B",
+        Buffer.concat([Buffer.from("\0pgx_s1\0", "utf8"), Buffer.alloc(6)]),
+      );
+      const execFrame = encodePgFrame("E", Buffer.concat([Buffer.from([0]), Buffer.alloc(4)]));
+      const syncFrame = encodePgFrame("S", Buffer.alloc(0));
+
+      // Parse + Bind + Execute in Turn 1 BEFORE shadow starts (so shadow has never seen Parse("pgx_s1")!)
+      const r1 = await tlsClient.sendRaw(Buffer.concat([parseFrame, bindFrame, execFrame, syncFrame]));
+      expect(r1.rows).toEqual(["val:SELECT 42"]);
+
+      // Now enable shadow and send Bind("pgx_s1") WITHOUT Parse in Turns 2 and 3!
+      await proxy.startShadow("main", "cand-prep");
+      const r2 = await tlsClient.sendRaw(Buffer.concat([bindFrame, execFrame, syncFrame]));
+      expect(r2.rows).toEqual(["val:SELECT 42"]);
+      const r3 = await tlsClient.sendRaw(Buffer.concat([bindFrame, execFrame, syncFrame]));
+      expect(r3.rows).toEqual(["val:SELECT 42"]);
+
+      const report = await proxy.drainShadow("main");
+      expect(report!.replayedQueries).toBe(2);
+      expect(report!.errorDivergences).toBe(0);
+      expect(report!.checksumDivergences).toBe(0);
     } finally {
       tlsClient.close();
     }

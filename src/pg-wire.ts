@@ -218,6 +218,14 @@ export function encodeSimpleQuery(sql: string): Buffer {
   return encodePgFrame("Q", Buffer.concat([Buffer.from(sql, "utf8"), Buffer.from([0])]));
 }
 
+export function encodeCloseStatement(name: string): Buffer {
+  return encodePgFrame("C", Buffer.concat([Buffer.from("S", "ascii"), Buffer.from(name, "utf8"), Buffer.from([0])]));
+}
+
+export function encodeSync(): Buffer {
+  return encodePgFrame("S", Buffer.alloc(0));
+}
+
 export function encodeTerminate(): Buffer {
   return encodePgFrame("X", Buffer.alloc(0));
 }

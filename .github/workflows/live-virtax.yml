@@ -136,6 +136,10 @@ jobs:
             --worker-mem-cmd "cat /proc/meminfo" \
             --out /tmp/ci-live-proof.json | tee /tmp/ci-live-proof.log
 
+          echo "=== Running live Linux kernel eBPF Hibernated TCP Keepalive + Ringbuf Wake Gate proof ==="
+          chmod +x scripts/prove-ebpf-hibernate-gate.sh
+          ./scripts/prove-ebpf-hibernate-gate.sh http://127.0.0.1:9464 "$VXPG_TAP_ADMIN_TOKEN" /tmp/ci-ebpf-hibernate-gate.json
+
           echo "=== Live /dev/virtax-control ABI v2 snapshot ==="
           curl -fsS http://127.0.0.1:9464/virtax-control | jq .
           echo "=== Live eBPF TCX tap stats after full proof ==="
@@ -156,9 +160,14 @@ jobs:
             .cowExtensionAndPrng.pressureAndMultiDb.buffersSkippedEvicted > 0 and
             .cowExtensionAndPrng.pressureAndMultiDb.sharedBlksRead == 0 and
             .cowExtensionAndPrng.pressureAndMultiDb.visibilityMapPagesSet > 0 and
+            .cowExtensionAndPrng.pressureAndMultiDb.relallvisibleUpdates > 0 and
+            .cowExtensionAndPrng.pressureAndMultiDb.indexOnlyScanWithoutAnalyze == true and
             .cowExtensionAndPrng.pressureAndMultiDb.indexOnlyScanHeapFetches == 0 and
             .cowExtensionAndPrng.pressureAndMultiDb.sharedCatalogBuffersScanned > 0 and
             .cowExtensionAndPrng.pressureAndMultiDb.opensslReseeds > 0 and
+            .cowExtensionAndPrng.prngEpochCheck.mmapEpochActive == true and
+            .cowExtensionAndPrng.prngEpochCheck.atforkAuthReseeds > 0 and
+            .cowExtensionAndPrng.prngEpochCheck.scramNonceCollisions == 0 and
             .cowExtensionAndPrng.virtaxControl.available == true and
             .cowExtensionAndPrng.ebpfActivePolicy.allPassed == true and
             .cowExtensionAndPrng.ebpfActivePolicy.targetedByMachineId == true and
@@ -173,12 +182,17 @@ jobs:
             .cowExtensionAndPrng.ebpfActivePolicy.guestMetadataAdminBlocked.eventsStatus403 == true and
             .cowExtensionAndPrng.ebpfActivePolicy.guestMetadataAdminBlocked.cowTelemetryStatus403 == true and
             .cowExtensionAndPrng.ebpfActivePolicy.guestMetadataAdminBlocked.identityStatus200NoSecretLeak == true and
+            .cowExtensionAndPrng.ebpfTap.netlinkActive == true and
+            .cowExtensionAndPrng.ebpfTap.ipv6AntiSpoofEnabled == true and
             .cowExtensionAndPrng.ebpfTap.attributedIfaces >= 2 and
             .cowExtensionAndPrng.liveCompaction.allPassed == true and
             .cowExtensionAndPrng.liveCompaction.compactionMethod == "pg_basebackup-vm2vm" and
             .cowExtensionAndPrng.liveCompaction.customRoleAndGrantsPreserved == true and
+            .cowExtensionAndPrng.liveCompaction.customGucWorkMemPreserved == true and
+            .cowExtensionAndPrng.liveCompaction.forkOffloadVerified == true and
             .cowExtensionAndPrng.liveCompaction.postCompactGenerationsReached >= 65
           ' /tmp/ci-live-proof.json >/dev/null
+          jq -e '.allPassed == true and .kernelKeepalivesAnswered >= 3 and .wakeEventsTotal >= 1 and .queryDeliveredOnRetransmitAfterWake == true' /tmp/ci-ebpf-hibernate-gate.json >/dev/null
 
           echo "## Live VirtaX L1 KVM Proof & Benchmark Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -199,6 +213,7 @@ jobs:
             /tmp/ci-live-bench.log
             /tmp/ci-live-proof.json
             /tmp/ci-live-proof.log
+            /tmp/ci-ebpf-hibernate-gate.json
             /tmp/vxpg-tap-probe.log
           if-no-files-found: ignore
 
@@ -231,12 +246,13 @@ jobs:
           sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
           make -C services/ebpf all
 
-      - name: Bootstrap stock VirtaX cluster on live KVM runner (0.1.25 put_away + overcommit=2.0)
+      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.26 put_away + keep=2GiB + overcommit=2.0)
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
           VXPG_ENABLE_PUT_AWAY: "1"
           VXPG_OVERCOMMIT: "2.0"
-          VXPG_PUT_AWAY_SIZE: "4GiB"
+          VXPG_PUT_AWAY_SIZE: "25GiB"
+          VXPG_PUT_AWAY_KEEP: "2GiB"
         run: |
           chmod +x scripts/ci-bootstrap-virtax.sh
           ./scripts/ci-bootstrap-virtax.sh "$IMAGE_TAG" "$HOME/virtax-ci"
@@ -285,7 +301,8 @@ jobs:
             .verifiedBranches == $n and
             .ramSavingsPctVsVirtual >= 70 and
             .virtaxControlAfterScan.available == true and
-            .virtaxControlAfterScan.dedupRatio > 2
+            .virtaxControlAfterScan.dedupRatio > 2 and
+            .virtaxControlAfterScan.heldPutAwayMiB > 0
           ' /tmp/ci-density50.json >/dev/null
 
           echo "## Live 50-Branch Warm CoW Density Proof" >> "$GITHUB_STEP_SUMMARY"
@@ -362,6 +379,7 @@ jobs:
           export VXPG_PG_IMAGE="ghcr.io/${REPO_LC}/pg17:${IMAGE_TAG}"
           export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 2-Worker Nested KVM NVMe-oF TCP (2x 4vCPU/5GiB)"
 
+          chmod +x scripts/kill-worker-vmm.sh
           node dist/cli.js init --force --memory 512
           node dist/cli.js doctor
           node dist/cli.js prove \
@@ -369,9 +387,10 @@ jobs:
             --clients "$EXP_L_CLIENTS" \
             --moves "$EXP_L_MOVES" \
             --failovers "$EXP_L_FAILOVERS" \
+            --kill-vmm-cmd "$PWD/scripts/kill-worker-vmm.sh {worker} {machineId}" \
             --out /tmp/ci-2worker-exp-l.json | tee /tmp/ci-2worker-exp-l.log
 
-          echo "=== Verifying 2-worker active-load Exp L (Hot-Standby RPO=0 + Auto-Rearm) assertions ==="
+          echo "=== Verifying 2-worker active-load Exp L (Real kill -9 virtax-vmm + Autonomous Hot-Standby RPO=0) assertions ==="
           jq -e --argjson m "$EXP_L_MOVES" --argjson f "$EXP_L_FAILOVERS" --argjson c "$EXP_L_CLIENTS" '
             .multiWorkerMoveAndFailover |
             .allPassed == true and
@@ -385,7 +404,7 @@ jobs:
             .ledgerConserved == true and
             .amcheckHeapCorruptions == 0 and
             .amcheckIndexOk == true and
-            (.failoverRuns | all(.walReplayMode == "hot-standby-sync-rpo0" and .rpoSeconds == 0 and (.postPointLostCommits // 0) == 0)) and
+            (.failoverRuns | all(.killMethod == "os-sigkill-virtax-vmm" and .autonomousFailover == true and .walReplayMode == "hot-standby-sync-rpo0" and .rpoSeconds == 0 and (.postPointLostCommits // 0) == 0)) and
             (if $f > 1 then (.failoverRuns[0:-1] | all(.rearmed == true)) else true end) and
             (.virtaxControlWorkers | length >= 2)
           ' /tmp/ci-2worker-exp-l.json >/dev/null

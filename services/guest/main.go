@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -46,6 +47,29 @@ type state struct {
 	lastForkAudit   *forkAudit
 	lastPreparedLSN string
 	lastPreparedAt  time.Time
+}
+
+// bumpMmapForkEpoch atomically advances the shared mmap'd fork-epoch page read by
+// vxpg_cow.so's pthread_atfork() and ClientAuthentication_hook BEFORE any SQL connection
+// or SCRAM/TLS handshake happens on a freshly thawed CoW fork.
+func bumpMmapForkEpoch() uint64 {
+	var maxEpoch uint64
+	for _, p := range []string{"/dev/shm/vxpg_fork_epoch", "/tmp/vxpg_fork_epoch"} {
+		f, err := os.OpenFile(p, os.O_RDWR, 0)
+		if err != nil {
+			continue
+		}
+		var buf [8]byte
+		_, _ = f.ReadAt(buf[:], 0)
+		next := binary.LittleEndian.Uint64(buf[:]) + 1
+		binary.LittleEndian.PutUint64(buf[:], next)
+		_, _ = f.WriteAt(buf[:], 0)
+		_ = f.Close()
+		if next > maxEpoch {
+			maxEpoch = next
+		}
+	}
+	return maxEpoch
 }
 
 func (s *state) setPrepared(lsn string, at time.Time) {
@@ -295,6 +319,9 @@ func (s *initGuestServer) Hook(ctx context.Context, req *initpb.HookRequest) (*i
 	case 1: // HOOK_AFTER_START_FROM_POINT
 		ev.Moment = "after-start-from-point"
 		s.st.clearPrepared()
+		// Immediately advance the mmap'd fork-epoch page so any backend forked for
+		// SCRAM/TLS authentication reseeds OpenSSL + pg_global_prng_state before ServerHello/nonce.
+		_ = bumpMmapForkEpoch()
 		// Refresh our true post-fork machine identity via vxpg-host WhoIs before stamping lineage.
 		newID, newName, whoIsErr := queryHostIdentity(hctx, cfg.HostServiceURL)
 		whoIsVerified := whoIsErr == nil && newID != ""

@@ -20,3 +20,13 @@ CREATE FUNCTION vxpg_cow_stats()
 RETURNS json
 AS 'MODULE_PATHNAME', 'vxpg_cow_stats'
 LANGUAGE C VOLATILE STRICT;
+
+CREATE FUNCTION vxpg_pagemap_reset()
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'vxpg_pagemap_reset'
+LANGUAGE C VOLATILE STRICT;
+
+CREATE FUNCTION vxpg_pagemap_breakdown()
+RETURNS json
+AS 'MODULE_PATHNAME', 'vxpg_pagemap_breakdown'
+LANGUAGE C VOLATILE STRICT;

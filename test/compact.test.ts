@@ -17,7 +17,10 @@ function makeDepthEnforcingClient() {
   const machineDepth = new Map<string, number>();
   const pointDepth = new Map<string, number>();
   const diskDepth = new Map<string, number>();
-  const machines = new Map<string, { id: string; name: string; phase: string; labels?: Record<string, string>; tags?: string[] }>();
+  const machines = new Map<
+    string,
+    { id: string; name: string; phase: string; devices?: Array<Record<string, unknown>>; labels?: Record<string, string>; tags?: string[] }
+  >();
   const points = new Map<string, { id: string; name: string; phase: string; bootDiskId: string; disks: { boot: string } }>();
   const disks = new Map<string, { id: string; name: string; frozen: boolean }>();
   const networks = new Map<string, { id: string; name: string }>();
@@ -33,6 +36,7 @@ function makeDepthEnforcingClient() {
     id: "mch_gen_0",
     name: "vxpg-gen-0",
     phase: "running",
+    devices: [{ kind: "net", name: "eth0", network: "net_shared", ip: "10.77.0.2", egress: false }],
     labels: { "vxpg.branch": "gen-0" },
     tags: ["vxpg"],
   });

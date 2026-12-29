@@ -9,6 +9,8 @@ export interface TableDiffRow {
   branchBRows: number | null;
   branchABytes: number | null;
   branchBBytes: number | null;
+  schemaChanged?: boolean;
+  writesChanged?: boolean;
   status: "same" | "changed" | "only-a" | "only-b";
 }
 
@@ -50,13 +52,18 @@ export function computeTableDiff(tablesA: TableMetric[], tablesB: TableMetric[])
         status: "only-b",
       };
     }
-    const status = a!.rowCount === b!.rowCount && a!.bytes === b!.bytes ? "same" : "changed";
+    const schemaChanged = Boolean(a!.schemaHash && b!.schemaHash && a!.schemaHash !== b!.schemaHash);
+    const writesChanged = Boolean(a!.writeSig && b!.writeSig && a!.writeSig !== b!.writeSig);
+    const status =
+      a!.rowCount === b!.rowCount && a!.bytes === b!.bytes && !schemaChanged && !writesChanged ? "same" : "changed";
     return {
       table: name,
       branchARows: a!.rowCount,
       branchBRows: b!.rowCount,
       branchABytes: a!.bytes,
       branchBBytes: b!.bytes,
+      ...(schemaChanged ? { schemaChanged: true } : {}),
+      ...(writesChanged ? { writesChanged: true } : {}),
       status,
     };
   });

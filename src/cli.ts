@@ -94,7 +94,7 @@ Usage:
   vxpg doctor [--json]
   vxpg reconcile [--apply] [--json]
   vxpg destroy <name>
-  vxpg proxy [--host 127.0.0.1] [--port 5432] [--ui-host 127.0.0.1] [--ui-port 7543] [--default main] [--api-token <tok>] [--enable-sql-console] [--no-tls] [--passthrough]
+  vxpg proxy [--host 127.0.0.1] [--port 5432] [--ui-host 127.0.0.1] [--ui-port 7543] [--default main] [--api-token <tok>] [--enable-sql-console] [--auto-failover] [--auto-rearm] [--fork-offload] [--no-tls] [--passthrough]
   vxpg bench [--runs 3] [--out bench-results.json]
   vxpg prove [--rows 450000] [--writers 8] [--trials 4] [--cache-pairs 6] [--density-count 12] [--memory 1024] [--shared-buffers 320MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--skip-cow-extension] [--skip-subscription] [--worker-mem-cmd "..."] [--out docs/proof-virtax-0.1.21.json]
   vxpg prove-density50 [--count 50] [--memory 512] [--rows 200000] [--shared-buffers 128MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--out docs/proof-density50.json]
@@ -418,9 +418,12 @@ async function main(): Promise<void> {
               movesCount?: number;
               failoversCount?: number;
               rpo0?: boolean;
+              killVmmCmd?: string;
             }) => Promise<{ allPassed: boolean; workerCount: number } & Record<string, unknown>>;
           }>("prove-v7");
           const out = typeof flags.out === "string" ? flags.out : "docs/proof-exp-l-2worker-ci.json";
+          const killVmmCmd =
+            typeof flags["kill-vmm-cmd"] === "string" ? flags["kill-vmm-cmd"] : process.env.VXPG_KILL_VMM_CMD;
           const ver = await client.cluster.version();
           const provenance = await collectProvenance(client);
           await ensureBaseTemplate(client, store, { cpus: 1, memoryMiB: 384 });
@@ -430,6 +433,9 @@ async function main(): Promise<void> {
             pgPort: 0,
             uiPort: 0,
             reaperIntervalMs: 600_000,
+            ...(killVmmCmd
+              ? { autoFailover: { enabled: true, probeIntervalMs: 250, failureThreshold: 1, autoRearm: true } }
+              : {}),
           });
           try {
             const stamp = Date.now().toString(36).slice(-4);
@@ -442,6 +448,7 @@ async function main(): Promise<void> {
               movesCount: flags.moves ? Number(flags.moves) : 5,
               failoversCount: flags.failovers ? Number(flags.failovers) : 3,
               rpo0: !Boolean(flags["no-rpo0"]),
+              ...(killVmmCmd ? { killVmmCmd } : {}),
             });
             const payload = {
               timestamp: new Date().toISOString(),
@@ -791,6 +798,9 @@ async function main(): Promise<void> {
         const mode = flags.passthrough ? "passthrough" : "multiplex";
         const apiToken = typeof flags["api-token"] === "string" ? flags["api-token"] : process.env.VXPG_API_TOKEN;
         const enableSqlConsole = Boolean(flags["enable-sql-console"]);
+        const autoFailoverEnabled = Boolean(flags["auto-failover"]);
+        const autoRearmEnabled = Boolean(flags["auto-rearm"]);
+        const enableForkOffload = Boolean(flags["fork-offload"]);
         const running = await startProxy({
           client,
           store,
@@ -803,6 +813,10 @@ async function main(): Promise<void> {
           mode,
           apiToken,
           enableSqlConsole,
+          ...(autoFailoverEnabled
+            ? { autoFailover: { enabled: true, autoRearm: autoRearmEnabled, probeIntervalMs: 500, failureThreshold: 2 } }
+            : {}),
+          enableForkOffload,
         });
         console.log(
           `vxpg Postgres proxy listening on ${pgHost}:${running.pgPort} (mode=${running.mode}, tls=${running.tlsEnabled ? "on" : "off"})`,

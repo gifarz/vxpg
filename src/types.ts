@@ -168,6 +168,10 @@ export interface TableMetric {
   name: string;
   rowCount: number;
   bytes: number;
+  schemaHash?: string;
+  writeSig?: string;
+  relPages?: number;
+  relAllVisible?: number;
 }
 
 export interface GuestMetricsResponse {
@@ -195,6 +199,8 @@ export interface ProxyEvent {
     | "promote"
     | "move"
     | "failover"
+    | "autonomous-failover"
+    | "fork-offload"
     | "compact"
     | "shadow-start"
     | "shadow-stop"

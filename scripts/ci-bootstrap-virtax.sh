@@ -76,9 +76,26 @@ ADMIN_TOKEN="${VXPG_HOST_ADMIN_TOKEN:-$(openssl rand -hex 32)}"
 PUT_AWAY_CFG=""
 if [ "${VXPG_ENABLE_PUT_AWAY:-0}" = "1" ]; then
   OVERCOMMIT="${VXPG_OVERCOMMIT:-2.0}"
-  PUT_AWAY_SIZE="${VXPG_PUT_AWAY_SIZE:-4GiB}"
-  PUT_AWAY_CFG="overcommit = ${OVERCOMMIT}
-put_away = { file = \"/var/lib/virtax/put-away\", size = \"${PUT_AWAY_SIZE}\" }"
+  PUT_AWAY_SIZE="${VXPG_PUT_AWAY_SIZE:-24GiB}"
+  PUT_AWAY_FILE="/var/lib/virtax/put-away"
+  # Prefer /mnt when it is a real block filesystem (never tmpfs) with more free space than /.
+  if [ -d /mnt ]; then
+    MNT_FSTYPE=$(df -T /mnt 2>/dev/null | awk 'NR==2{print $2}' || echo "")
+    ROOT_AVAIL=$(df -BG --output=avail / 2>/dev/null | tail -n1 | tr -dc '0-9' || echo 0)
+    MNT_AVAIL=$(df -BG --output=avail /mnt 2>/dev/null | tail -n1 | tr -dc '0-9' || echo 0)
+    if [ "$MNT_FSTYPE" != "tmpfs" ] && [ "${MNT_AVAIL:-0}" -gt "${ROOT_AVAIL:-0}" ]; then
+      PUT_AWAY_FILE="/mnt/virtax-put-away"
+    fi
+  fi
+  echo "Configuring virtax put_away: file=${PUT_AWAY_FILE} size=${PUT_AWAY_SIZE} keep=${VXPG_PUT_AWAY_KEEP:-default} overcommit=${OVERCOMMIT}"
+  df -h / /mnt 2>/dev/null || df -h /
+  if [ -n "${VXPG_PUT_AWAY_KEEP:-}" ]; then
+    PUT_AWAY_CFG="overcommit = ${OVERCOMMIT}
+put_away = { file = \"${PUT_AWAY_FILE}\", size = \"${PUT_AWAY_SIZE}\", keep = \"${VXPG_PUT_AWAY_KEEP}\" }"
+  else
+    PUT_AWAY_CFG="overcommit = ${OVERCOMMIT}
+put_away = { file = \"${PUT_AWAY_FILE}\", size = \"${PUT_AWAY_SIZE}\" }"
+  fi
 fi
 
 cat > "$CLUSTER_DIR/cluster.toml" <<EOF

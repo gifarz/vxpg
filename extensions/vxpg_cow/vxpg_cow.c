@@ -44,8 +44,12 @@
 
 #include "postgres.h"
 
+#include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -54,16 +58,19 @@
 #include <openssl/rand.h>
 #endif
 
+#include "access/genam.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/itup.h"
 #include "access/nbtree.h"
 #include "access/relation.h"
+#include "access/skey.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/transam.h"
 #include "access/visibilitymap.h"
 #include "access/xlog.h"
+#include "catalog/indexing.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_tablespace_d.h"
@@ -73,6 +80,7 @@
 #include "executor/instrument.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
+#include "libpq/auth.h"
 #include "miscadmin.h"
 #include "parser/analyze.h"
 #include "port/atomics.h"
@@ -85,6 +93,7 @@
 #include "storage/shmem.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/hsearch.h"
 #include "utils/rel.h"
 #include "utils/relmapper.h"
@@ -99,12 +108,21 @@ PG_FUNCTION_INFO_V1(vxpg_scrub_shared_buffers);
 PG_FUNCTION_INFO_V1(vxpg_bump_fork_epoch);
 PG_FUNCTION_INFO_V1(vxpg_reseed_prng);
 PG_FUNCTION_INFO_V1(vxpg_cow_stats);
+PG_FUNCTION_INFO_V1(vxpg_pagemap_reset);
+PG_FUNCTION_INFO_V1(vxpg_pagemap_breakdown);
+
+#define VXPG_EPOCH_MMAP_PRIMARY  "/dev/shm/vxpg_fork_epoch"
+#define VXPG_EPOCH_MMAP_FALLBACK "/tmp/vxpg_fork_epoch"
+#define VXPG_PM_SOFT_DIRTY       (UINT64_C(1) << 55)
+#define VXPG_PM_PRESENT          (UINT64_C(1) << 63)
 
 typedef struct VxpgCowShmem
 {
 	pg_atomic_uint64 fork_epoch;
 	pg_atomic_uint64 backends_reseeded;
 	pg_atomic_uint64 openssl_reseeds;
+	pg_atomic_uint64 atfork_auth_reseeds;
+	pg_atomic_uint64 client_auth_reseeds;
 	pg_atomic_uint64 last_buffers_scanned;
 	pg_atomic_uint64 last_heap_buffers_scanned;
 	pg_atomic_uint64 last_shared_catalog_buffers_scanned;
@@ -115,6 +133,7 @@ typedef struct VxpgCowShmem
 	pg_atomic_uint64 last_shared_blks_read;
 	pg_atomic_uint64 last_tuples_hinted;
 	pg_atomic_uint64 last_vm_pages_set;
+	pg_atomic_uint64 last_relallvisible_updates;
 	pg_atomic_uint64 last_index_pages_scanned;
 	pg_atomic_uint64 last_index_tuples_hinted;
 	pg_atomic_uint64 last_relations_visited;
@@ -142,13 +161,63 @@ typedef struct ResidentPage
 } ResidentPage;
 
 static VxpgCowShmem *vxpg_shmem = NULL;
+static volatile uint64 *vxpg_mmap_epoch = NULL;
 static uint64 local_fork_epoch = 0;
+static uint64 local_crypto_epoch = 0;
 
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
+static ClientAuthentication_hook_type prev_client_auth_hook = NULL;
 static post_parse_analyze_hook_type prev_post_parse_analyze_hook = NULL;
 static ExecutorStart_hook_type prev_executor_start_hook = NULL;
 static ProcessUtility_hook_type prev_process_utility_hook = NULL;
+
+static void
+vxpg_init_mmap_epoch(void)
+{
+	const char *paths[2] = {VXPG_EPOCH_MMAP_PRIMARY, VXPG_EPOCH_MMAP_FALLBACK};
+
+	if (vxpg_mmap_epoch != NULL)
+		return;
+
+	for (int i = 0; i < 2; i++)
+	{
+		int			fd = open(paths[i], O_CREAT | O_RDWR, 0666);
+
+		if (fd < 0)
+			continue;
+		(void) fchmod(fd, 0666);
+		if (ftruncate(fd, 4096) == 0)
+		{
+			void	   *ptr = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+
+			if (ptr != MAP_FAILED)
+			{
+				vxpg_mmap_epoch = (volatile uint64 *) ptr;
+				close(fd);
+				return;
+			}
+		}
+		close(fd);
+	}
+}
+
+static uint64
+vxpg_read_current_fork_epoch(void)
+{
+	uint64		ep = 0;
+
+	if (vxpg_shmem != NULL)
+		ep = pg_atomic_read_u64(&vxpg_shmem->fork_epoch);
+	if (vxpg_mmap_epoch != NULL)
+	{
+		uint64		mep = __atomic_load_n(vxpg_mmap_epoch, __ATOMIC_ACQUIRE);
+
+		if (mep > ep)
+			ep = mep;
+	}
+	return ep;
+}
 
 static bool
 vxpg_kernel_getrandom(void *buf, size_t len)
@@ -171,14 +240,17 @@ vxpg_kernel_getrandom(void *buf, size_t len)
 #endif
 }
 
+/*
+ * Async-safe post-fork cryptographic reseed invoked from pthread_atfork() inside
+ * newly forked PostgreSQL backends BEFORE TLS ServerHello.random and BEFORE
+ * SCRAM-SHA-256 server nonces are generated (no PG MemoryContext/fmgr calls).
+ */
 static bool
-vxpg_reseed_current_backend(void)
+vxpg_reseed_crypto_only(uint64 *sql_bits_out)
 {
 	unsigned char os_entropy[48];
 	uint64		seed_global = 0;
 	uint64		seed_sql_bits = 0;
-	double		u01;
-	double		seed_float;
 
 	if (!vxpg_kernel_getrandom(os_entropy, sizeof(os_entropy)))
 	{
@@ -186,11 +258,6 @@ vxpg_reseed_current_backend(void)
 			return false;
 	}
 
-	/*
-	 * 1. Force OpenSSL CSPRNG / DRBG reseed with fresh guest-kernel entropy.
-	 *    Because VirtaX CoW VM forks keep identical PIDs across sibling VMs,
-	 *    OpenSSL's PID-change fork detection does not fire automatically.
-	 */
 #ifdef USE_OPENSSL
 	RAND_add(os_entropy, 32, 32.0);
 	(void) RAND_poll();
@@ -201,12 +268,44 @@ vxpg_reseed_current_backend(void)
 	memcpy(&seed_global, os_entropy + 32, sizeof(seed_global));
 	memcpy(&seed_sql_bits, os_entropy + 40, sizeof(seed_sql_bits));
 
-	/* 2. Reseed PostgreSQL internal process-wide PRNG state. */
 	pg_prng_seed(&pg_global_prng_state, seed_global);
 
+	if (sql_bits_out != NULL)
+		*sql_bits_out = seed_sql_bits;
+	return true;
+}
+
+static void
+vxpg_atfork_child(void)
+{
+	uint64		cur_epoch = vxpg_read_current_fork_epoch();
+
+	if (cur_epoch != local_crypto_epoch || cur_epoch > 0)
+	{
+		if (vxpg_reseed_crypto_only(NULL))
+		{
+			local_crypto_epoch = cur_epoch;
+			if (vxpg_shmem != NULL)
+				pg_atomic_add_fetch_u64(&vxpg_shmem->atfork_auth_reseeds, 1);
+		}
+	}
+}
+
+static bool
+vxpg_reseed_current_backend(void)
+{
+	uint64		seed_sql_bits = 0;
+	double		u01;
+	double		seed_float;
+
+	if (!vxpg_reseed_crypto_only(&seed_sql_bits))
+		return false;
+
+	local_crypto_epoch = vxpg_read_current_fork_epoch();
+
 	/*
-	 * 3. Reseed PostgreSQL 17 SQL pseudorandomfuncs.c private prng_state via
-	 *    setseed(float8 in [-1.0, 1.0]). Map 53 uniform random bits to [-1, 1).
+	 * Reseed PostgreSQL 17 SQL pseudorandomfuncs.c private prng_state via
+	 * setseed(float8 in [-1.0, 1.0]). Map 53 uniform random bits to [-1, 1).
 	 */
 	u01 = (double) (seed_sql_bits >> 11) * (1.0 / 9007199254740992.0);
 	seed_float = (u01 * 2.0) - 1.0;
@@ -222,19 +321,18 @@ vxpg_reseed_current_backend(void)
 static void
 vxpg_maybe_reseed_backend(void)
 {
-	uint64		cur_epoch;
+	uint64		cur_epoch = vxpg_read_current_fork_epoch();
 
-	if (vxpg_shmem == NULL)
+	if (cur_epoch == 0)
 		return;
-
-	cur_epoch = pg_atomic_read_u64(&vxpg_shmem->fork_epoch);
 
 	if (cur_epoch != local_fork_epoch)
 	{
 		if (vxpg_reseed_current_backend())
 		{
 			local_fork_epoch = cur_epoch;
-			pg_atomic_add_fetch_u64(&vxpg_shmem->backends_reseeded, 1);
+			if (vxpg_shmem != NULL)
+				pg_atomic_add_fetch_u64(&vxpg_shmem->backends_reseeded, 1);
 		}
 	}
 }
@@ -265,6 +363,8 @@ vxpg_shmem_startup(void)
 		pg_atomic_init_u64(&vxpg_shmem->fork_epoch, 0);
 		pg_atomic_init_u64(&vxpg_shmem->backends_reseeded, 0);
 		pg_atomic_init_u64(&vxpg_shmem->openssl_reseeds, 0);
+		pg_atomic_init_u64(&vxpg_shmem->atfork_auth_reseeds, 0);
+		pg_atomic_init_u64(&vxpg_shmem->client_auth_reseeds, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_buffers_scanned, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_heap_buffers_scanned, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_shared_catalog_buffers_scanned, 0);
@@ -275,12 +375,37 @@ vxpg_shmem_startup(void)
 		pg_atomic_init_u64(&vxpg_shmem->last_shared_blks_read, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_tuples_hinted, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_vm_pages_set, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_relallvisible_updates, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_index_pages_scanned, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_index_tuples_hinted, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_relations_visited, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_elapsed_us, 0);
 	}
 	LWLockRelease(AddinShmemInitLock);
+}
+
+static void
+vxpg_client_auth(Port *port, int status)
+{
+	uint64		cur_epoch = vxpg_read_current_fork_epoch();
+
+	if (cur_epoch != local_crypto_epoch)
+	{
+		if (vxpg_reseed_crypto_only(NULL))
+		{
+			local_crypto_epoch = cur_epoch;
+			if (vxpg_shmem != NULL)
+				pg_atomic_add_fetch_u64(&vxpg_shmem->client_auth_reseeds, 1);
+		}
+	}
+	else if (cur_epoch > 0 && vxpg_shmem != NULL)
+	{
+		/* pthread_atfork already reseeded OpenSSL/pg_global_prng_state before SCRAM/TLS */
+		pg_atomic_add_fetch_u64(&vxpg_shmem->client_auth_reseeds, 1);
+	}
+
+	if (prev_client_auth_hook)
+		prev_client_auth_hook(port, status);
 }
 
 static void
@@ -330,11 +455,17 @@ _PG_init(void)
 	if (!process_shared_preload_libraries_in_progress)
 		return;
 
+	vxpg_init_mmap_epoch();
+	(void) pthread_atfork(NULL, NULL, vxpg_atfork_child);
+
 	prev_shmem_request_hook = shmem_request_hook;
 	shmem_request_hook = vxpg_shmem_request;
 
 	prev_shmem_startup_hook = shmem_startup_hook;
 	shmem_startup_hook = vxpg_shmem_startup;
+
+	prev_client_auth_hook = ClientAuthentication_hook;
+	ClientAuthentication_hook = vxpg_client_auth;
 
 	prev_post_parse_analyze_hook = post_parse_analyze_hook;
 	post_parse_analyze_hook = vxpg_post_parse_analyze;
@@ -555,6 +686,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	uint64		buffers_skipped_rewrite = 0;
 	uint64		tuples_hinted = 0;
 	uint64		vm_pages_set = 0;
+	uint64		relallvisible_updates = 0;
 	uint64		index_pages_scanned = 0;
 	uint64		index_tuples_hinted = 0;
 	uint64		relations_visited = 0;
@@ -773,6 +905,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 									   rel->rd_rel->relkind == RELKIND_MATVIEW));
 			TransactionId oldestXmin = can_set_vm ? GetOldestNonRemovableTransactionId(rel) : InvalidTransactionId;
 			Buffer		vmbuf = InvalidBuffer;
+			uint64		rel_vm_pages_set = 0;
 
 			if (rel->rd_rel->relam != HEAP_TABLE_AM_OID ||
 				(rel->rd_rel->relkind != RELKIND_RELATION &&
@@ -888,6 +1021,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 											  vmbuf, cutoff_xid, VISIBILITYMAP_ALL_VISIBLE);
 							END_CRIT_SECTION();
 							vm_pages_set++;
+							rel_vm_pages_set++;
 						}
 						LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 					}
@@ -898,6 +1032,63 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 
 			if (BufferIsValid(vmbuf))
 				ReleaseBuffer(vmbuf);
+
+			/*
+			 * Update pg_class.relallvisible (and stale relpages) in-place using PostgreSQL's
+			 * canonical systable_inplace_update_* path so forked branches choose Index Only
+			 * Scan (Heap Fetches: 0) natively without running VACUUM or post-fork ANALYZE
+			 * (eliminating post-fork pg_class catalog CoW writes).
+			 */
+			if (can_set_vm && rel_vm_pages_set > 0)
+			{
+				BlockNumber all_visible = 0;
+				BlockNumber all_frozen = 0;
+				Relation	pg_class_rel;
+				ScanKeyData key[1];
+				HeapTuple	ctup = NULL;
+				void	   *inplace_state = NULL;
+
+				visibilitymap_count(rel, &all_visible, &all_frozen);
+				pg_class_rel = table_open(RelationRelationId, RowExclusiveLock);
+				ScanKeyInit(&key[0],
+							Anum_pg_class_oid,
+							BTEqualStrategyNumber,
+							F_OIDEQ,
+							ObjectIdGetDatum(relid));
+				systable_inplace_update_begin(pg_class_rel, ClassOidIndexId, true,
+											  NULL, 1, key, &ctup, &inplace_state);
+				if (HeapTupleIsValid(ctup))
+				{
+					Form_pg_class pgcform = (Form_pg_class) GETSTRUCT(ctup);
+					bool		cat_dirty = false;
+
+					if (pgcform->relallvisible < (int32) all_visible)
+					{
+						pgcform->relallvisible = (int32) all_visible;
+						cat_dirty = true;
+					}
+					if (pgcform->relpages < (int32) nblocks)
+					{
+						pgcform->relpages = (int32) nblocks;
+						cat_dirty = true;
+					}
+					if (cat_dirty)
+					{
+						systable_inplace_update_finish(inplace_state, ctup);
+						relallvisible_updates++;
+					}
+					else
+					{
+						systable_inplace_update_cancel(inplace_state);
+					}
+					heap_freetuple(ctup);
+				}
+				else if (inplace_state != NULL)
+				{
+					systable_inplace_update_cancel(inplace_state);
+				}
+				table_close(pg_class_rel, RowExclusiveLock);
+			}
 		}
 		else if (kind == VXPG_RELKIND_BTREE)
 		{
@@ -1067,6 +1258,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		pg_atomic_write_u64(&vxpg_shmem->last_shared_blks_read, shared_blks_read);
 		pg_atomic_write_u64(&vxpg_shmem->last_tuples_hinted, tuples_hinted);
 		pg_atomic_write_u64(&vxpg_shmem->last_vm_pages_set, vm_pages_set);
+		pg_atomic_write_u64(&vxpg_shmem->last_relallvisible_updates, relallvisible_updates);
 		pg_atomic_write_u64(&vxpg_shmem->last_index_pages_scanned, index_pages_scanned);
 		pg_atomic_write_u64(&vxpg_shmem->last_index_tuples_hinted, index_tuples_hinted);
 		pg_atomic_write_u64(&vxpg_shmem->last_relations_visited, relations_visited);
@@ -1085,6 +1277,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					 ",\"sharedBlksRead\":" UINT64_FORMAT
 					 ",\"tuplesHinted\":" UINT64_FORMAT
 					 ",\"visibilityMapPagesSet\":" UINT64_FORMAT
+					 ",\"relallvisibleUpdates\":" UINT64_FORMAT
 					 ",\"indexPagesScanned\":" UINT64_FORMAT
 					 ",\"indexTuplesHinted\":" UINT64_FORMAT
 					 ",\"relationsVisited\":" UINT64_FORMAT
@@ -1100,6 +1293,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					 shared_blks_read,
 					 tuples_hinted,
 					 vm_pages_set,
+					 relallvisible_updates,
 					 index_pages_scanned,
 					 index_tuples_hinted,
 					 relations_visited,
@@ -1121,15 +1315,23 @@ vxpg_bump_fork_epoch(PG_FUNCTION_ARGS)
 
 	if (vxpg_shmem != NULL)
 	{
-		next_epoch = pg_atomic_add_fetch_u64(&vxpg_shmem->fork_epoch, 1);
+		uint64		cur = vxpg_read_current_fork_epoch();
+
+		next_epoch = cur + 1;
+		pg_atomic_write_u64(&vxpg_shmem->fork_epoch, next_epoch);
+		if (vxpg_mmap_epoch != NULL)
+			__atomic_store_n(vxpg_mmap_epoch, next_epoch, __ATOMIC_RELEASE);
 		if (vxpg_reseed_current_backend())
 		{
 			local_fork_epoch = next_epoch;
+			local_crypto_epoch = next_epoch;
 			pg_atomic_add_fetch_u64(&vxpg_shmem->backends_reseeded, 1);
 		}
 	}
 	else
 	{
+		if (vxpg_mmap_epoch != NULL)
+			next_epoch = __atomic_add_fetch(vxpg_mmap_epoch, 1, __ATOMIC_ACQ_REL);
 		(void) vxpg_reseed_current_backend();
 	}
 
@@ -1143,19 +1345,142 @@ vxpg_reseed_prng(PG_FUNCTION_ARGS)
 
 	if (ok && vxpg_shmem != NULL)
 	{
-		local_fork_epoch = pg_atomic_read_u64(&vxpg_shmem->fork_epoch);
+		uint64		ep = vxpg_read_current_fork_epoch();
+
+		local_fork_epoch = ep;
+		local_crypto_epoch = ep;
 		pg_atomic_add_fetch_u64(&vxpg_shmem->backends_reseeded, 1);
 	}
 	PG_RETURN_BOOL(ok);
 }
 
 Datum
+vxpg_pagemap_reset(PG_FUNCTION_ARGS)
+{
+	int			fd;
+	ssize_t		n;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be superuser to call vxpg_pagemap_reset")));
+
+	fd = open("/proc/self/clear_refs", O_WRONLY);
+	if (fd < 0)
+		PG_RETURN_BOOL(false);
+
+	n = write(fd, "4\n", 2);
+	close(fd);
+	PG_RETURN_BOOL(n == 2);
+}
+
+static bool
+vxpg_scan_pagemap_range(int pm_fd,
+						uintptr_t start_va,
+						size_t len_bytes,
+						size_t page_size,
+						uint64 *total_pages_out,
+						uint64 *present_pages_out,
+						uint64 *soft_dirty_pages_out)
+{
+	uintptr_t	aligned_start = start_va & ~((uintptr_t) page_size - 1);
+	uintptr_t	aligned_end = (start_va + len_bytes + page_size - 1) & ~((uintptr_t) page_size - 1);
+	uint64		total_pages = (uint64) ((aligned_end - aligned_start) / page_size);
+	uint64		present = 0;
+	uint64		soft_dirty = 0;
+	uint64		buf[512];
+	uint64		vpn = (uint64) (aligned_start / page_size);
+	uint64		done = 0;
+
+	while (done < total_pages)
+	{
+		uint64		chunk = total_pages - done;
+		off_t		off;
+		ssize_t		got;
+
+		if (chunk > 512)
+			chunk = 512;
+		off = (off_t) ((vpn + done) * sizeof(uint64));
+		got = pread(pm_fd, buf, (size_t) (chunk * sizeof(uint64)), off);
+		if (got <= 0)
+			return false;
+		for (size_t i = 0; i < (size_t) got / sizeof(uint64); i++)
+		{
+			if (buf[i] & VXPG_PM_PRESENT)
+				present++;
+			if (buf[i] & VXPG_PM_SOFT_DIRTY)
+				soft_dirty++;
+		}
+		done += (uint64) ((size_t) got / sizeof(uint64));
+	}
+
+	*total_pages_out = total_pages;
+	*present_pages_out = present;
+	*soft_dirty_pages_out = soft_dirty;
+	return true;
+}
+
+Datum
+vxpg_pagemap_breakdown(PG_FUNCTION_ARGS)
+{
+	StringInfoData out;
+	long		ps = sysconf(_SC_PAGESIZE);
+	size_t		page_size = (ps > 0) ? (size_t) ps : 4096;
+	int			pm_fd;
+	size_t		blocks_bytes = (size_t) NBuffers * (size_t) BLCKSZ;
+	size_t		descs_bytes = (size_t) NBuffers * sizeof(BufferDescPadded);
+	uint64		blk_pages = 0, blk_present = 0, blk_dirty = 0;
+	uint64		desc_pages = 0, desc_present = 0, desc_dirty = 0;
+	bool		ok = false;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be superuser to call vxpg_pagemap_breakdown")));
+
+	pm_fd = open("/proc/self/pagemap", O_RDONLY);
+	if (pm_fd >= 0 && BufferBlocks != NULL && BufferDescriptors != NULL)
+	{
+		bool		ok1 = vxpg_scan_pagemap_range(pm_fd, (uintptr_t) BufferBlocks, blocks_bytes, page_size,
+												  &blk_pages, &blk_present, &blk_dirty);
+		bool		ok2 = vxpg_scan_pagemap_range(pm_fd, (uintptr_t) BufferDescriptors, descs_bytes, page_size,
+												  &desc_pages, &desc_present, &desc_dirty);
+
+		ok = ok1 && ok2;
+		close(pm_fd);
+	}
+	else if (pm_fd >= 0)
+	{
+		close(pm_fd);
+	}
+
+	initStringInfo(&out);
+	appendStringInfo(&out,
+					 "{\"supported\":%s"
+					 ",\"pageBytes\":%zu"
+					 ",\"nBuffers\":%d"
+					 ",\"bufferBlocks\":{\"bytes\":%zu,\"pages\":" UINT64_FORMAT ",\"presentPages\":" UINT64_FORMAT ",\"softDirtyPages\":" UINT64_FORMAT ",\"softDirtyMiB\":%.3f}"
+					 ",\"bufferDescriptors\":{\"bytes\":%zu,\"pages\":" UINT64_FORMAT ",\"presentPages\":" UINT64_FORMAT ",\"softDirtyPages\":" UINT64_FORMAT ",\"softDirtyMiB\":%.3f}}",
+					 ok ? "true" : "false",
+					 page_size,
+					 NBuffers,
+					 blocks_bytes, blk_pages, blk_present, blk_dirty,
+					 (double) (blk_dirty * page_size) / (1024.0 * 1024.0),
+					 descs_bytes, desc_pages, desc_present, desc_dirty,
+					 (double) (desc_dirty * page_size) / (1024.0 * 1024.0));
+
+	PG_RETURN_DATUM(DirectFunctionCall1(json_in, CStringGetDatum(out.data)));
+}
+
+Datum
 vxpg_cow_stats(PG_FUNCTION_ARGS)
 {
 	StringInfoData out;
-	uint64		epoch = 0;
+	uint64		epoch = vxpg_read_current_fork_epoch();
 	uint64		reseeded = 0;
 	uint64		openssl_reseeds = 0;
+	uint64		atfork_auth_reseeds = 0;
+	uint64		client_auth_reseeds = 0;
 	uint64		scanned = 0;
 	uint64		heap_scanned = 0;
 	uint64		shared_cat_scanned = 0;
@@ -1166,6 +1491,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 	uint64		blks_read = 0;
 	uint64		hinted = 0;
 	uint64		vm_set = 0;
+	uint64		relallvisible_updates = 0;
 	uint64		idx_scanned = 0;
 	uint64		idx_hinted = 0;
 	uint64		rels = 0;
@@ -1173,9 +1499,10 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 
 	if (vxpg_shmem != NULL)
 	{
-		epoch = pg_atomic_read_u64(&vxpg_shmem->fork_epoch);
 		reseeded = pg_atomic_read_u64(&vxpg_shmem->backends_reseeded);
 		openssl_reseeds = pg_atomic_read_u64(&vxpg_shmem->openssl_reseeds);
+		atfork_auth_reseeds = pg_atomic_read_u64(&vxpg_shmem->atfork_auth_reseeds);
+		client_auth_reseeds = pg_atomic_read_u64(&vxpg_shmem->client_auth_reseeds);
 		scanned = pg_atomic_read_u64(&vxpg_shmem->last_buffers_scanned);
 		heap_scanned = pg_atomic_read_u64(&vxpg_shmem->last_heap_buffers_scanned);
 		shared_cat_scanned = pg_atomic_read_u64(&vxpg_shmem->last_shared_catalog_buffers_scanned);
@@ -1186,6 +1513,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 		blks_read = pg_atomic_read_u64(&vxpg_shmem->last_shared_blks_read);
 		hinted = pg_atomic_read_u64(&vxpg_shmem->last_tuples_hinted);
 		vm_set = pg_atomic_read_u64(&vxpg_shmem->last_vm_pages_set);
+		relallvisible_updates = pg_atomic_read_u64(&vxpg_shmem->last_relallvisible_updates);
 		idx_scanned = pg_atomic_read_u64(&vxpg_shmem->last_index_pages_scanned);
 		idx_hinted = pg_atomic_read_u64(&vxpg_shmem->last_index_tuples_hinted);
 		rels = pg_atomic_read_u64(&vxpg_shmem->last_relations_visited);
@@ -1195,10 +1523,14 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 	initStringInfo(&out);
 	appendStringInfo(&out,
 					 "{\"shmemActive\":%s"
+					 ",\"mmapEpochActive\":%s"
 					 ",\"forkEpoch\":" UINT64_FORMAT
 					 ",\"localForkEpoch\":" UINT64_FORMAT
+					 ",\"localCryptoEpoch\":" UINT64_FORMAT
 					 ",\"backendsReseeded\":" UINT64_FORMAT
 					 ",\"opensslReseeds\":" UINT64_FORMAT
+					 ",\"atforkAuthReseeds\":" UINT64_FORMAT
+					 ",\"clientAuthReseeds\":" UINT64_FORMAT
 					 ",\"lastBuffersScanned\":" UINT64_FORMAT
 					 ",\"lastHeapBuffersScanned\":" UINT64_FORMAT
 					 ",\"lastSharedCatalogBuffersScanned\":" UINT64_FORMAT
@@ -1209,15 +1541,20 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 ",\"lastSharedBlksRead\":" UINT64_FORMAT
 					 ",\"lastTuplesHinted\":" UINT64_FORMAT
 					 ",\"lastVisibilityMapPagesSet\":" UINT64_FORMAT
+					 ",\"lastRelallvisibleUpdates\":" UINT64_FORMAT
 					 ",\"lastIndexPagesScanned\":" UINT64_FORMAT
 					 ",\"lastIndexTuplesHinted\":" UINT64_FORMAT
 					 ",\"lastRelationsVisited\":" UINT64_FORMAT
 					 ",\"lastElapsedMs\":%.3f}",
 					 (vxpg_shmem != NULL) ? "true" : "false",
+					 (vxpg_mmap_epoch != NULL) ? "true" : "false",
 					 epoch,
 					 local_fork_epoch,
+					 local_crypto_epoch,
 					 reseeded,
 					 openssl_reseeds,
+					 atfork_auth_reseeds,
+					 client_auth_reseeds,
 					 scanned,
 					 heap_scanned,
 					 shared_cat_scanned,
@@ -1228,6 +1565,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 blks_read,
 					 hinted,
 					 vm_set,
+					 relallvisible_updates,
 					 idx_scanned,
 					 idx_hinted,
 					 rels,

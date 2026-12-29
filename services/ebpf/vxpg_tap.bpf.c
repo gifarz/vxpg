@@ -1,36 +1,25 @@
 //go:build ignore
 // SPDX-License-Identifier: GPL-2.0 OR MIT
 /*
- * vxpg_tap.bpf.c — Stateful CO-RE eBPF TCX default-deny firewall & telemetry probe
- * for Virtax microVM TAP interfaces (IPv4 + IPv6).
+ * vxpg_tap.bpf.c — Stateful CO-RE eBPF TCX default-deny firewall, telemetry probe,
+ * and kernel-level hibernated TCP keepalive offload + ringbuf wake gate for virtax
+ * microVM TAP interfaces (IPv4 + IPv6).
  *
- * Attaches at TCX ingress (VM -> host) + egress (host -> VM) with link.Head():
- *   1. Lock-free per-CPU telemetry in BPF_MAP_TYPE_PERCPU_HASH (tap_stats, keyed by
- *      skb->ifindex, 136 bytes):
- *        - PostgreSQL wire traffic (TCP port 5432, IPv4 & IPv6): rx/tx bytes,
- *          packets, TCP RST count, and monotonic last_pg_ns for kernel-level
- *          auto-hibernate idle metering.
- *        - All TCP traffic (IPv4 & IPv6): rx/tx bytes, packets, RST count, IPv6 count.
- *        - Granular kernel drop counters: total, non-TCP/L2, fragments/IPv6-ext,
- *          IPv4 source-IP anti-spoofing, and stateful conntrack violations.
- *   2. Stateful connection tracker in BPF_MAP_TYPE_LRU_HASH (pg_conntrack, 65536 entries):
- *        - Records inbound (host -> VM) TCP connections targeting PostgreSQL's port
- *          so outbound server replies (sport == allowed_port) are permitted ONLY for
- *          established inbound sessions, blocking unsolicited covert sport==5432 channels.
- *   3. Per-TAP active policy in BPF_MAP_TYPE_HASH (tap_policy, 16 bytes):
- *        - mode = 0 (observe): fail-open observation (TCX_NEXT), still populating
- *          pg_conntrack so enabling pg-only on a running VM preserves active psql sessions.
- *        - mode = 1 (pg-only default-deny): on TCX ingress (VM -> host outbound):
- *            * ALLOW L2 ARP (ETH_P_ARP) and ICMPv6 Neighbor Discovery (types 133-136).
- *            * DROP any IPv4 packet whose saddr != expected_guest_ipv4 (WhoIs anti-spoof).
- *            * DROP all IPv4 fragments (non-zero offset or IP_MF) and all IPv6 extension
- *              headers (including IPv6 Fragment header 44) so fragments cannot bypass L4 policy.
- *            * DEFAULT-DENY all non-TCP protocols (UDP/DNS/QUIC, ICMPv4, ICMPv6 echo, raw IP).
- *            * ALLOW TCP strictly to 169.254.169.254:80 (guest-only /identity & /event),
- *              replies matching an active pg_conntrack entry (sport == allowed_port &&
- *              !(SYN && !ACK)), or outbound dport == allowed_port ONLY when opt-in flag
- *              VXPG_POLICY_FLAG_ALLOW_OUTBOUND_PG is set (replication/basebackup).
- *            * DROP everything else via TCX_DROP.
+ * Programs:
+ *   1. vxpg_tcx_ingress / vxpg_tcx_egress (attached at link.Head() via Netlink RTM_NEWLINK):
+ *        - Lock-free per-CPU telemetry in BPF_MAP_TYPE_PERCPU_HASH (tap_stats, 152 bytes):
+ *          PG port 5432 rx/tx bytes, packets, TCP RSTs, last_pg_ns, last_guest_ipv4/v6,
+ *          and granular kernel drop counters (non-TCP, fragments/IPv6-ext, IPv4+IPv6 spoof, conntrack).
+ *        - Stateful connection tracker in BPF_MAP_TYPE_LRU_HASH (pg_conntrack, 65536 entries).
+ *        - Per-TAP default-deny policy in BPF_MAP_TYPE_HASH (tap_policy, 36 bytes):
+ *          IPv4 expected_guest_ipv4 + IPv6 expected_guest_ipv6 anti-spoofing, fragment/ext-hdr
+ *          drop, non-TCP drop (ARP + ICMPv6 ND allowed), 169.254.169.254:80 guest boundary,
+ *          and stateful pg_conntrack validation on outbound sport == allowed_port.
+ *   2. vxpg_tcx_hibernate_gate (attached at link.Head() on host veth/bridge for hibernated VMs):
+ *        - Answers RFC 1122 TCP keepalive probes directly inside the Linux kernel via
+ *          in-place ACK synthesis + bpf_redirect() (0 userspace wakeups, VM stays at 0 CPU/RAM).
+ *        - Emits a wake event over BPF_MAP_TYPE_RINGBUF (hib_wake_events) on the first real
+ *          SQL payload packet and drops it cleanly so TCP retransmit lands on the woken VM.
  */
 
 #include <linux/bpf.h>
@@ -96,7 +85,7 @@ struct vxpg_icmp6_min {
 	__be16 icmp6_cksum;
 };
 
-/* 136 bytes, 8-byte aligned (must match TapStats in services/ebpf/stats.go). */
+/* 152 bytes, 8-byte aligned (must match TapStats in services/ebpf/stats.go). */
 struct tap_stats_t {
 	__u64 pg_rx_bytes;
 	__u64 pg_tx_bytes;
@@ -116,14 +105,17 @@ struct tap_stats_t {
 	__u64 policy_dropped_conntrack;
 	__u32 last_guest_ipv4;
 	__u32 reserved_pad;
+	__u32 last_guest_ipv6[4];
 };
 
-/* 16 bytes (must match TapPolicy in services/ebpf/stats.go). */
+/* 36 bytes, 4-byte aligned (must match TapPolicy in services/ebpf/stats.go). */
 struct tap_policy_t {
 	__u32 mode;
 	__u32 allowed_port;
-	__u32 expected_guest_ipv4; /* network byte order from Hosted/WhoIs; 0 = unset */
+	__u32 expected_guest_ipv4;    /* network byte order from Hosted/WhoIs; 0 = unset */
 	__u32 flags;
+	__u32 expected_guest_ipv6[4]; /* network byte order expected guest IPv6 */
+	__u32 has_expected_ipv6;      /* 1 = enforce IPv6 anti-spoofing */
 };
 
 /* 28 bytes (4-byte aligned, zero padding). */
@@ -141,6 +133,39 @@ struct pg_conn_val_t {
 	__u64 last_seen_ns;
 	__u8 established;
 	__u8 pad[7];
+};
+
+/* 16 bytes (4-byte aligned): IPv4 TCP 4-tuple for kernel hibernated keepalive offload. */
+struct hib_conn_key_t {
+	__u32 client_ip;   /* network byte order */
+	__u32 server_ip;   /* network byte order */
+	__u16 client_port; /* network byte order */
+	__u16 server_port; /* network byte order */
+	__u32 pad;
+};
+
+/* 32 bytes (8-byte aligned): hibernated TCP state + kernel keepalive/wake counters. */
+struct hib_conn_val_t {
+	__u32 rcv_nxt;            /* host byte order: next expected client seq */
+	__u32 snd_nxt;            /* host byte order: server current seq */
+	__u16 rcv_wnd;            /* host byte order: advertised window */
+	__u8 wake_notified;       /* 1 once ringbuf wake event emitted */
+	__u8 active;              /* 1 when gate is active */
+	__u32 branch_hash;        /* opaque branch identifier */
+	__u64 keepalives_answered;
+	__u64 wake_packets_seen;
+};
+
+/* 32 bytes (8-byte aligned): BPF_MAP_TYPE_RINGBUF notification to wake hibernated VM. */
+struct hib_wake_event_t {
+	__u64 ktime_ns;
+	__u32 client_ip;
+	__u32 server_ip;
+	__u16 client_port;
+	__u16 server_port;
+	__u32 payload_len;
+	__u32 branch_hash;
+	__u32 ifindex;
 };
 
 struct {
@@ -163,6 +188,18 @@ struct {
 	__type(key, struct pg_conn_key_t);
 	__type(value, struct pg_conn_val_t);
 } pg_conntrack SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct hib_conn_key_t);
+	__type(value, struct hib_conn_val_t);
+} hibernated_conns SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 65536);
+} hib_wake_events SEC(".maps");
 
 static __always_inline struct tap_stats_t *
 get_or_init_stats(__u32 key)
@@ -200,6 +237,26 @@ is_ipv6_ext_or_frag(__u8 nexthdr)
 	/* Hop-by-Hop(0), Routing(43), Fragment(44), ESP(50), AH(51), DestOpts(60), Mobility(135) */
 	return nexthdr == 0 || nexthdr == 43 || nexthdr == 44 ||
 	       nexthdr == 50 || nexthdr == 51 || nexthdr == 60 || nexthdr == 135;
+}
+
+static __always_inline int
+ipv6_equal(const __u32 a[4], const __u32 b[4])
+{
+	return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
+static __always_inline int
+ipv6_is_zero(const __u32 a[4])
+{
+	return (a[0] | a[1] | a[2] | a[3]) == 0;
+}
+
+static __always_inline __sum16
+csum_fold_32(__u32 csum)
+{
+	csum = (csum & 0xffff) + (csum >> 16);
+	csum = (csum & 0xffff) + (csum >> 16);
+	return (__sum16)~csum;
 }
 
 static __always_inline int
@@ -279,17 +336,35 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 		if ((void *)(ip6 + 1) > data_end)
 			return enforce ? drop_with_reason(st, pkt_len, 2) : TCX_NEXT;
 
+		__builtin_memcpy(ipv6_saddr, &ip6->saddr, 16);
+		__builtin_memcpy(ipv6_daddr, &ip6->daddr, 16);
+
 		if (ip6->nexthdr == IPPROTO_ICMPV6) {
 			if (!enforce)
 				return TCX_NEXT;
 			struct vxpg_icmp6_min *ic6 = (void *)(ip6 + 1);
 			if ((void *)(ic6 + 1) > data_end)
 				return drop_with_reason(st, pkt_len, 2);
-			/* Allow strictly ICMPv6 Neighbor Discovery (RS=133, RA=134, NS=135, NA=136). */
-			if (ic6->icmp6_type >= 133 && ic6->icmp6_type <= 136)
+			/* Allow strictly ICMPv6 Neighbor Discovery (RS=133, RA=134, NS=135, NA=136).
+			 * For non-DAD ND (saddr != ::), also enforce expected_guest_ipv6 if configured. */
+			if (ic6->icmp6_type >= 133 && ic6->icmp6_type <= 136) {
+				if (pol->has_expected_ipv6 && !ipv6_is_zero(ipv6_saddr) &&
+				    !ipv6_equal(ipv6_saddr, pol->expected_guest_ipv6)) {
+					/* Permit link-local fe80::/10 for router/neighbor discovery */
+					if ((bpf_ntohl(ipv6_saddr[0]) & 0xFFC00000U) != 0xFE800000U)
+						return drop_with_reason(st, pkt_len, 3);
+				}
 				return TCX_NEXT;
+			}
 			return drop_with_reason(st, pkt_len, 1);
 		}
+
+		/* IPv6 anti-spoofing check against expected_guest_ipv6 before protocol/L4 processing. */
+		if (enforce && pol->has_expected_ipv6 && !ipv6_equal(ipv6_saddr, pol->expected_guest_ipv6))
+			return drop_with_reason(st, pkt_len, 3);
+
+		if (!is_egress && st && !ipv6_is_zero(ipv6_saddr))
+			__builtin_memcpy(st->last_guest_ipv6, ipv6_saddr, 16);
 
 		if (ip6->nexthdr != IPPROTO_TCP) {
 			if (!enforce)
@@ -301,8 +376,6 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 			return enforce ? drop_with_reason(st, pkt_len, 2) : TCX_NEXT;
 		tcp = (struct tcphdr *)(ip6 + 1);
 		is_ipv6 = 1;
-		__builtin_memcpy(ipv6_saddr, &ip6->saddr, 16);
-		__builtin_memcpy(ipv6_daddr, &ip6->daddr, 16);
 	} else {
 		/* Default-deny unknown EtherTypes in strict pg-only mode. */
 		return enforce ? drop_with_reason(st, pkt_len, 1) : TCX_NEXT;
@@ -416,6 +489,179 @@ SEC("tcx/egress")
 int vxpg_tcx_egress(struct __sk_buff *skb)
 {
 	return account_tap_packet(skb, 1);
+}
+
+/*
+ * Kernel-level Hibernated TCP Keepalive Offload + Ringbuf Wake Gate.
+ *
+ * Attached on a host interface carrying TCP connections toward hibernated PostgreSQL
+ * microVMs:
+ *   - Keepalive probes (RFC 1122 seq == rcv_nxt - 1, payload <= 1) are answered
+ *     in-place directly in kernel space via bpf_redirect(skb->ifindex, 0) without
+ *     waking the VM or crossing into userspace.
+ *   - First real SQL data packet emits a hib_wake_event_t on BPF_MAP_TYPE_RINGBUF
+ *     so the control plane wakes the VM immediately while TCP retransmit delivers
+ *     the query once the VM is back.
+ */
+SEC("tcx/ingress")
+int vxpg_tcx_hibernate_gate(struct __sk_buff *skb)
+{
+	if (bpf_skb_pull_data(skb, sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct tcphdr)) < 0)
+		return TCX_NEXT;
+
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end)
+		return TCX_NEXT;
+	if (eth->h_proto != bpf_htons(ETH_P_IP))
+		return TCX_NEXT;
+
+	struct iphdr *ip = (void *)(eth + 1);
+	if ((void *)(ip + 1) > data_end)
+		return TCX_NEXT;
+	if (ip->protocol != IPPROTO_TCP || ip->ihl != 5)
+		return TCX_NEXT;
+
+	struct tcphdr *tcp = (void *)(ip + 1);
+	if ((void *)(tcp + 1) > data_end)
+		return TCX_NEXT;
+
+	struct hib_conn_key_t ckey = {};
+	ckey.client_ip = ip->saddr;
+	ckey.server_ip = ip->daddr;
+	ckey.client_port = tcp->source;
+	ckey.server_port = tcp->dest;
+
+	struct hib_conn_val_t *val = bpf_map_lookup_elem(&hibernated_conns, &ckey);
+	if (!val || !val->active)
+		return TCX_NEXT;
+
+	if (tcp->rst || tcp->syn)
+		return TCX_NEXT;
+
+	__u32 tcp_hdr_len = (__u32)tcp->doff * 4;
+	if (tcp_hdr_len < 20 || tcp_hdr_len > 60)
+		return TCX_NEXT;
+
+	__u32 ip_tot_len = (__u32)bpf_ntohs(ip->tot_len);
+	__u32 hdrs_len = 20 + tcp_hdr_len;
+	__u32 payload_len = (ip_tot_len > hdrs_len) ? (ip_tot_len - hdrs_len) : 0;
+	__u32 pkt_seq = bpf_ntohl(tcp->seq);
+
+	/*
+	 * RFC 1122 TCP keepalive probe (1-byte garbage at rcv_nxt - 1, or 0-byte at rcv_nxt - 1 / rcv_nxt).
+	 */
+	int is_keepalive = (tcp->ack && !tcp->fin && payload_len <= 1 &&
+			    (pkt_seq == (val->rcv_nxt - 1U) || (payload_len == 0 && pkt_seq == val->rcv_nxt)));
+	if (is_keepalive) {
+		__u32 ack_seq_ho = val->rcv_nxt;
+		__u32 snd_seq_ho = val->snd_nxt;
+		__u16 rcv_wnd_ho = val->rcv_wnd ? val->rcv_wnd : 65535;
+
+		/* Resize packet to exact 14 + 20 + 20 = 54-byte bare TCP ACK frame. */
+		if (skb->len != 54) {
+			if (bpf_skb_change_tail(skb, 54, 0) < 0)
+				return TCX_DROP;
+		}
+		if (bpf_skb_pull_data(skb, 54) < 0)
+			return TCX_DROP;
+
+		data = (void *)(long)skb->data;
+		data_end = (void *)(long)skb->data_end;
+		if ((__u8 *)data + 54 > (__u8 *)data_end)
+			return TCX_DROP;
+
+		eth = data;
+		ip = (void *)(eth + 1);
+		tcp = (void *)(ip + 1);
+
+		/* Swap L2 MAC addresses. */
+		__u8 tmp_mac[ETH_ALEN];
+		__builtin_memcpy(tmp_mac, eth->h_source, ETH_ALEN);
+		__builtin_memcpy(eth->h_source, eth->h_dest, ETH_ALEN);
+		__builtin_memcpy(eth->h_dest, tmp_mac, ETH_ALEN);
+
+		/* Swap IPv4 src/dst and rebuild 20-byte IP header + RFC 793 checksum. */
+		__be32 orig_saddr = ip->saddr;
+		__be32 orig_daddr = ip->daddr;
+		ip->ihl = 5;
+		ip->tot_len = bpf_htons(40);
+		ip->frag_off = bpf_htons(0x4000); /* DF */
+		ip->ttl = 64;
+		ip->saddr = orig_daddr;
+		ip->daddr = orig_saddr;
+		ip->check = 0;
+		__s64 ip_csum = bpf_csum_diff(0, 0, (__be32 *)ip, 20, 0);
+		if (ip_csum < 0)
+			return TCX_DROP;
+		ip->check = csum_fold_32((__u32)ip_csum);
+
+		/* Swap TCP ports, set server seq/ack/window, rebuild 20-byte TCP header + checksum. */
+		__be16 orig_sport = tcp->source;
+		__be16 orig_dport = tcp->dest;
+		tcp->source = orig_dport;
+		tcp->dest = orig_sport;
+		tcp->seq = bpf_htonl(snd_seq_ho);
+		tcp->ack_seq = bpf_htonl(ack_seq_ho);
+		tcp->doff = 5;
+		tcp->res1 = 0;
+		tcp->cwr = 0;
+		tcp->ece = 0;
+		tcp->urg = 0;
+		tcp->ack = 1;
+		tcp->psh = 0;
+		tcp->rst = 0;
+		tcp->syn = 0;
+		tcp->fin = 0;
+		tcp->window = bpf_htons(rcv_wnd_ho);
+		tcp->urg_ptr = 0;
+		tcp->check = 0;
+
+		struct {
+			__be32 saddr;
+			__be32 daddr;
+			__u8 zero;
+			__u8 proto;
+			__be16 tcp_len;
+		} pseudo = {
+			.saddr = ip->saddr,
+			.daddr = ip->daddr,
+			.zero = 0,
+			.proto = IPPROTO_TCP,
+			.tcp_len = bpf_htons(20),
+		};
+		__s64 tcp_csum = bpf_csum_diff(0, 0, (__be32 *)&pseudo, sizeof(pseudo), 0);
+		if (tcp_csum < 0)
+			return TCX_DROP;
+		tcp_csum = bpf_csum_diff(0, 0, (__be32 *)tcp, 20, (__u32)tcp_csum);
+		if (tcp_csum < 0)
+			return TCX_DROP;
+		tcp->check = csum_fold_32((__u32)tcp_csum);
+
+		__sync_fetch_and_add(&val->keepalives_answered, 1);
+		return bpf_redirect(skb->ifindex, 0);
+	}
+
+	/* Real SQL payload packet (or FIN) on a hibernated connection: signal userspace wake via ringbuf! */
+	__sync_fetch_and_add(&val->wake_packets_seen, 1);
+	if (!val->wake_notified) {
+		struct hib_wake_event_t *ev = bpf_ringbuf_reserve(&hib_wake_events, sizeof(*ev), 0);
+		if (ev) {
+			ev->ktime_ns = bpf_ktime_get_ns();
+			ev->client_ip = ckey.client_ip;
+			ev->server_ip = ckey.server_ip;
+			ev->client_port = ckey.client_port;
+			ev->server_port = ckey.server_port;
+			ev->payload_len = payload_len;
+			ev->branch_hash = val->branch_hash;
+			ev->ifindex = skb->ifindex;
+			bpf_ringbuf_submit(ev, 0);
+			val->wake_notified = 1;
+		}
+	}
+	return TCX_DROP;
 }
 
 char LICENSE[] SEC("license") = "Dual MIT/GPL";

@@ -40,6 +40,7 @@ import { getOrCreateSelfSignedCert, type SelfSignedCert } from "./tls-cert.js";
 import type { StateStore } from "./store.js";
 import {
   compactBranch as virtaxCompactBranch,
+  destroyBranch as virtaxDestroyBranch,
   failoverBranch as virtaxFailoverBranch,
   forkBranch,
   getBranchStatus,
@@ -85,6 +86,52 @@ export interface ProxyOptions {
    * Defaults to querying vxpg-host /cow-telemetry when guestServiceEnabled is true.
    */
   ebpfIdleLookup?: (branch: BranchRecord) => Promise<number | null>;
+  /**
+   * Autonomous primary-health supervisor & RPO=0 failover loop. When enabled, detects
+   * primary VMM death (kill -9 virtax-vmm / worker failure / tunnel EOF) and promotes the
+   * armed synchronous hot standby automatically with zero manual CLI intervention.
+   */
+  autoFailover?: {
+    enabled: boolean;
+    probeIntervalMs?: number;
+    failureThreshold?: number;
+    autoRearm?: boolean;
+  };
+  /**
+   * Transparent memory-warm CoW fork offload for /*+ vxpg_fork *\/ analytical queries
+   * and read queries contending with active AccessExclusiveLock DDL (ALTER TABLE).
+   */
+  enableForkOffload?: boolean;
+}
+
+export interface AutonomousFailoverRecord {
+  branch: string;
+  trigger: "health-probe" | "backend-eof";
+  detectedAt: string;
+  detectionMs?: number;
+  failoverMs: number;
+  promoteMs?: number;
+  fromWorker: string;
+  toWorker: string;
+  oldMachineId: string;
+  newMachineId: string;
+  pointId: string;
+  rpoSeconds: number;
+  walReplayMode: "hot-standby-sync-rpo0" | "sync-wal-disk-rpo0" | "point-only";
+  policyPersisted?: boolean;
+  rearmed?: boolean;
+  rearmMs?: number;
+  rearmStandbyWorker?: string;
+}
+
+export interface ForkOffloadRecord {
+  at: string;
+  branch: string;
+  offloadBranch: string;
+  reason: "hint" | "ddl-contention";
+  forkMs: number;
+  queryMs: number;
+  sqlPreview: string;
 }
 
 export interface RunningProxy {
@@ -119,6 +166,9 @@ export interface RunningProxy {
   drainShadow(sourceBranch: string, timeoutMs?: number): Promise<ShadowReport | null>;
   getShadowReport(sourceBranch: string, policy?: ShadowGatePolicy): ShadowReport | null;
   listShadowReports(): ShadowReport[];
+  getAutonomousFailovers(): AutonomousFailoverRecord[];
+  waitForAutonomousFailover(branchName: string, afterCount: number, timeoutMs?: number): Promise<AutonomousFailoverRecord>;
+  getForkOffloads(): ForkOffloadRecord[];
   getMetrics(): {
     parkedConnections: Record<string, number>;
     activeTransactions: Record<string, number>;
@@ -130,6 +180,8 @@ export interface RunningProxy {
     totalPromotesPreservingClients: number;
     totalMovesPreservingClients: number;
     totalFailoversPreservingClients: number;
+    totalAutonomousFailovers: number;
+    totalForkOffloads: number;
     totalCompactsPreservingClients: number;
     totalReaperDeferralsFromEbpf: number;
     totalStatementsRehydrated: number;
@@ -225,6 +277,26 @@ export function shouldClearSessionPin(sql: string, currentReason: string | null)
   return false;
 }
 
+export function hasForkOffloadHint(sql: string): boolean {
+  return /\/\*\+\s*vxpg_fork\s*\*\//i.test(sql);
+}
+
+export function isAccessExclusiveDdl(sql: string): boolean {
+  const cleaned = sql.replace(/\/\*[\s\S]*?\*\//g, " ").trim();
+  return /^(?:ALTER\s+TABLE|REINDEX\s+TABLE|CLUSTER\s+|VACUUM\s+FULL|TRUNCATE\s+)/i.test(cleaned);
+}
+
+export function isReadOnlyAnalyticalSql(sql: string): boolean {
+  const cleaned = sql.replace(/\/\*[\s\S]*?\*\//g, " ").trim();
+  if (!cleaned) return false;
+  // Never offload write statements, SELECT FOR UPDATE, or multi-statement batches.
+  if (/\bFOR\s+(?:UPDATE|NO\s+KEY\s+UPDATE|SHARE|KEY\s+SHARE)\b/i.test(cleaned)) return false;
+  if (/\b(?:INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|SET|BEGIN|COMMIT|ROLLBACK)\b/i.test(cleaned)) {
+    return false;
+  }
+  return /^(?:SELECT|WITH|EXPLAIN\s+(?:\([^)]*\)\s*)?SELECT|COPY\s+\(\s*SELECT)/i.test(cleaned);
+}
+
 function writeToStream(stream: NodeDuplex, data: Buffer | Uint8Array): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     if (stream.destroyed || !stream.writable) {
@@ -264,6 +336,14 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   const lastActiveMs = new Map<string, number>();
   const inflightWakes = new Map<string, Promise<number>>();
   const inflightHibernates = new Set<string>();
+  const inflightFailovers = new Map<string, Promise<AutonomousFailoverRecord | null>>();
+  const consecutiveHealthFailures = new Map<string, number>();
+  const autonomousFailovers: AutonomousFailoverRecord[] = [];
+  const autonomousFailoverWaiters: Array<(rec: AutonomousFailoverRecord) => void> = [];
+  const activeDdlCount = new Map<string, number>();
+  const forkOffloads: ForkOffloadRecord[] = [];
+  const enableForkOffload = opts.enableForkOffload === true;
+  const autoFailoverCfg = opts.autoFailover ?? { enabled: false };
   const eventLog: ProxyEvent[] = [];
   const sseClients = new Set<ServerResponse>();
   const clientSockets = new Set<NodeDuplex>();
@@ -291,6 +371,8 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   let totalPromotesPreservingClients = 0;
   let totalMovesPreservingClients = 0;
   let totalFailoversPreservingClients = 0;
+  let totalAutonomousFailovers = 0;
+  let totalForkOffloads = 0;
   let totalCompactsPreservingClients = 0;
   let totalReaperDeferralsFromEbpf = 0;
   let totalStatementsRehydrated = 0;
@@ -783,6 +865,170 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     return result;
   };
 
+  const checkAndTriggerAutonomousFailover = (
+    branchName: string,
+    trigger: "health-probe" | "backend-eof",
+  ): Promise<AutonomousFailoverRecord | null> => {
+    const existing = inflightFailovers.get(branchName);
+    if (existing) return existing;
+
+    const task = (async (): Promise<AutonomousFailoverRecord | null> => {
+      if (inflightHibernates.has(branchName) || drainGates.has(branchName)) return null;
+      store.reload();
+      const b = store.getBranch(branchName);
+      if (!b || !b.syncWal || b.lastPhase !== "running") return null;
+
+      const tDetect0 = Date.now();
+      let confirmedDead = false;
+      try {
+        const m = await client.machine.get(b.machineId as MachineId);
+        if (m.phase !== "running") {
+          confirmedDead = true;
+        } else if (trigger === "backend-eof") {
+          // Verify whether port 5432 is actually unreachable (e.g. kill -9 virtax-vmm before phase transition).
+          try {
+            const probeTun = await Promise.race([
+              client.machine.tunnel(b.machineId as MachineId, 5432),
+              new Promise<never>((_, rej) => setTimeout(() => rej(new Error("probe-timeout")), 1000)),
+            ]);
+            await probeTun.close().catch(() => undefined);
+            consecutiveHealthFailures.delete(branchName);
+            return null;
+          } catch {
+            confirmedDead = true;
+          }
+        } else {
+          // Periodic health check: also check if primary worker node is marked dead.
+          try {
+            const nodes = await client.node.list({ kind: "worker" });
+            const myWorker = nodes.find((n) => n.name === (m.on ?? b.workerNode));
+            if (myWorker && myWorker.health === "dead") {
+              confirmedDead = true;
+            }
+          } catch {
+            // ignore transient node.list errors
+          }
+        }
+      } catch {
+        const threshold = Math.max(1, autoFailoverCfg.failureThreshold ?? 2);
+        const count = (consecutiveHealthFailures.get(branchName) ?? 0) + 1;
+        consecutiveHealthFailures.set(branchName, count);
+        if (count >= threshold) confirmedDead = true;
+      }
+
+      if (!confirmedDead) return null;
+      consecutiveHealthFailures.delete(branchName);
+
+      const detectedAt = new Date().toISOString();
+      const res = await drainAndFailover(branchName, {
+        autoRearm: autoFailoverCfg.autoRearm === true,
+      });
+      totalAutonomousFailovers++;
+      const rec: AutonomousFailoverRecord = {
+        branch: branchName,
+        trigger,
+        detectedAt,
+        detectionMs: Date.now() - tDetect0,
+        failoverMs: res.failoverMs,
+        ...(res.walReplayMs !== undefined ? { promoteMs: res.walReplayMs } : {}),
+        fromWorker: res.fromWorker,
+        toWorker: res.toWorker,
+        oldMachineId: res.oldMachineId,
+        newMachineId: res.newMachineId,
+        pointId: res.pointId,
+        rpoSeconds: res.rpoSeconds,
+        walReplayMode: res.walReplayMode,
+        ...(res.policyPersisted !== undefined ? { policyPersisted: res.policyPersisted } : {}),
+        ...(res.rearmed !== undefined ? { rearmed: res.rearmed } : {}),
+        ...(res.rearmMs !== undefined ? { rearmMs: res.rearmMs } : {}),
+        ...(res.rearmStandbyWorker ? { rearmStandbyWorker: res.rearmStandbyWorker } : {}),
+      };
+      autonomousFailovers.push(rec);
+      emit({
+        type: "autonomous-failover",
+        branch: branchName,
+        durationMs: rec.failoverMs,
+        detail: `Autonomous failover (${trigger}) ${rec.fromWorker} -> ${rec.toWorker} in ${rec.failoverMs} ms (promote ${rec.promoteMs ?? "n/a"} ms, RPO=${rec.rpoSeconds}s, rearmed=${rec.rearmed ?? false})`,
+      });
+      for (const fn of autonomousFailoverWaiters.splice(0, autonomousFailoverWaiters.length)) {
+        fn(rec);
+      }
+      return rec;
+    })()
+      .catch((err) => {
+        emit({
+          type: "error",
+          branch: branchName,
+          detail: `Autonomous failover error for ${branchName}: ${err instanceof Error ? err.message : String(err)}`,
+        });
+        return null;
+      })
+      .finally(() => {
+        inflightFailovers.delete(branchName);
+      });
+
+    inflightFailovers.set(branchName, task);
+    return task;
+  };
+
+  const runOffloadedQueryOnWarmFork = async (
+    branchName: string,
+    user: string,
+    database: string,
+    clientAppName: string,
+    rawQueryFrame: Buffer,
+    sql: string,
+    reason: "hint" | "ddl-contention",
+    clientStream: NodeDuplex,
+  ): Promise<void> => {
+    const tFork0 = Date.now();
+    const offloadName = `${branchName}-offload-${Date.now().toString(36).slice(-5)}-${randomInt(100, 999)}`;
+    const forked = await forkBranch(client, store, branchName, offloadName, {
+      autoHibernateSec: 60,
+    });
+    const forkMs = Date.now() - tFork0;
+    let conn: PgBackendConnection | null = null;
+    try {
+      const tQuery0 = Date.now();
+      conn = await openBackendConnection(
+        client,
+        forked.branch.machineId,
+        user,
+        database,
+        forked.branch.password,
+        { application_name: `${clientAppName}-fork-offload` },
+      );
+      await conn.write(rawQueryFrame);
+      while (true) {
+        const frame = await conn.readFrame();
+        if (!frame) throw new Error("Fork offload backend closed mid-query");
+        await writeToStream(clientStream, frame.raw);
+        if (frame.type === "Z") break;
+      }
+      const queryMs = Date.now() - tQuery0;
+      totalForkOffloads++;
+      const rec: ForkOffloadRecord = {
+        at: new Date().toISOString(),
+        branch: branchName,
+        offloadBranch: offloadName,
+        reason,
+        forkMs,
+        queryMs,
+        sqlPreview: sql.slice(0, 120),
+      };
+      forkOffloads.push(rec);
+      emit({
+        type: "fork-offload",
+        branch: branchName,
+        durationMs: forkMs + queryMs,
+        detail: `Offloaded analytical SELECT (${reason}) onto warm CoW fork "${offloadName}" (fork ${forkMs} ms, query ${queryMs} ms)`,
+      });
+    } finally {
+      await conn?.close().catch(() => undefined);
+      await virtaxDestroyBranch(client, store, offloadName).catch(() => undefined);
+    }
+  };
+
   const drainAndCompact = async (
     branchName: string,
     compactOpts?: { captureSafetyPoint?: boolean; scrubMode?: "auto" | "extension" | "vacuum" | "none"; on?: NodeName; force?: boolean; drainTimeoutMs?: number },
@@ -1017,6 +1263,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     let pendingSyncs = 0;
     let hasUnsyncedExtended = false;
     let sessionPinnedReason: string | null = null;
+    let activeDdlBranch: string | null = null;
     let txStatus: "I" | "T" | "E" = "I";
     let backendPumpPromise: Promise<void> | null = null;
 
@@ -1083,6 +1330,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       pendingSyncs = 0;
       hasUnsyncedExtended = false;
       setSessionPin(null);
+      if (activeDdlBranch) {
+        bumpMap(activeDdlCount, activeDdlBranch, -1);
+        activeDdlBranch = null;
+      }
       txStatus = "I";
       resetShadowCapture(null);
       if (conn && boundBranch) {
@@ -1161,6 +1412,32 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
           if (closed) return;
 
           if (!frame || readErr) {
+            // If autonomous failover is enabled on a sync-WAL branch, detect primary VMM death
+            // immediately and retry the un-forwarded turn transparently on the newly promoted standby!
+            if (autoFailoverCfg.enabled) {
+              const foRec = await checkAndTriggerAutonomousFailover(branchName, "backend-eof");
+              if (foRec && !forwardedAnyInTurn && turnReplayBufs.length > 0 && !closed) {
+                conn.close().catch(() => undefined);
+                pinnedFromPool = false;
+                const fresh = await dialFreshBackend(branchName);
+                if (closed) {
+                  fresh.close().catch(() => undefined);
+                  return;
+                }
+                pinned = fresh;
+                conn = fresh;
+                curPrimaryHasher = new DataRowHasher();
+                curPrimarySqlState = null;
+                curPrimaryErrorMessage = null;
+                if (inFlightShadowSteps.length > 0) {
+                  inFlightShadowSteps[0]!.startedAtHr = performance.now();
+                }
+                for (const b of turnReplayBufs) {
+                  await conn.write(b);
+                }
+                continue;
+              }
+            }
             // Transparent retry if a pooled idle backend closed before sending any bytes in this turn.
             if (!forwardedAnyInTurn && pinnedFromPool && turnReplayBufs.length > 0) {
               conn.close().catch(() => undefined);
@@ -1236,10 +1513,15 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
                 if (txShadowAborted) {
                   txShadowSession.recordSkippedTurn();
                 } else if (txShadowSteps.length > 0) {
+                  const prepDict: Record<string, Buffer> = {};
+                  for (const [k, v] of clientPreparedStmts.entries()) {
+                    prepDict[k] = Buffer.from(v);
+                  }
                   txShadowSession.enqueue({
                     user,
                     database: targetDb,
                     steps: txShadowSteps,
+                    ...(Object.keys(prepDict).length > 0 ? { preparedStmts: prepDict } : {}),
                   });
                 }
               }
@@ -1386,6 +1668,36 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
             backendPumpPromise = null;
           }
 
+          // Transparent memory-warm CoW fork offload for /*+ vxpg_fork */ hints or read queries
+          // contending with active AccessExclusiveLock DDL on the primary branch.
+          if (enableForkOffload && f.type === "Q" && !pinned && txStatus === "I" && !sessionPinnedReason) {
+            const rawSql = extractSqlFromFrame(f) ?? "";
+            const hinted = hasForkOffloadHint(rawSql);
+            const ddlContending = (activeDdlCount.get(branchName) ?? 0) > 0 && isReadOnlyAnalyticalSql(rawSql);
+            if ((hinted && isReadOnlyAnalyticalSql(rawSql)) || ddlContending) {
+              totalQueriesRouted++;
+              try {
+                await runOffloadedQueryOnWarmFork(
+                  branchName,
+                  user,
+                  targetDb,
+                  clientAppName,
+                  Buffer.from(f.raw),
+                  rawSql,
+                  hinted ? "hint" : "ddl-contention",
+                  stream,
+                );
+              } catch (err) {
+                if (!closed) {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  await writeToStream(stream, encodeErrorResponse(`Fork offload failed: ${msg}`, "08006", "ERROR"));
+                  await writeToStream(stream, encodeReadyForQuery("I"));
+                }
+              }
+              continue;
+            }
+          }
+
           let conn: PgBackendConnection;
           try {
             conn = await ensurePinnedBackend(branchName);
@@ -1402,6 +1714,10 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
             totalQueriesRouted++;
             if (f.type === "Q") {
               const sql = extractSqlFromFrame(f) ?? "";
+              if (enableForkOffload && isAccessExclusiveDdl(sql) && !activeDdlBranch) {
+                activeDdlBranch = branchName;
+                bumpMap(activeDdlCount, branchName, 1);
+              }
               if (shouldClearSessionPin(sql, sessionPinnedReason)) {
                 setSessionPin(null);
               } else {
@@ -1494,15 +1810,9 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
                 const sNul = pNul !== -1 ? f.payload.indexOf(0, pNul + 1) : -1;
                 if (pNul !== -1 && sNul > pNul + 1) {
                   const stmtName = f.payload.toString("utf8", pNul + 1, sNul);
-                  if (!definedStmtsInTurn.has(stmtName)) {
-                    const cachedParse = clientPreparedStmts.get(stmtName);
-                    if (cachedParse) {
-                      curFrontendFrames.push(Buffer.from(cachedParse));
-                      definedStmtsInTurn.add(stmtName);
-                    } else {
-                      // References an unknown named prepared statement created outside this proxy session.
-                      txShadowAborted = true;
-                    }
+                  if (!definedStmtsInTurn.has(stmtName) && !clientPreparedStmts.has(stmtName)) {
+                    // References an unknown named prepared statement created outside this proxy session.
+                    txShadowAborted = true;
                   }
                 }
               }
@@ -1742,6 +2052,18 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       }
     }
   }, reaperIntervalMs);
+
+  const healthSupervisor = autoFailoverCfg.enabled
+    ? setInterval(async () => {
+        store.reload();
+        for (const b of store.listBranches()) {
+          if (!b.syncWal || b.lastPhase !== "running") continue;
+          if (inflightFailovers.has(b.name) || inflightHibernates.has(b.name) || drainGates.has(b.name)) continue;
+          await checkAndTriggerAutonomousFailover(b.name, "health-probe");
+        }
+      }, Math.max(150, autoFailoverCfg.probeIntervalMs ?? 500))
+    : null;
+  healthSupervisor?.unref?.();
 
   // Built-in dashboard + REST/SSE control API.
   const readBody = async (req: import("node:http").IncomingMessage): Promise<string> => {
@@ -2094,6 +2416,38 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     listShadowReports() {
       return listAllShadowReports();
     },
+    getAutonomousFailovers() {
+      return [...autonomousFailovers];
+    },
+    waitForAutonomousFailover(branchName: string, afterCount: number, timeoutMs = 45_000) {
+      const existing = autonomousFailovers.filter((r) => r.branch === branchName);
+      if (existing.length > afterCount) {
+        return Promise.resolve(existing[existing.length - 1]!);
+      }
+      return new Promise<AutonomousFailoverRecord>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`Timed out after ${timeoutMs} ms waiting for autonomous failover on branch "${branchName}"`));
+        }, timeoutMs);
+        timer.unref?.();
+        const check = (rec: AutonomousFailoverRecord) => {
+          if (rec.branch !== branchName) {
+            autonomousFailoverWaiters.push(check);
+            return;
+          }
+          const matching = autonomousFailovers.filter((r) => r.branch === branchName);
+          if (matching.length > afterCount) {
+            clearTimeout(timer);
+            resolve(rec);
+          } else {
+            autonomousFailoverWaiters.push(check);
+          }
+        };
+        autonomousFailoverWaiters.push(check);
+      });
+    },
+    getForkOffloads() {
+      return [...forkOffloads];
+    },
     getMetrics() {
       return {
         parkedConnections: Object.fromEntries(parkedConns.entries()),
@@ -2106,6 +2460,8 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         totalPromotesPreservingClients,
         totalMovesPreservingClients,
         totalFailoversPreservingClients,
+        totalAutonomousFailovers,
+        totalForkOffloads,
         totalCompactsPreservingClients,
         totalReaperDeferralsFromEbpf,
         totalStatementsRehydrated,
@@ -2117,6 +2473,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     },
     async close() {
       clearInterval(reaper);
+      if (healthSupervisor) clearInterval(healthSupervisor);
       for (const src of Array.from(shadowSessions.keys())) {
         await stopShadowSession(src, 0).catch(() => undefined);
       }

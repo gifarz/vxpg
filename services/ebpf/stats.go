@@ -20,7 +20,7 @@ const (
 	PolicyFlagAllowOutboundPg uint32 = 1 << 0
 )
 
-// TapStats matches struct tap_stats_t in vxpg_tap.bpf.c (136 bytes, 8-byte aligned).
+// TapStats matches struct tap_stats_t in vxpg_tap.bpf.c (152 bytes, 8-byte aligned).
 type TapStats struct {
 	PgRxBytes              uint64
 	PgTxBytes              uint64
@@ -40,14 +40,62 @@ type TapStats struct {
 	PolicyDroppedConntrack uint64
 	LastGuestIPv4          uint32
 	ReservedPad            uint32
+	LastGuestIPv6          [4]uint32
 }
 
-// TapPolicy matches struct tap_policy_t in vxpg_tap.bpf.c (16 bytes).
+// TapPolicy matches struct tap_policy_t in vxpg_tap.bpf.c (36 bytes, 4-byte aligned).
 type TapPolicy struct {
 	Mode              uint32
 	AllowedPort       uint32
 	ExpectedGuestIPv4 uint32
 	Flags             uint32
+	ExpectedGuestIPv6 [4]uint32
+	HasExpectedIPv6   uint32
+}
+
+// HibConnKey matches struct hib_conn_key_t in vxpg_tap.bpf.c (16 bytes).
+type HibConnKey struct {
+	ClientIP   uint32
+	ServerIP   uint32
+	ClientPort uint16
+	ServerPort uint16
+	Pad        uint32
+}
+
+// HibConnVal matches struct hib_conn_val_t in vxpg_tap.bpf.c (32 bytes).
+type HibConnVal struct {
+	RcvNxt             uint32
+	SndNxt             uint32
+	RcvWnd             uint16
+	WakeNotified       uint8
+	Active             uint8
+	BranchHash         uint32
+	KeepalivesAnswered uint64
+	WakePacketsSeen    uint64
+}
+
+// HibWakeEvent matches struct hib_wake_event_t in vxpg_tap.bpf.c (32 bytes).
+type HibWakeEvent struct {
+	KtimeNs    uint64
+	ClientIP   uint32
+	ServerIP   uint32
+	ClientPort uint16
+	ServerPort uint16
+	PayloadLen uint32
+	BranchHash uint32
+	IfIndex    uint32
+}
+
+type HibWakeEventRecord struct {
+	At         string `json:"at"`
+	KtimeNs    uint64 `json:"ktimeNs"`
+	ClientIP   string `json:"clientIp"`
+	ServerIP   string `json:"serverIp"`
+	ClientPort uint16 `json:"clientPort"`
+	ServerPort uint16 `json:"serverPort"`
+	PayloadLen uint32 `json:"payloadLen"`
+	BranchHash uint32 `json:"branchHash"`
+	IfIndex    uint32 `json:"ifindex"`
 }
 
 type TapAttribution struct {
@@ -63,6 +111,8 @@ type IfaceTapSnapshot struct {
 	VmmPID                 int      `json:"vmmPid,omitempty"`
 	GuestIP                string   `json:"guestIp,omitempty"`
 	ExpectedGuestIP        string   `json:"expectedGuestIp,omitempty"`
+	GuestIPv6              string   `json:"guestIpv6,omitempty"`
+	ExpectedGuestIPv6      string   `json:"expectedGuestIpv6,omitempty"`
 	MachineID              string   `json:"machineId,omitempty"`
 	BranchName             string   `json:"branchName,omitempty"`
 	PolicyMode             string   `json:"policyMode,omitempty"`
@@ -95,6 +145,14 @@ type TapProbeSnapshot struct {
 	TotalIfacesSeen             int                `json:"totalIfacesSeen"`
 	ActivePolicyIfaces          int                `json:"activePolicyIfaces"`
 	StatefulFirewall            bool               `json:"statefulFirewall"`
+	Ipv6AntiSpoofEnabled        bool               `json:"ipv6AntiSpoofEnabled"`
+	NetlinkActive               bool               `json:"netlinkActive"`
+	NetlinkEventsHandled        uint64             `json:"netlinkEventsHandled"`
+	NetlinkAttachments          uint64             `json:"netlinkAttachments"`
+	NetlinkLastAttachUs         uint64             `json:"netlinkLastAttachUs"`
+	HibernateGateIfaces         int                `json:"hibernateGateIfaces,omitempty"`
+	KernelKeepalivesAnswered    uint64             `json:"kernelKeepalivesAnswered,omitempty"`
+	KernelWakeEventsEmitted     uint64             `json:"kernelWakeEventsEmitted,omitempty"`
 	TotalPgRxBytes              uint64             `json:"totalPgRxBytes"`
 	TotalPgTxBytes              uint64             `json:"totalPgTxBytes"`
 	TotalPgPackets              uint64             `json:"totalPgPackets"`
@@ -157,6 +215,54 @@ func ParseIPv4ToBPF(ipStr string) uint32 {
 	return binary.NativeEndian.Uint32(v4)
 }
 
+// ParseIPv6ToBPF converts an IPv6 string into 4 native-endian uint32 words matching
+// __u32 ip6->saddr[4] inside the kernel eBPF program. Returns (words, ok).
+func ParseIPv6ToBPF(ipStr string) ([4]uint32, bool) {
+	var out [4]uint32
+	s := strings.TrimSpace(ipStr)
+	if s == "" || !strings.Contains(s, ":") {
+		return out, false
+	}
+	ip := net.ParseIP(s)
+	if ip == nil || ip.To4() != nil {
+		return out, false
+	}
+	v16 := ip.To16()
+	if v16 == nil {
+		return out, false
+	}
+	for i := 0; i < 4; i++ {
+		out[i] = binary.NativeEndian.Uint32(v16[i*4 : i*4+4])
+	}
+	return out, true
+}
+
+// FormatIPv6FromBPF converts 4 raw BPF uint32 words back into canonical IPv6 notation.
+func FormatIPv6FromBPF(raw [4]uint32) string {
+	if (raw[0] | raw[1] | raw[2] | raw[3]) == 0 {
+		return ""
+	}
+	var b [16]byte
+	for i := 0; i < 4; i++ {
+		binary.NativeEndian.PutUint32(b[i*4:i*4+4], raw[i])
+	}
+	return net.IP(b[:]).String()
+}
+
+// Htons16 converts a host-order TCP port into network byte order for BPF map keys.
+func Htons16(port uint16) uint16 {
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], port)
+	return binary.NativeEndian.Uint16(b[:])
+}
+
+// Ntohs16 converts a network-byte-order uint16 from a BPF ringbuf/map entry into host port.
+func Ntohs16(raw uint16) uint16 {
+	var b [2]byte
+	binary.NativeEndian.PutUint16(b[:], raw)
+	return binary.BigEndian.Uint16(b[:])
+}
+
 // AggregatePerCPU sums per-CPU BPF_MAP_TYPE_PERCPU_HASH entries into a single TapStats
 // while preserving the latest non-zero monotonic ktime_ns timestamp and observed guest IPv4.
 func AggregatePerCPU(perCPU []TapStats) TapStats {
@@ -184,6 +290,10 @@ func AggregatePerCPU(perCPU []TapStats) TapStats {
 		if c.LastGuestIPv4 != 0 && (out.LastGuestIPv4 == 0 || c.AllTcpPackets >= bestIPPackets) {
 			out.LastGuestIPv4 = c.LastGuestIPv4
 			bestIPPackets = c.AllTcpPackets
+		}
+		if (c.LastGuestIPv6[0]|c.LastGuestIPv6[1]|c.LastGuestIPv6[2]|c.LastGuestIPv6[3]) != 0 &&
+			(out.LastGuestIPv6[0]|out.LastGuestIPv6[1]|out.LastGuestIPv6[2]|out.LastGuestIPv6[3]) == 0 {
+			out.LastGuestIPv6 = c.LastGuestIPv6
 		}
 	}
 	return out
@@ -213,6 +323,7 @@ func BuildSnapshotWithRetired(pinnedPath string, nowKtimeNs uint64, entries []If
 		AttachedIfaces:              len(entries),
 		TotalIfacesSeen:             totalIfacesSeen,
 		StatefulFirewall:            true,
+		Ipv6AntiSpoofEnabled:        true,
 		TotalPgRxBytes:              retired.PgRxBytes,
 		TotalPgTxBytes:              retired.PgTxBytes,
 		TotalPgPackets:              retired.PgPackets,

@@ -17,6 +17,8 @@ type ebpfTapIface struct {
 	VmmPID                 int      `json:"vmmPid,omitempty"`
 	GuestIP                string   `json:"guestIp,omitempty"`
 	ExpectedGuestIP        string   `json:"expectedGuestIp,omitempty"`
+	GuestIPv6              string   `json:"guestIpv6,omitempty"`
+	ExpectedGuestIPv6      string   `json:"expectedGuestIpv6,omitempty"`
 	MachineID              string   `json:"machineId,omitempty"`
 	BranchName             string   `json:"branchName,omitempty"`
 	PolicyMode             string   `json:"policyMode,omitempty"`
@@ -49,6 +51,14 @@ type ebpfTapTelemetry struct {
 	TotalIfacesSeen             int            `json:"totalIfacesSeen,omitempty"`
 	ActivePolicyIfaces          int            `json:"activePolicyIfaces,omitempty"`
 	StatefulFirewall            bool           `json:"statefulFirewall,omitempty"`
+	Ipv6AntiSpoofEnabled        bool           `json:"ipv6AntiSpoofEnabled,omitempty"`
+	NetlinkActive               bool           `json:"netlinkActive,omitempty"`
+	NetlinkEventsHandled        uint64         `json:"netlinkEventsHandled,omitempty"`
+	NetlinkAttachments          uint64         `json:"netlinkAttachments,omitempty"`
+	NetlinkLastAttachUs         uint64         `json:"netlinkLastAttachUs,omitempty"`
+	HibernateGateIfaces         int            `json:"hibernateGateIfaces,omitempty"`
+	KernelKeepalivesAnswered    uint64         `json:"kernelKeepalivesAnswered,omitempty"`
+	KernelWakeEventsEmitted     uint64         `json:"kernelWakeEventsEmitted,omitempty"`
 	TotalPgRxBytes              uint64         `json:"totalPgRxBytes"`
 	TotalPgTxBytes              uint64         `json:"totalPgTxBytes"`
 	TotalPgPackets              uint64         `json:"totalPgPackets"`

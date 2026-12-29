@@ -2,7 +2,14 @@ import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import type { Client } from "virtax";
 import { openBackendConnection, type PgBackendConnection } from "./pg-backend.js";
-import { encodeSimpleQuery, parseReadyForQueryStatus, type PgFrame } from "./pg-wire.js";
+import {
+  encodeCloseStatement,
+  encodeSimpleQuery,
+  encodeSync,
+  extractPgMessages,
+  parseReadyForQueryStatus,
+  type PgFrame,
+} from "./pg-wire.js";
 import type { StateStore } from "./store.js";
 
 export interface ShadowGatePolicy {
@@ -87,6 +94,8 @@ export interface ShadowTurn {
   user: string;
   database: string;
   steps: ShadowStep[];
+  /** Client session's live named Parse frames (stmtName -> raw 'P' frame) for cross-turn replay. */
+  preparedStmts?: Record<string, Buffer>;
 }
 
 export interface ShadowSessionOptions {
@@ -204,6 +213,7 @@ export class ShadowSession {
   private workerRunning = false;
   private drainWaiters: Array<() => void> = [];
   private backends = new Map<string, PgBackendConnection>();
+  private backendPreparedStmts = new Map<PgBackendConnection, Map<string, Buffer>>();
 
   private enqueuedTurns = 0;
   private replayedTurns = 0;
@@ -305,6 +315,7 @@ export class ShadowSession {
   private async closeAllBackends(): Promise<void> {
     const conns = Array.from(this.backends.values());
     this.backends.clear();
+    this.backendPreparedStmts.clear();
     await Promise.all(conns.map((c) => c.close().catch(() => undefined)));
   }
 
@@ -316,6 +327,7 @@ export class ShadowSession {
     }
     if (existing) {
       this.backends.delete(key);
+      this.backendPreparedStmts.delete(existing);
       await existing.close().catch(() => undefined);
     }
 
@@ -333,7 +345,102 @@ export class ShadowSession {
       { application_name: "vxpg-shadow" },
     );
     this.backends.set(key, conn);
+    this.backendPreparedStmts.set(conn, new Map());
     return conn;
+  }
+
+  private async ensurePreparedStatements(
+    conn: PgBackendConnection,
+    step: ShadowStep,
+    turnPrepared?: Record<string, Buffer>,
+  ): Promise<Buffer[]> {
+    let defined = this.backendPreparedStmts.get(conn);
+    if (!defined) {
+      defined = new Map();
+      this.backendPreparedStmts.set(conn, defined);
+    }
+
+    const outFrames: Buffer[] = [];
+    for (const rawBuf of step.frames) {
+      const { frames } = extractPgMessages(rawBuf);
+      if (frames.length === 0) {
+        outFrames.push(rawBuf);
+        continue;
+      }
+      for (const f of frames) {
+        if (f.type === "P") {
+          const nul = f.payload.indexOf(0);
+          if (nul > 0) {
+            const stmtName = f.payload.toString("utf8", 0, nul);
+            const prev = defined.get(stmtName);
+            if (prev && prev.equals(f.raw)) {
+              // Already parsed identically on this shadow backend — skip duplicate Parse to avoid 42P05.
+              continue;
+            }
+            if (prev) {
+              // Statement name reused with different SQL: close old statement first so Parse succeeds.
+              outFrames.push(encodeCloseStatement(stmtName));
+            }
+            defined.set(stmtName, Buffer.from(f.raw));
+          }
+          outFrames.push(f.raw);
+        } else if (f.type === "B") {
+          const pNul = f.payload.indexOf(0);
+          const sNul = pNul !== -1 ? f.payload.indexOf(0, pNul + 1) : -1;
+          if (pNul !== -1 && sNul > pNul + 1) {
+            const stmtName = f.payload.toString("utf8", pNul + 1, sNul);
+            if (!defined.has(stmtName) && turnPrepared?.[stmtName]) {
+              const parseRaw = Buffer.from(turnPrepared[stmtName]!);
+              // Parse statement on the shadow backend ahead of Bind so cross-turn drivers never hit 26000.
+              await conn.write(parseRaw);
+              await conn.write(encodeSync());
+              while (true) {
+                const rf = await conn.readFrame();
+                if (!rf) throw new Error("Candidate shadow backend closed during Parse rehydration");
+                if (rf.type === "Z") break;
+              }
+              defined.set(stmtName, parseRaw);
+            }
+          }
+          outFrames.push(f.raw);
+        } else if (f.type === "D" && f.payload.length >= 2 && f.payload[0] === 0x53) {
+          const nul = f.payload.indexOf(0, 1);
+          if (nul > 1) {
+            const stmtName = f.payload.toString("utf8", 1, nul);
+            if (!defined.has(stmtName) && turnPrepared?.[stmtName]) {
+              const parseRaw = Buffer.from(turnPrepared[stmtName]!);
+              await conn.write(parseRaw);
+              await conn.write(encodeSync());
+              while (true) {
+                const rf = await conn.readFrame();
+                if (!rf) throw new Error("Candidate shadow backend closed during Describe Parse rehydration");
+                if (rf.type === "Z") break;
+              }
+              defined.set(stmtName, parseRaw);
+            }
+          }
+          outFrames.push(f.raw);
+        } else if (f.type === "C" && f.payload.length >= 2 && f.payload[0] === 0x53) {
+          const nul = f.payload.indexOf(0, 1);
+          if (nul > 1) {
+            defined.delete(f.payload.toString("utf8", 1, nul));
+          }
+          outFrames.push(f.raw);
+        } else if (f.type === "Q") {
+          const sql = f.payload.toString("utf8").replace(/\0+$/, "").trim();
+          if (/^(?:DISCARD\s+ALL|DEALLOCATE\s+(?:PREPARE\s+)?ALL)\s*;?$/i.test(sql)) {
+            defined.clear();
+          } else {
+            const m = /^DEALLOCATE\s+(?:PREPARE\s+)?("[^"]+"|[a-zA-Z_][a-zA-Z0-9_$]*)\s*;?$/i.exec(sql);
+            if (m) defined.delete(m[1]!.replace(/^"|"$/g, ""));
+          }
+          outFrames.push(f.raw);
+        } else {
+          outFrames.push(f.raw);
+        }
+      }
+    }
+    return outFrames;
   }
 
   private recordSample(sample: ShadowDivergenceSample): void {
@@ -346,6 +453,7 @@ export class ShadowSession {
   private async replayStep(
     conn: PgBackendConnection,
     step: ShadowStep,
+    turnPrepared?: Record<string, Buffer>,
   ): Promise<{
     shadowMs: number;
     shadowSqlState: string | null;
@@ -354,8 +462,9 @@ export class ShadowSession {
     shadowDataHash: string;
     txStatus: "I" | "T" | "E";
   }> {
+    const framesToSend = await this.ensurePreparedStatements(conn, step, turnPrepared);
     const t0 = performance.now();
-    for (const buf of step.frames) {
+    for (const buf of framesToSend) {
       await conn.write(buf);
     }
 
@@ -422,15 +531,16 @@ export class ShadowSession {
       const step = turn.steps[i]!;
       let res: Awaited<ReturnType<ShadowSession["replayStep"]>>;
       try {
-        res = await this.replayStep(conn, step);
+        res = await this.replayStep(conn, step, turn.preparedStmts);
       } catch (err) {
         // Retry once on step 0 if the idle shadow connection closed between turns.
         this.backends.delete(`${turn.user}:${turn.database}`);
+        this.backendPreparedStmts.delete(conn);
         await conn.close().catch(() => undefined);
         if (i === 0) {
           try {
             conn = await this.getOrOpenBackend(turn.user, turn.database);
-            res = await this.replayStep(conn, step);
+            res = await this.replayStep(conn, step, turn.preparedStmts);
           } catch (retryErr) {
             const msg = retryErr instanceof Error ? retryErr.message : String(retryErr);
             this.replayedQueries++;

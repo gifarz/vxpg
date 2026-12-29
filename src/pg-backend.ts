@@ -118,6 +118,40 @@ export class PgBackendConnection {
   }
 
   /**
+   * Executes a single simple-protocol SQL statement and returns decoded text rows
+   * (plus any PG ErrorResponse message) over this already-authenticated PG tunnel.
+   */
+  async querySimple(sql: string): Promise<{ rows: string[][]; error?: string }> {
+    await this.write(encodeSimpleQuery(sql));
+    const rows: string[][] = [];
+    let error: string | undefined;
+    while (true) {
+      const frame = await this.readFrame();
+      if (!frame) throw new Error("Backend closed during querySimple");
+      if (frame.type === "D") {
+        const colCount = frame.payload.readInt16BE(0);
+        const vals: string[] = [];
+        let off = 2;
+        for (let i = 0; i < colCount; i++) {
+          const len = frame.payload.readInt32BE(off);
+          off += 4;
+          if (len === -1) {
+            vals.push("");
+          } else {
+            vals.push(frame.payload.toString("utf8", off, off + len));
+            off += len;
+          }
+        }
+        rows.push(vals);
+      } else if (frame.type === "E") {
+        error = parseErrorMessage(frame.payload);
+      } else if (frame.type === "Z") {
+        return { rows, ...(error ? { error } : {}) };
+      }
+    }
+  }
+
+  /**
    * Resets session-level GUC state (e.g., search_path set by pg_restore),
    * temp tables, and prepared statements before handing a pooled backend
    * to a different multiplexed client (PgBouncer server_reset_query).

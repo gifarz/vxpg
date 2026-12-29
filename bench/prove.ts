@@ -846,6 +846,7 @@ export async function runWorkloadProof(
     uiPort: 0,
     defaultBranch: mainName,
     reaperIntervalMs: 600_000,
+    enableForkOffload: true,
   });
 
   const mainDsn = `postgres://postgres:${DEFAULT_PG_PASSWORD}@127.0.0.1:${proxy.pgPort}/${mainName}`;

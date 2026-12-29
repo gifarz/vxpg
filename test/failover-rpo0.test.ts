@@ -3,9 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Client } from "virtax";
+import { startProxy } from "../src/proxy.js";
 import { reconcileCluster } from "../src/reconcile.js";
 import { StateStore } from "../src/store.js";
-import { compactBranch, disableSyncWal, enableSyncWal, failoverBranch } from "../src/virtax.js";
+import { compactBranch, disableSyncWal, enableSyncWal, failoverBranch, hibernateBranch, wakeBranch } from "../src/virtax.js";
 
 function makeTwoWorkerMock(opts: { deadWorkerOnRearm?: string } = {}) {
   let seq = 1;
@@ -94,6 +95,16 @@ function makeTwoWorkerMock(opts: { deadWorkerOnRearm?: string } = {}) {
       async stop(id: string) {
         const m = machines.get(id);
         if (m) m.phase = "stopped";
+        return { arrived: m };
+      },
+      async hibernate(id: string) {
+        const m = machines.get(id);
+        if (m) m.phase = "hibernated";
+        return { arrived: m };
+      },
+      async wake(id: string) {
+        const m = machines.get(id);
+        if (m) m.phase = "running";
         return { arrived: m };
       },
       async remove(id: string) {
@@ -324,5 +335,61 @@ describe("Hot-standby RPO=0 failover, auto-rearm, reconcile protection, and boun
     const basebackupBoot = mock.createCmds.find((c) => c.cmd.includes("pg_basebackup"));
     expect(basebackupBoot?.cmd).toContain("/# BEGIN vxpg-compact-repl/,/# END vxpg-compact-repl/d");
     expect(basebackupBoot?.cmd).not.toContain("/vxpg-compact-repl/,$d");
+    // Must preserve user postgresql.conf / postgresql.auto.conf GUCs (never overwrite with hardcoded CLI flags).
+    expect(basebackupBoot?.cmd).not.toContain("-c shared_buffers=128MB");
+    expect(basebackupBoot?.cmd).not.toContain("-c max_connections=100");
+  });
+
+  it("coordinates hot-standby hibernate and wake in lockstep with the primary branch", async () => {
+    const mock = makeTwoWorkerMock();
+    const store = makeStore();
+
+    const armed = await enableSyncWal(mock.client, store, "main", { mode: "hot-standby" });
+    // Verify fast-failover standby tuning GUCs & no hardcoded shared_buffers overwrite
+    const stbyBoot = mock.createCmds.find((c) => c.cmd.includes("standby.signal"));
+    expect(stbyBoot?.cmd).toContain("wal_retrieve_retry_interval = '50ms'");
+    expect(stbyBoot?.cmd).toContain("connect_timeout=1");
+    expect(stbyBoot?.cmd).not.toContain("-c shared_buffers=128MB");
+
+    await hibernateBranch(mock.client, store, "main");
+    expect(mock.machines.get("mch_primary")?.phase).toBe("hibernated");
+    expect(mock.machines.get(armed.syncWal.walMachineId)?.phase).toBe("hibernated");
+
+    await wakeBranch(mock.client, store, "main");
+    expect(mock.machines.get("mch_primary")?.phase).toBe("running");
+    expect(mock.machines.get(armed.syncWal.walMachineId)?.phase).toBe("running");
+  });
+
+  it("autonomously detects primary death inside startProxy and promotes hot standby with zero manual CLI calls", async () => {
+    const mock = makeTwoWorkerMock();
+    const store = makeStore();
+
+    const armed = await enableSyncWal(mock.client, store, "main", { mode: "hot-standby" });
+    const proxy = await startProxy({
+      client: mock.client,
+      store,
+      pgPort: 0,
+      uiPort: 0,
+      reaperIntervalMs: 60_000,
+      autoFailover: { enabled: true, probeIntervalMs: 150, failureThreshold: 1, autoRearm: true },
+    });
+
+    try {
+      // Simulate sudden primary VMM kill -9 (primary transitions to stopped; zero manual failoverBranch() calls!).
+      mock.machines.get("mch_primary")!.phase = "stopped";
+      const rec = await proxy.waitForAutonomousFailover("main", 0, 5000);
+
+      expect(rec.branch).toBe("main");
+      expect(rec.trigger).toBe("health-probe");
+      expect(rec.rpoSeconds).toBe(0);
+      expect(rec.walReplayMode).toBe("hot-standby-sync-rpo0");
+      expect(rec.newMachineId).toBe(armed.syncWal.walMachineId);
+      expect(rec.toWorker).toBe("worker-1");
+      expect(rec.rearmed).toBe(true);
+      expect(rec.rearmStandbyWorker).toBe("worker-0");
+      expect(proxy.getMetrics().totalAutonomousFailovers).toBe(1);
+    } finally {
+      await proxy.close();
+    }
   });
 });

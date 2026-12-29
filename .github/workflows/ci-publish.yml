@@ -81,10 +81,11 @@ jobs:
           echo "data_checksums: $CSUM"
           test "$CSUM" = "on"
 
-          # Verify shared memory + hooks active
+          # Verify shared memory + mmap fork-epoch page + hooks active
           STATS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT vxpg_cow_stats()::text;")
           echo "Initial vxpg_cow_stats: $STATS"
           echo "$STATS" | grep -q '"shmemActive":true'
+          echo "$STATS" | grep -q '"mmapEpochActive":true'
 
           # Seed 75k rows (~44 MiB > 32MB shared_buffers) in one transaction so table exceeds RAM
           # and hint bits remain unset until scrubbed.
@@ -137,19 +138,22 @@ jobs:
             console.log("POST_SCRUB_SCAN_OK", { dirtied, hits: j["Shared Hit Blocks"] });
           ' "$EXP"
 
-          # Verify Visibility Map settling enables natural zero-Heap-Fetch Index-Only Scan WITHOUT VACUUM,
-          # and verify shared catalog scrubbing (pg_filenode.map via RelationMapOidToFilenumber) + B-tree LP_DEAD!
-          # Note: ANALYZE never sets Visibility Map bits; it only counts existing VM bits (visibilitymap_count)
-          # into pg_class.relallvisible so the planner naturally picks Index-Only Scan without planner hacks.
-          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c "ANALYZE app_items;"
+          # Verify Visibility Map settling + in-place pg_class.relallvisible update enables natural
+          # zero-Heap-Fetch Index-Only Scan WITHOUT VACUUM and WITHOUT post-fork ANALYZE!
           REL_AV=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
             "SELECT relallvisible::text FROM pg_class WHERE relname = 'app_items';")
           IOS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -X -q -tA \
             -c "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(id) FROM app_items;")
+          PM=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -X -q -tA \
+            -c "SELECT vxpg_pagemap_reset();" \
+            -c "SELECT count(*), sum(length(payload)) FROM app_items;" \
+            -c "SELECT vxpg_pagemap_breakdown()::text;" | tail -n 1)
+          echo "pagemap breakdown after post-scrub scan: $PM"
           node -e '
             const appScrub = JSON.parse(process.argv[1]);
             const relAllVisible = Number(process.argv[2]);
             const plan = JSON.parse(process.argv[3])[0].Plan;
+            const pm = JSON.parse(process.argv[4]);
             const findIos = (n) => {
               if (!n) return undefined;
               if (n["Node Type"] === "Index Only Scan") return n;
@@ -159,11 +163,15 @@ jobs:
             const iosNode = findIos(plan);
             const hf = iosNode ? iosNode["Heap Fetches"] : undefined;
             if ((appScrub.visibilityMapPagesSet ?? 0) <= 0) throw new Error("expected visibilityMapPagesSet > 0, got " + appScrub.visibilityMapPagesSet);
-            if (relAllVisible <= 0) throw new Error("expected pg_class.relallvisible > 0 after VM scrub + ANALYZE, got " + relAllVisible);
+            if ((appScrub.relallvisibleUpdates ?? 0) <= 0) throw new Error("expected relallvisibleUpdates > 0, got " + appScrub.relallvisibleUpdates);
+            if (relAllVisible <= 0) throw new Error("expected pg_class.relallvisible > 0 WITHOUT ANALYZE, got " + relAllVisible);
             if ((appScrub.sharedCatalogBuffersScanned ?? 0) <= 0) throw new Error("expected sharedCatalogBuffersScanned > 0");
-            if (!iosNode || hf !== 0) throw new Error("expected natural Index Only Scan with Heap Fetches === 0, got plan=" + JSON.stringify(plan));
-            console.log("VM_INDEX_ONLY_SCAN_AND_SHARED_CATALOG_OK", { vmPagesSet: appScrub.visibilityMapPagesSet, relAllVisible, sharedCat: appScrub.sharedCatalogBuffersScanned, heapFetches: hf });
-          ' "$APP_SCRUB" "$REL_AV" "$IOS"
+            if (!iosNode || hf !== 0) throw new Error("expected natural Index Only Scan WITHOUT ANALYZE with Heap Fetches === 0, got plan=" + JSON.stringify(plan));
+            if (pm.supported && pm.bufferBlocks.softDirtyPages !== 0) {
+              throw new Error("expected 0 BufferBlocks soft-dirty pages after scrub, got " + pm.bufferBlocks.softDirtyPages);
+            }
+            console.log("ZERO_ANALYZE_VM_IOS_AND_PAGEMAP_OK", { vmPagesSet: appScrub.visibilityMapPagesSet, relallvisibleUpdates: appScrub.relallvisibleUpdates, relAllVisible, sharedCat: appScrub.sharedCatalogBuffersScanned, heapFetches: hf, pagemap: pm });
+          ' "$APP_SCRUB" "$REL_AV" "$IOS" "$PM"
 
           # Verify B-tree leaf LP_DEAD hint-bit scrubbing after DELETE without VACUUM
           docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c \

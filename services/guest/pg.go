@@ -11,10 +11,14 @@ import (
 )
 
 type tableMetric struct {
-	Schema   string `json:"schema"`
-	Name     string `json:"name"`
-	RowCount int64  `json:"rowCount"`
-	Bytes    int64  `json:"bytes"`
+	Schema        string `json:"schema"`
+	Name          string `json:"name"`
+	RowCount      int64  `json:"rowCount"`
+	Bytes         int64  `json:"bytes"`
+	SchemaHash    string `json:"schemaHash,omitempty"`
+	WriteSig      string `json:"writeSig,omitempty"`
+	RelPages      int64  `json:"relPages,omitempty"`
+	RelAllVisible int64  `json:"relAllVisible,omitempty"`
 }
 
 type lineageRow struct {
@@ -38,6 +42,7 @@ type cowScrubResult struct {
 	SharedBlksRead              int64    `json:"sharedBlksRead"`
 	TuplesHinted                int64    `json:"tuplesHinted,omitempty"`
 	VisibilityMapPagesSet       int64    `json:"visibilityMapPagesSet,omitempty"`
+	RelallvisibleUpdates        int64    `json:"relallvisibleUpdates,omitempty"`
 	IndexPagesScanned           int64    `json:"indexPagesScanned,omitempty"`
 	IndexTuplesHinted           int64    `json:"indexTuplesHinted,omitempty"`
 	RelationsVisited            int64    `json:"relationsVisited,omitempty"`
@@ -251,6 +256,7 @@ func runCowExtensionScrub(ctx context.Context, password string) (*cowScrubResult
 		agg.SharedBlksRead += one.SharedBlksRead
 		agg.TuplesHinted += one.TuplesHinted
 		agg.VisibilityMapPagesSet += one.VisibilityMapPagesSet
+		agg.RelallvisibleUpdates += one.RelallvisibleUpdates
 		agg.IndexPagesScanned += one.IndexPagesScanned
 		agg.IndexTuplesHinted += one.IndexTuplesHinted
 		agg.RelationsVisited += one.RelationsVisited
@@ -645,34 +651,42 @@ func pgMetricsSnapshot(ctx context.Context, password string) (dbSizeBytes int64,
 	_ = conn.QueryRow(ctx, "SELECT count(*)::bigint FROM pg_stat_activity WHERE backend_type = 'client backend'").Scan(&activeBackends)
 	_ = conn.QueryRow(ctx, "SELECT pg_current_wal_lsn()::text").Scan(&lsn)
 
-	// Fetch exact user table names in public schema (skip internal _vxpg_lineage).
+	// O(1) catalog + write-counter + schema-fingerprint metrics query (zero full-table SELECT count(*) scans).
 	rows, err := conn.Query(ctx, `
-		SELECT schemaname, tablename, pg_total_relation_size(quote_ident(schemaname) || '.' || quote_ident(tablename))::bigint
-		FROM pg_tables
-		WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
-		  AND tablename <> '_vxpg_lineage'
-		ORDER BY schemaname, tablename
+		SELECT
+			n.nspname AS schemaname,
+			c.relname AS tablename,
+			GREATEST(0, COALESCE(s.n_live_tup, CASE WHEN c.reltuples >= 0 THEN c.reltuples::bigint ELSE 0 END))::bigint AS est_rows,
+			pg_total_relation_size(c.oid)::bigint AS total_bytes,
+			COALESCE((
+				SELECT md5(string_agg(a.attname || ':' || a.atttypid::text || ':' || a.attnotnull::text || ':' || a.attnum::text, ',' ORDER BY a.attnum))
+				FROM pg_attribute a
+				WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+			), '') AS schema_hash,
+			COALESCE(s.n_tup_ins, 0)::text || '/' || COALESCE(s.n_tup_upd, 0)::text || '/' || COALESCE(s.n_tup_del, 0)::text || '/' || c.relfilenode::text AS write_sig,
+			c.relpages::bigint,
+			c.relallvisible::bigint
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
+		WHERE c.relkind IN ('r', 'p', 'm')
+		  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+		  AND c.relname <> '_vxpg_lineage'
+		ORDER BY n.nspname, c.relname
 	`)
 	if err != nil {
 		return dbSizeBytes, activeBackends, lsn, nil, err
 	}
+	defer rows.Close()
+
 	var names []tableMetric
 	for rows.Next() {
 		var m tableMetric
-		if err := rows.Scan(&m.Schema, &m.Name, &m.Bytes); err == nil {
+		if err := rows.Scan(&m.Schema, &m.Name, &m.RowCount, &m.Bytes, &m.SchemaHash, &m.WriteSig, &m.RelPages, &m.RelAllVisible); err == nil {
 			names = append(names, m)
 		}
 	}
-	rows.Close()
-
-	for i := range names {
-		quoted := pgx.Identifier{names[i].Schema, names[i].Name}.Sanitize()
-		var cnt int64
-		if err := conn.QueryRow(ctx, "SELECT count(*)::bigint FROM "+quoted).Scan(&cnt); err == nil {
-			names[i].RowCount = cnt
-		}
-	}
-	return dbSizeBytes, activeBackends, lsn, names, nil
+	return dbSizeBytes, activeBackends, lsn, names, rows.Err()
 }
 
 func runSQLQuery(ctx context.Context, password, database, sql string) queryResult {

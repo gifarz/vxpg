@@ -137,6 +137,10 @@ export interface MultiWorkerFailoverRun {
   oldMachineId: string;
   newMachineId: string;
   pointId: string;
+  killMethod?: "os-sigkill-virtax-vmm" | "api-force-stop";
+  killedVmmPid?: number;
+  autonomousFailover?: boolean;
+  detectionMs?: number;
   failoverMs: number;
   rpoSeconds: number;
   walReplayMode?: "hot-standby-sync-rpo0" | "sync-wal-disk-rpo0" | "point-only";
@@ -202,6 +206,16 @@ export interface MultiWorkerMoveFailoverResult {
   allPassed: boolean;
 }
 
+export interface PagemapCowBreakdown {
+  supported: boolean;
+  pageBytes?: number;
+  nBuffers?: number;
+  bufferBlocksSoftDirtyPages: number;
+  bufferBlocksSoftDirtyMiB: number;
+  bufferDescriptorsSoftDirtyPages: number;
+  bufferDescriptorsSoftDirtyMiB: number;
+}
+
 export interface CowExtensionScrubCase extends CowHintBitCase {
   scrubElapsedMs?: number;
   prepareMs?: number;
@@ -213,7 +227,9 @@ export interface CowExtensionScrubCase extends CowHintBitCase {
   buffersSkippedRewrite?: number;
   sharedBlksRead?: number;
   tuplesHinted?: number;
+  relallvisibleUpdates?: number;
   amcheckCorruptions?: number;
+  pagemap?: PagemapCowBreakdown;
 }
 
 export interface EbpfTapProofSummary {
@@ -225,6 +241,11 @@ export interface EbpfTapProofSummary {
   attributedIfaces?: number;
   activePolicyIfaces?: number;
   statefulFirewall?: boolean;
+  ipv6AntiSpoofEnabled?: boolean;
+  netlinkActive?: boolean;
+  netlinkEventsHandled?: number;
+  netlinkAttachments?: number;
+  netlinkLastAttachUs?: number;
   totalPgPackets: number;
   totalPgRxBytes: number;
   totalPgTxBytes: number;
@@ -263,6 +284,9 @@ export interface PressureAndMultiDbProof {
   heapBuffersScanned: number;
   sharedCatalogBuffersScanned?: number;
   visibilityMapPagesSet?: number;
+  relallvisibleUpdates?: number;
+  relallvisibleWithoutAnalyze?: number;
+  indexOnlyScanWithoutAnalyze?: boolean;
   indexOnlyScanHeapFetches?: number;
   indexPagesScanned?: number;
   indexTuplesHinted?: number;
@@ -315,7 +339,7 @@ export interface EbpfActivePolicyProof {
 
 export interface LiveCompactionProof {
   branchName: string;
-  compactionMethod?: "pg_basebackup-vm2vm" | "mock";
+  compactionMethod?: "pg_basebackup-vm2vm";
   transferredBytes?: number;
   previousCowDepth: number;
   newCowDepth: number;
@@ -327,6 +351,9 @@ export interface LiveCompactionProof {
   compactedMs: number;
   databasesCopied: string[];
   customRoleAndGrantsPreserved?: boolean;
+  customGucWorkMemPreserved?: boolean;
+  forkOffloadVerified?: boolean;
+  forkOffloadMs?: number;
   openTlsClientPreserved: boolean;
   postgresRowsVerified: boolean;
   appdbRowsVerified: boolean;
@@ -359,6 +386,11 @@ export interface CowExtensionAndPrngResult {
     forkBEpoch: number;
     forkAReseededBackends: number;
     forkBReseededBackends: number;
+    mmapEpochActive?: boolean;
+    atforkAuthReseeds?: number;
+    clientAuthReseeds?: number;
+    scramNoncesTested?: number;
+    scramNonceCollisions?: number;
     forkARandomSample: string;
     forkBRandomSample: string;
     distinctRandomOutputs: boolean;
@@ -412,6 +444,11 @@ async function queryHostFullTelemetryFromVm(
         totalIfacesSeen?: number;
         activePolicyIfaces?: number;
         statefulFirewall?: boolean;
+        ipv6AntiSpoofEnabled?: boolean;
+        netlinkActive?: boolean;
+        netlinkEventsHandled?: number;
+        netlinkAttachments?: number;
+        netlinkLastAttachUs?: number;
         totalPgPackets?: number;
         totalPgRxBytes?: number;
         totalPgTxBytes?: number;
@@ -452,6 +489,19 @@ async function queryHostFullTelemetryFromVm(
             ? { activePolicyIfaces: Number(parsed.ebpfTap.activePolicyIfaces) }
             : {}),
           ...(parsed.ebpfTap.statefulFirewall !== undefined ? { statefulFirewall: Boolean(parsed.ebpfTap.statefulFirewall) } : {}),
+          ...(parsed.ebpfTap.ipv6AntiSpoofEnabled !== undefined
+            ? { ipv6AntiSpoofEnabled: Boolean(parsed.ebpfTap.ipv6AntiSpoofEnabled) }
+            : {}),
+          ...(parsed.ebpfTap.netlinkActive !== undefined ? { netlinkActive: Boolean(parsed.ebpfTap.netlinkActive) } : {}),
+          ...(parsed.ebpfTap.netlinkEventsHandled !== undefined
+            ? { netlinkEventsHandled: Number(parsed.ebpfTap.netlinkEventsHandled) }
+            : {}),
+          ...(parsed.ebpfTap.netlinkAttachments !== undefined
+            ? { netlinkAttachments: Number(parsed.ebpfTap.netlinkAttachments) }
+            : {}),
+          ...(parsed.ebpfTap.netlinkLastAttachUs !== undefined
+            ? { netlinkLastAttachUs: Number(parsed.ebpfTap.netlinkLastAttachUs) }
+            : {}),
           totalPgPackets: Number(parsed.ebpfTap.totalPgPackets ?? 0),
           totalPgRxBytes: Number(parsed.ebpfTap.totalPgRxBytes ?? 0),
           totalPgTxBytes: Number(parsed.ebpfTap.totalPgTxBytes ?? 0),
@@ -766,12 +816,15 @@ export async function runMultiWorkerStressExpL(params: {
   movesCount?: number;
   failoversCount?: number;
   rpo0?: boolean;
+  /** Optional shell command template to OS-SIGKILL the primary virtax-vmm process ({worker}, {machineId}). */
+  killVmmCmd?: string;
 }): Promise<MultiWorkerMoveFailoverResult> {
   const { client, store, proxy, stamp } = params;
   const activeClientsCount = params.activeClients ?? 8;
   const movesCount = params.movesCount ?? 5;
   const failoversCount = params.failoversCount ?? 3;
   const useRpo0 = params.rpo0 !== false;
+  const killVmmCmd = params.killVmmCmd ?? process.env.VXPG_KILL_VMM_CMD;
 
   const aliveWorkers = (await client.node.list({ kind: "worker" }).catch(() => [])).filter(
     (n) => n.health !== "dead" && n.membership !== "draining" && n.membership !== "drained",
@@ -964,6 +1017,11 @@ export async function runMultiWorkerStressExpL(params: {
       let pointIdForFo: string;
       let postPointAckedIds: number[] = [];
 
+      let killMethod: "os-sigkill-virtax-vmm" | "api-force-stop" = "api-force-stop";
+      let killedVmmPid: number | undefined;
+      let autonomousFailover = false;
+      let detectionMs: number | undefined;
+
       if (useRpo0) {
         // Arm a synchronous hot-standby microVM on the SURVIVING worker on failover #1
         // (subsequent failovers automatically reuse the standby auto-rearmed by failoverBranch!).
@@ -990,8 +1048,18 @@ export async function runMultiWorkerStressExpL(params: {
           if (idNum > 0) postPointAckedIds.push(idNum);
         }
 
-        // Hard-kill primary VM mid-operation (simulating sudden primary worker SIGKILL!).
-        await client.machine.stop(curBr.machineId as MachineId, { force: true, wait: true }).catch(() => undefined);
+        if (killVmmCmd) {
+          // Execute REAL OS SIGKILL (kill -9) directly against the live virtax-vmm process on the primary worker!
+          const resolvedKill = killVmmCmd
+            .replaceAll("{worker}", curWorker)
+            .replaceAll("{machineId}", curBr.machineId);
+          const { stdout: killOut } = await execFileAsync("bash", ["-c", resolvedKill], { timeout: 20_000 });
+          const pidMatch = killOut.match(/KILLED_PID=(\d+)/);
+          if (pidMatch) killedVmmPid = Number(pidMatch[1]);
+          killMethod = "os-sigkill-virtax-vmm";
+        } else {
+          await client.machine.stop(curBr.machineId as MachineId, { force: true, wait: true }).catch(() => undefined);
+        }
       } else {
         const capPt = (await withTransientRetry(() =>
           client.machine.capture(curBr.machineId as MachineId, { name: `vxpg-${mwName}-fo${f}-${stamp}` }, { wait: true }),
@@ -1013,13 +1081,52 @@ export async function runMultiWorkerStressExpL(params: {
         pointIdForFo = capPt.id;
       }
 
-      // Promote surviving hot standby in-place (< 2s cutover, 0 lost commits), release parked TLS
-      // clients immediately, and auto-rearm a fresh hot standby on the alternate worker for f < N!
-      const fo = await proxy.failoverBranch(mwName, {
-        to: destWorker,
-        fromPointId: pointIdForFo,
-        autoRearm: useRpo0 && f < failoversCount,
-      });
+      // When killVmmCmd is used with autoFailover enabled on the proxy, wait for the proxy's
+      // AUTONOMOUS health supervisor to detect the VMM SIGKILL and promote the hot standby with
+      // ZERO manual proxy.failoverBranch() calls!
+      let fo: {
+        fromWorker: string;
+        toWorker: string;
+        oldMachineId: string;
+        newMachineId: string;
+        pointId: string;
+        failoverMs: number;
+        rpoSeconds: number;
+        walReplayMode?: "hot-standby-sync-rpo0" | "sync-wal-disk-rpo0" | "point-only";
+        walReplayMs?: number;
+        walSegmentsReplayed?: number;
+        policyPersisted?: boolean;
+        rearmed?: boolean;
+        rearmStandbyWorker?: string;
+        rearmMs?: number;
+      };
+      if (useRpo0 && killVmmCmd) {
+        const prevAutoCount = proxy.getAutonomousFailovers().filter((r) => r.branch === mwName).length;
+        const autoRec = await proxy.waitForAutonomousFailover(mwName, prevAutoCount, 45_000);
+        autonomousFailover = true;
+        detectionMs = autoRec.detectionMs;
+        fo = {
+          fromWorker: autoRec.fromWorker,
+          toWorker: autoRec.toWorker,
+          oldMachineId: autoRec.oldMachineId,
+          newMachineId: autoRec.newMachineId,
+          pointId: autoRec.pointId,
+          failoverMs: autoRec.failoverMs,
+          rpoSeconds: autoRec.rpoSeconds,
+          walReplayMode: autoRec.walReplayMode,
+          walReplayMs: autoRec.promoteMs,
+          policyPersisted: autoRec.policyPersisted,
+          rearmed: autoRec.rearmed,
+          rearmStandbyWorker: autoRec.rearmStandbyWorker,
+          rearmMs: autoRec.rearmMs,
+        };
+      } else {
+        fo = await proxy.failoverBranch(mwName, {
+          to: destWorker,
+          fromPointId: pointIdForFo,
+          autoRearm: useRpo0 && f < failoversCount,
+        });
+      }
       const aliveCount = clients.filter((c) => !c.closed).length;
 
       // Release previous iteration's baseline Point so high-N failover loops stay bounded in pool space.
@@ -1050,6 +1157,10 @@ export async function runMultiWorkerStressExpL(params: {
         oldMachineId: fo.oldMachineId,
         newMachineId: fo.newMachineId,
         pointId: fo.pointId,
+        killMethod,
+        ...(killedVmmPid !== undefined ? { killedVmmPid } : {}),
+        autonomousFailover,
+        ...(detectionMs !== undefined ? { detectionMs } : {}),
         failoverMs: fo.failoverMs,
         rpoSeconds: fo.rpoSeconds,
         walReplayMode: fo.walReplayMode,
@@ -1068,7 +1179,7 @@ export async function runMultiWorkerStressExpL(params: {
         openTlsClientsPreserved: aliveCount,
       });
       console.log(
-        `  [Exp L] failover ${f}/${failoversCount}: ${fo.fromWorker}->${fo.toWorker} mode=${fo.walReplayMode} failoverMs=${fo.failoverMs} promoteMs=${fo.walReplayMs ?? "n/a"} rpo=${fo.rpoSeconds}s postPoint=${postPointAckedIds.length - postPointLostCommits}/${postPointAckedIds.length} tls=${aliveCount}/${activeClientsCount} policy=${fo.policyPersisted ?? "n/a"} rearmed=${fo.rearmed ?? "n/a"}${fo.rearmMs !== undefined ? `(${fo.rearmMs}ms)` : ""}`,
+        `  [Exp L] failover ${f}/${failoversCount}: ${fo.fromWorker}->${fo.toWorker} kill=${killMethod}${killedVmmPid ? `(pid=${killedVmmPid})` : ""} auto=${autonomousFailover} mode=${fo.walReplayMode} failoverMs=${fo.failoverMs} promoteMs=${fo.walReplayMs ?? "n/a"} rpo=${fo.rpoSeconds}s postPoint=${postPointAckedIds.length - postPointLostCommits}/${postPointAckedIds.length} tls=${aliveCount}/${activeClientsCount} policy=${fo.policyPersisted ?? "n/a"} rearmed=${fo.rearmed ?? "n/a"}${fo.rearmMs !== undefined ? `(${fo.rearmMs}ms)` : ""}`,
       );
 
       // Verify all open TLS clients immediately run named statement + TimeZone on the new worker VM!
@@ -1942,12 +2053,62 @@ export async function runProofV7Extensions(params: {
         try {
           await waitForPostgresReady(client, vm.id, DEFAULT_PG_PASSWORD, guestEnabled, 30_000);
           const before = await sampleLargestRunningVmm(workerMemCmd);
-          const raw = await execPsqlInVm(
-            client,
-            vm.id,
-            DEFAULT_PG_PASSWORD,
-            `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;`,
+          // Execute vxpg_pagemap_reset -> EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) -> vxpg_pagemap_breakdown
+          // in ONE single backend session so /proc/self/pagemap isolates exact BufferBlocks vs BufferDescriptors
+          // soft-dirty 4 KiB pages caused by this read-only SELECT!
+          let raw = "";
+          let pagemap: PagemapCowBreakdown | undefined;
+          const comboExec = await client.machine.exec(
+            vm.id as MachineId,
+            [
+              "psql", "-U", "postgres", "-h", "127.0.0.1", "-d", "postgres", "-X", "-q", "-t", "-A",
+              "-c", "SELECT vxpg_pagemap_reset();",
+              "-c", "SELECT '__VXPG_EXP_START__';",
+              "-c", "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;",
+              "-c", "SELECT '__VXPG_PM_START__';",
+              "-c", "SELECT vxpg_pagemap_breakdown()::text;",
+            ],
+            { env: { PGPASSWORD: DEFAULT_PG_PASSWORD }, timeout: 120 },
           );
+          if (comboExec.code === 0) {
+            const comboOut = new TextDecoder().decode(comboExec.output);
+            const expIdx = comboOut.indexOf("__VXPG_EXP_START__");
+            const pmIdx = comboOut.indexOf("__VXPG_PM_START__");
+            if (expIdx >= 0 && pmIdx > expIdx) {
+              raw = comboOut.slice(expIdx + "__VXPG_EXP_START__".length, pmIdx).trim();
+              const pmRaw = comboOut.slice(pmIdx + "__VXPG_PM_START__".length).trim();
+              try {
+                const pm = JSON.parse(pmRaw) as {
+                  supported?: boolean;
+                  pageBytes?: number;
+                  nBuffers?: number;
+                  bufferBlocks?: { softDirtyPages?: number; softDirtyMiB?: number };
+                  bufferDescriptors?: { softDirtyPages?: number; softDirtyMiB?: number };
+                };
+                if (pm.supported) {
+                  pagemap = {
+                    supported: true,
+                    pageBytes: pm.pageBytes,
+                    nBuffers: pm.nBuffers,
+                    bufferBlocksSoftDirtyPages: Number(pm.bufferBlocks?.softDirtyPages ?? 0),
+                    bufferBlocksSoftDirtyMiB: round(Number(pm.bufferBlocks?.softDirtyMiB ?? 0), 3),
+                    bufferDescriptorsSoftDirtyPages: Number(pm.bufferDescriptors?.softDirtyPages ?? 0),
+                    bufferDescriptorsSoftDirtyMiB: round(Number(pm.bufferDescriptors?.softDirtyMiB ?? 0), 3),
+                  };
+                }
+              } catch {
+                // optional
+              }
+            }
+          }
+          if (!raw) {
+            raw = await execPsqlInVm(
+              client,
+              vm.id,
+              DEFAULT_PG_PASSWORD,
+              `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;`,
+            );
+          }
           const after = await sampleLargestRunningVmm(workerMemCmd);
           let amcheckCorruptions: number | undefined;
           if (runAmcheck) {
@@ -1978,6 +2139,7 @@ export async function runProofV7Extensions(params: {
             rssBeforeMiB: before?.rssMiB,
             rssAfterMiB: after?.rssMiB,
             ...(amcheckCorruptions !== undefined ? { amcheckCorruptions } : {}),
+            ...(pagemap ? { pagemap } : {}),
           };
         } finally {
           await removeMachineQuiet(client, vm.id);
@@ -2077,6 +2239,7 @@ export async function runProofV7Extensions(params: {
         const pHeapScanned = Number(pPrep.cowScrub?.heapBuffersScanned ?? 0);
         const pSharedCatalogScanned = Number(pPrep.cowScrub?.sharedCatalogBuffersScanned ?? 0);
         const pVmPagesSet = Number(pPrep.cowScrub?.visibilityMapPagesSet ?? 0);
+        const pRelallvisibleUpdates = Number((pPrep.cowScrub as { relallvisibleUpdates?: number } | undefined)?.relallvisibleUpdates ?? 0);
         const pIndexPagesScanned = Number(pPrep.cowScrub?.indexPagesScanned ?? 0);
         const pIndexTuplesHinted = Number(pPrep.cowScrub?.indexTuplesHinted ?? 0);
         let pSharedRead = Number(pPrep.cowScrub?.sharedBlksRead ?? -1);
@@ -2093,11 +2256,22 @@ export async function runProofV7Extensions(params: {
         const appPlan = (JSON.parse(appExpRaw) as Array<{ Plan?: Record<string, number> }>)[0]?.Plan ?? {};
         const appdbPostScrubDirtiedBlocks = Number(appPlan["Shared Dirtied Blocks"] ?? 0);
 
-        // Verify Visibility Map settling enables natural zero-Heap-Fetch Index-Only Scans WITHOUT running VACUUM!
-        // ANALYZE does NOT set VM bits; it only runs visibilitymap_count() to refresh pg_class.relallvisible.
+        // Verify vxpg_cow.so updated pg_class.relallvisible IN-PLACE during pre-capture scrub so
+        // PostgreSQL's planner natively chooses Index Only Scan (Heap Fetches: 0) WITHOUT running
+        // VACUUM and WITHOUT running post-fork ANALYZE (eliminating post-fork catalog CoW writes)!
+        let relallvisibleWithoutAnalyze: number | undefined;
+        let indexOnlyScanWithoutAnalyze = false;
         let indexOnlyScanHeapFetches: number | undefined;
         try {
-          await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `ANALYZE app_orders;`, "appdb");
+          relallvisibleWithoutAnalyze = Number(
+            await execPsqlInVm(
+              client,
+              pressVm.id,
+              DEFAULT_PG_PASSWORD,
+              `SELECT relallvisible::text FROM pg_class WHERE relname = 'app_orders';`,
+              "appdb",
+            ),
+          );
           const iosExec = await client.machine.exec(
             pressVm.id as MachineId,
             [
@@ -2123,6 +2297,7 @@ export async function runProofV7Extensions(params: {
           };
           const parsedIos = JSON.parse(iosRaw) as Array<{ Plan?: Record<string, unknown> }>;
           indexOnlyScanHeapFetches = findHeapFetches(parsedIos[0]?.Plan);
+          indexOnlyScanWithoutAnalyze = relallvisibleWithoutAnalyze > 0 && indexOnlyScanHeapFetches === 0;
         } catch {
           // optional
         }
@@ -2221,6 +2396,9 @@ export async function runProofV7Extensions(params: {
           heapBuffersScanned: pHeapScanned,
           sharedCatalogBuffersScanned: pSharedCatalogScanned,
           visibilityMapPagesSet: pVmPagesSet,
+          relallvisibleUpdates: pRelallvisibleUpdates,
+          ...(relallvisibleWithoutAnalyze !== undefined ? { relallvisibleWithoutAnalyze } : {}),
+          indexOnlyScanWithoutAnalyze,
           ...(indexOnlyScanHeapFetches !== undefined ? { indexOnlyScanHeapFetches } : {}),
           indexPagesScanned: pIndexPagesScanned,
           indexTuplesHinted: pIndexTuplesHinted,
@@ -2303,11 +2481,61 @@ export async function runProofV7Extensions(params: {
         const cowA = JSON.parse(await execPsqlInVm(client, forkA.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_cow_stats()::text;`)) as {
           forkEpoch?: number;
           backendsReseeded?: number;
+          mmapEpochActive?: boolean;
+          atforkAuthReseeds?: number;
+          clientAuthReseeds?: number;
         };
         const cowB = JSON.parse(await execPsqlInVm(client, forkB.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_cow_stats()::text;`)) as {
           forkEpoch?: number;
           backendsReseeded?: number;
+          mmapEpochActive?: boolean;
+          atforkAuthReseeds?: number;
+          clientAuthReseeds?: number;
         };
+
+        // Probe raw SCRAM-SHA-256 server nonces directly from PG v3 AuthenticationSASLContinue
+        // frames across sibling forks (verifying zero auth-time nonce collision across forks!).
+        const captureScramServerNonce = async (machineId: string): Promise<string | null> => {
+          try {
+            const tun = await client.machine.tunnel(machineId as MachineId, 5432);
+            try {
+              const scram = createScramClientSession(DEFAULT_PG_PASSWORD);
+              await tun.write(encodeStartupMessage({ user: "postgres", database: "postgres" }));
+              let buf: Buffer = Buffer.alloc(0);
+              for await (const chunk of tun.output) {
+                buf = Buffer.concat([buf, Buffer.from(chunk)]);
+                const { frames, rest } = extractPgMessages(buf);
+                buf = rest;
+                for (const f of frames) {
+                  if (f.type === "R" && f.payload.length >= 4) {
+                    const authType = f.payload.readInt32BE(0);
+                    if (authType === 10) {
+                      await tun.write(encodeSASLInitialResponse("SCRAM-SHA-256", scram.clientFirstMsg()));
+                    } else if (authType === 11) {
+                      const serverFirst = f.payload.subarray(4).toString("utf8");
+                      const m = /(?:^|,)r=([^,]+)/.exec(serverFirst);
+                      return m ? m[1]! : serverFirst;
+                    }
+                  }
+                }
+              }
+            } finally {
+              await tun.close().catch(() => undefined);
+            }
+          } catch {
+            // optional
+          }
+          return null;
+        };
+        const scramNoncesA: string[] = [];
+        const scramNoncesB: string[] = [];
+        for (let sn = 0; sn < 5; sn++) {
+          const [na, nb] = await Promise.all([captureScramServerNonce(forkA.id), captureScramServerNonce(forkB.id)]);
+          if (na) scramNoncesA.push(na);
+          if (nb) scramNoncesB.push(nb);
+        }
+        const allScramNonces = [...scramNoncesA, ...scramNoncesB];
+        const scramNonceCollisions = allScramNonces.length - new Set(allScramNonces).size;
 
         // 5b) Adversarial Guest-Metadata Isolation + Stateful Default-Deny eBPF TCX Firewall Proof!
         // First ensure BOTH forkA and forkB have hit vxpg-host /identity so Hosted/WhoIs registers both guest IPs
@@ -2559,6 +2787,11 @@ print("RAW_ADVERSARIAL_SENT")
           forkBEpoch: Number(cowB.forkEpoch ?? 0),
           forkAReseededBackends: Number(cowA.backendsReseeded ?? 0),
           forkBReseededBackends: Number(cowB.backendsReseeded ?? 0),
+          mmapEpochActive: Boolean(cowA.mmapEpochActive && cowB.mmapEpochActive),
+          atforkAuthReseeds: Number(cowA.atforkAuthReseeds ?? 0) + Number(cowB.atforkAuthReseeds ?? 0),
+          clientAuthReseeds: Number(cowA.clientAuthReseeds ?? 0) + Number(cowB.clientAuthReseeds ?? 0),
+          scramNoncesTested: allScramNonces.length,
+          scramNonceCollisions,
           forkARandomSample: randA,
           forkBRandomSample: randB,
           distinctRandomOutputs: Boolean(randA && randB && randA !== randB),
@@ -2588,7 +2821,9 @@ print("RAW_ADVERSARIAL_SENT")
           `CREATE ROLE vxpg_app_ro LOGIN PASSWORD 'ro_secret_pw';
            CREATE TABLE cmp_ledger (id INT PRIMARY KEY);
            INSERT INTO cmp_ledger SELECT g FROM generate_series(1, 25) g;
-           GRANT SELECT ON cmp_ledger TO vxpg_app_ro;`,
+           GRANT SELECT ON cmp_ledger TO vxpg_app_ro;
+           ALTER SYSTEM SET work_mem = '17MB';
+           SELECT pg_reload_conf();`,
         );
         await execPsqlInVm(client, cmpBr.machineId, cmpBr.password, `CREATE DATABASE appdb;`);
         await execPsqlInVm(
@@ -2649,6 +2884,20 @@ print("RAW_ADVERSARIAL_SENT")
         const customRoleAndGrantsPreserved =
           roleCheckRes.code === 0 && new TextDecoder().decode(roleCheckRes.output).trim() === "25";
 
+        // Verify user postgresql.auto.conf GUC (work_mem = 17MB) survived live pg_basebackup compaction untouched!
+        const workMemAfter = (
+          await execPsqlInVm(client, cmpRes.branch.machineId, cmpRes.branch.password, `SHOW work_mem;`)
+        ).trim();
+        const customGucWorkMemPreserved = workMemAfter === "17MB";
+
+        // Verify live transparent /*+ vxpg_fork */ analytical offload onto a memory-warm CoW fork!
+        const offloadBefore = proxy.getMetrics().totalForkOffloads;
+        const tOff0 = Date.now();
+        const offloadRows = await cmpCli.simpleQuery(`/*+ vxpg_fork */ SELECT count(*)::text FROM cmp_ledger;`);
+        const forkOffloadMs = Date.now() - tOff0;
+        const forkOffloadVerified =
+          offloadRows[0] === "25" && proxy.getMetrics().totalForkOffloads > offloadBefore;
+
         const postCmpTel = await queryHostFullTelemetryFromVm(client, cmpRes.branch.machineId);
         const kernelLayersAfter = postCmpTel.virtaxControl?.heldLayers;
 
@@ -2677,6 +2926,9 @@ print("RAW_ADVERSARIAL_SENT")
           compactedMs: cmpRes.compactedMs,
           databasesCopied: cmpRes.databasesCopied,
           customRoleAndGrantsPreserved,
+          customGucWorkMemPreserved,
+          forkOffloadVerified,
+          forkOffloadMs,
           openTlsClientPreserved: !cmpCli.closed && beforeCmp[0] === "25" && afterCmp[0] === "25",
           postgresRowsVerified: afterCmp[0] === "25",
           appdbRowsVerified: appCnt === "15",
@@ -2689,12 +2941,14 @@ print("RAW_ADVERSARIAL_SENT")
             cmpRes.databasesCopied.includes("postgres") &&
             cmpRes.databasesCopied.includes("appdb") &&
             customRoleAndGrantsPreserved &&
+            customGucWorkMemPreserved &&
+            forkOffloadVerified &&
             !cmpCli.closed &&
             afterCmp[0] === "25" &&
             appCnt === "15",
         };
         console.log(
-          `  -> Exp M Live Binary Compaction (${cmpRes.compactionMethod}): depth ${cmpRes.previousCowDepth}->${cmpRes.newCowDepth} (reached gen ${postCompactGenerationsReached}) in ${cmpRes.compactedMs}ms | layers=${kernelLayersBefore ?? "?"}->${kernelLayersAfter ?? "?"} | roles+grants=${customRoleAndGrantsPreserved} | dbs=[${cmpRes.databasesCopied.join(",")}] | TLS 0-drop=${liveCompaction.openTlsClientPreserved}`,
+          `  -> Exp M Live Binary Compaction (${cmpRes.compactionMethod}): depth ${cmpRes.previousCowDepth}->${cmpRes.newCowDepth} (reached gen ${postCompactGenerationsReached}) in ${cmpRes.compactedMs}ms | layers=${kernelLayersBefore ?? "?"}->${kernelLayersAfter ?? "?"} | roles+grants=${customRoleAndGrantsPreserved} | work_mem=17MB:${customGucWorkMemPreserved} | forkOffload=${forkOffloadVerified}(${forkOffloadMs}ms) | dbs=[${cmpRes.databasesCopied.join(",")}] | TLS 0-drop=${liveCompaction.openTlsClientPreserved}`,
         );
       } finally {
         cmpCli?.close();
