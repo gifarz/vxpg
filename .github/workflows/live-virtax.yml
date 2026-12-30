@@ -291,13 +291,13 @@ jobs:
           sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
           make -C services/ebpf all
 
-      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.27 put_away + keep=1850MiB + overcommit=2.0)
+      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.27 put_away + keep=2200MiB + overcommit=2.0)
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
           VXPG_ENABLE_PUT_AWAY: "1"
           VXPG_OVERCOMMIT: "2.0"
           VXPG_PUT_AWAY_SIZE: "25GiB"
-          VXPG_PUT_AWAY_KEEP: "1850MiB"
+          VXPG_PUT_AWAY_KEEP: "2200MiB"
         run: |
           chmod +x scripts/ci-bootstrap-virtax.sh
           ./scripts/ci-bootstrap-virtax.sh "$IMAGE_TAG" "$HOME/virtax-ci"
@@ -354,6 +354,30 @@ jobs:
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
           cat /tmp/ci-density50.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect virtax-worker & kernel diagnostics on failure
+        if: failure()
+        run: |
+          set +e
+          set -a
+          source "$HOME/virtax-ci/env.sh" 2>/dev/null || true
+          set +a
+          export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
+          echo "=== vx machine list ==="
+          vx machine list 2>&1 || true
+          echo "=== /dev/virtax-control ==="
+          curl -fsS http://127.0.0.1:9464/virtax-control 2>&1 || true
+          echo ""
+          echo "=== virtax-worker journal (last 120 lines) ==="
+          sudo journalctl -u virtax-worker -n 120 --no-pager 2>&1 || true
+          echo "=== dmesg (last 80 lines) ==="
+          sudo dmesg -T | tail -n 80 2>&1 || true
+          echo "=== recent VMM crash logs ==="
+          sudo ls -lt /var/lib/virtax/vmms/*.log 2>/dev/null | head -n 10 || true
+          for f in $(sudo ls -t /var/lib/virtax/vmms/*.log 2>/dev/null | head -n 3); do
+            echo "--- $f ---"
+            sudo tail -n 40 "$f" 2>&1 || true
+          done
 
       - name: Upload 50-branch density receipt
         if: always()

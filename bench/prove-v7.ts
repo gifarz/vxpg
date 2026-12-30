@@ -3315,8 +3315,9 @@ export async function runHighDensityBranchesProof(params: {
     const hostMemBeforeMiB = await readMemUsedMiB();
 
     const tBoot0 = Date.now();
-    // Fork in bounded waves of 5 so the cluster stays smooth and deterministic.
-    const batchSize = 5;
+    // Fork in bounded waves of 4 (1 VM per vCPU on 4-vCPU runners) so put_away
+    // and virtax-worker stay smooth across both Azure SSD and AWS cow-root hosts.
+    const batchSize = 4;
     for (let i = 0; i < count; i += batchSize) {
       const wave = Array.from({ length: Math.min(batchSize, count - i) }, (_, k) => i + k + 1);
       await Promise.all(
@@ -3353,6 +3354,7 @@ export async function runHighDensityBranchesProof(params: {
         slice.map(async (mid) => {
           const backoffsMs = [2000, 4000, 6000, 8000];
           let lastErr = "";
+          let phaseDetail = "";
           for (let attempt = 1; attempt <= 5; attempt++) {
             try {
               const out = await execPsqlInVm(
@@ -3365,12 +3367,25 @@ export async function runHighDensityBranchesProof(params: {
               lastErr = `unexpected output: ${out}`;
             } catch (err) {
               lastErr = err instanceof Error ? err.message : String(err);
+              if (lastErr.includes("phase")) {
+                try {
+                  const m = (await client.machine.get(mid as MachineId)) as OciMachine;
+                  const parts = [`phase=${m.phase}`, `wanted=${m.wanted}`];
+                  if (m.waiting) parts.push(`waiting=${m.waiting}`);
+                  if (m.calledOff) parts.push(`calledOff=${m.calledOff.doing}:${m.calledOff.why}`);
+                  if (m.ended) parts.push(`ended=${JSON.stringify(m.ended)}`);
+                  phaseDetail = ` [${parts.join(", ")}]`;
+                  if (m.phase === "stopped") break;
+                } catch {
+                  // ignore lookup error
+                }
+              }
             }
             if (attempt <= backoffsMs.length) {
               await new Promise((r) => setTimeout(r, backoffsMs[attempt - 1]));
             }
           }
-          console.warn(`  [warn] prove-density50 branch ${mid} failed after 5 scan attempts: ${lastErr}`);
+          console.warn(`  [warn] prove-density50 branch ${mid} failed scan: ${lastErr}${phaseDetail}`);
           return false;
         }),
       );
