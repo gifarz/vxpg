@@ -1,10 +1,10 @@
 {
-  "timestamp": "2026-12-29T16:43:58.131Z",
-  "commit": "d153b564368b8316c503c5a59338a19ff5d5849f",
-  "serviceImagesTag": "d153b564368b8316c503c5a59338a19ff5d5849f",
+  "timestamp": "2026-12-30T09:53:34.918Z",
+  "commit": "b0203ca632b29c64bf84c9025f28a54ffc59bb95",
+  "serviceImagesTag": "b0203ca632b29c64bf84c9025f28a54ffc59bb95",
   "serviceImages": {
-    "guest": "ghcr.io/gifarz/vxpg/guest:d153b564368b8316c503c5a59338a19ff5d5849f",
-    "host": "ghcr.io/gifarz/vxpg/host:d153b564368b8316c503c5a59338a19ff5d5849f"
+    "guest": "ghcr.io/gifarz/vxpg/guest:b0203ca632b29c64bf84c9025f28a54ffc59bb95",
+    "host": "ghcr.io/gifarz/vxpg/host:b0203ca632b29c64bf84c9025f28a54ffc59bb95"
   },
   "environment": "GitHub Actions ubuntu-26.04 L1 KVM (7.0.0-1024-azure, 4 vCPU, 15 GiB RAM)",
   "config": {
@@ -19,8 +19,8 @@
     "workerMemCmd": "cat /proc/meminfo",
     "logicalSubscriptionEnabled": true
   },
-  "clusterBuild": "8879778c328afbbf",
-  "clusterRules": 14,
+  "clusterBuild": "c4473dc9b62ba4b2",
+  "clusterRules": 15,
   "image": "docker.io/library/postgres:17-alpine",
   "dbRows": 80000,
   "dbSizeBytes": 46293519,
@@ -31,33 +31,33 @@
         "trial": 1,
         "dbSizeMiB": 44.1,
         "writers": 4,
-        "committedTxns": 32,
+        "committedTxns": 36,
         "failedTxns": 0,
-        "maxWriterCommitMs": 940,
-        "maxWriterGapMs": 946,
-        "prepareMs": 24,
-        "captureMs": 1012,
-        "forkMs": 679,
-        "totalForkReadyMs": 1911,
-        "dumpRestoreMs": 12518,
-        "speedupVsDumpRestore": 6.55,
-        "parentPostmasterStart": "2026-12-29 16:36:34.782277+00",
-        "forkPostmasterStart": "2026-12-29 16:36:34.782277+00",
-        "parentMachineId": "mch_04d6e6327fcf4dbb0955",
-        "forkMachineId": "mch_67e18c7c997bb5be8e0c",
+        "maxWriterCommitMs": 1051,
+        "maxWriterGapMs": 1057,
+        "prepareMs": 18,
+        "captureMs": 2177,
+        "forkMs": 562,
+        "totalForkReadyMs": 3050,
+        "dumpRestoreMs": 10822,
+        "speedupVsDumpRestore": 3.55,
+        "parentPostmasterStart": "2026-12-30 09:46:54.6714+00",
+        "forkPostmasterStart": "2026-12-30 09:46:54.6714+00",
+        "parentMachineId": "mch_f4d8409a22102176d652",
+        "forkMachineId": "mch_4c0657c91a994580b7b6",
         "forkAudit": {
-          "machineId": "mch_67e18c7c997bb5be8e0c",
+          "machineId": "mch_4c0657c91a994580b7b6",
           "whoIsVerified": true,
-          "terminatedBackends": 1,
+          "terminatedBackends": 7,
           "droppedReplicationSlots": 1,
           "disabledSubscriptions": 1,
           "inRecovery": false,
-          "postmasterStartTime": "2026-12-29 16:36:34.782277+00",
+          "postmasterStartTime": "2026-12-30 09:46:54.6714+00",
           "writeProbeOk": true,
           "lineageDatabases": [
             "postgres"
           ],
-          "lsn": "0/3EE9B10"
+          "lsn": "0/3EF3DE0"
         },
         "invariantsPassed": 19,
         "invariantsTotal": 19,
@@ -65,27 +65,27 @@
           {
             "name": "parent_postmaster_continuity",
             "ok": true,
-            "detail": "2026-12-29 16:36:34.782277+00"
+            "detail": "2026-12-30 09:46:54.6714+00"
           },
           {
             "name": "fork_postmaster_matches_parent",
             "ok": true,
-            "detail": "2026-12-29 16:36:34.782277+00"
+            "detail": "2026-12-30 09:46:54.6714+00"
           },
           {
             "name": "whois_distinct_machine_id",
             "ok": true,
-            "detail": "guest=mch_67e18c7c997bb5be8e0c vs parent=mch_04d6e6327fcf4dbb0955"
+            "detail": "guest=mch_4c0657c91a994580b7b6 vs parent=mch_f4d8409a22102176d652"
           },
           {
             "name": "guest_fork_audit_healthy",
             "ok": true,
-            "detail": "whoIs=true inRecovery=false writeProbe=true term=1 slots=1 errs=0"
+            "detail": "whoIs=true inRecovery=false writeProbe=true term=7 slots=1 errs=0"
           },
           {
             "name": "inherited_backend_terminated",
             "ok": true,
-            "detail": "probeSeen=true terminated=1 remainingSleep=0"
+            "detail": "probeSeen=true terminated=7 remainingSleep=0"
           },
           {
             "name": "inherited_replication_slot_dropped",
@@ -120,7 +120,7 @@
           {
             "name": "zero_failed_writer_txns",
             "ok": true,
-            "detail": "committed=32 failed=0"
+            "detail": "committed=36 failed=0"
           },
           {
             "name": "pre_capture_witness_present",
@@ -140,12 +140,12 @@
           {
             "name": "fork_transfer_audit_1to1",
             "ok": true,
-            "detail": "transfers=13 audit=13"
+            "detail": "transfers=12 audit=12"
           },
           {
             "name": "parent_ledger_conserved_and_progressed",
             "ok": true,
-            "detail": "parentSum=80000000 parentTx=32 forkTx=13"
+            "detail": "parentSum=80000000 parentTx=36 forkTx=12"
           },
           {
             "name": "branch_write_isolation",
@@ -163,33 +163,33 @@
         "trial": 2,
         "dbSizeMiB": 44.1,
         "writers": 4,
-        "committedTxns": 72,
+        "committedTxns": 63,
         "failedTxns": 0,
-        "maxWriterCommitMs": 674,
-        "maxWriterGapMs": 679,
-        "prepareMs": 3949,
-        "captureMs": 366,
-        "forkMs": 754,
-        "totalForkReadyMs": 5523,
-        "dumpRestoreMs": 9863,
-        "speedupVsDumpRestore": 1.79,
-        "parentPostmasterStart": "2026-12-29 16:36:34.782277+00",
-        "forkPostmasterStart": "2026-12-29 16:36:34.782277+00",
-        "parentMachineId": "mch_04d6e6327fcf4dbb0955",
-        "forkMachineId": "mch_87a1a99871127621c676",
+        "maxWriterCommitMs": 973,
+        "maxWriterGapMs": 978,
+        "prepareMs": 3158,
+        "captureMs": 829,
+        "forkMs": 600,
+        "totalForkReadyMs": 4932,
+        "dumpRestoreMs": 9848,
+        "speedupVsDumpRestore": 2,
+        "parentPostmasterStart": "2026-12-30 09:46:54.6714+00",
+        "forkPostmasterStart": "2026-12-30 09:46:54.6714+00",
+        "parentMachineId": "mch_f4d8409a22102176d652",
+        "forkMachineId": "mch_e7d9bf5cc1697bc15ecf",
         "forkAudit": {
-          "machineId": "mch_87a1a99871127621c676",
+          "machineId": "mch_e7d9bf5cc1697bc15ecf",
           "whoIsVerified": true,
           "terminatedBackends": 7,
           "droppedReplicationSlots": 1,
           "disabledSubscriptions": 1,
           "inRecovery": false,
-          "postmasterStartTime": "2026-12-29 16:36:34.782277+00",
+          "postmasterStartTime": "2026-12-30 09:46:54.6714+00",
           "writeProbeOk": true,
           "lineageDatabases": [
             "postgres"
           ],
-          "lsn": "0/40D8310"
+          "lsn": "0/40BAFF0"
         },
         "invariantsPassed": 19,
         "invariantsTotal": 19,
@@ -197,17 +197,17 @@
           {
             "name": "parent_postmaster_continuity",
             "ok": true,
-            "detail": "2026-12-29 16:36:34.782277+00"
+            "detail": "2026-12-30 09:46:54.6714+00"
           },
           {
             "name": "fork_postmaster_matches_parent",
             "ok": true,
-            "detail": "2026-12-29 16:36:34.782277+00"
+            "detail": "2026-12-30 09:46:54.6714+00"
           },
           {
             "name": "whois_distinct_machine_id",
             "ok": true,
-            "detail": "guest=mch_87a1a99871127621c676 vs parent=mch_04d6e6327fcf4dbb0955"
+            "detail": "guest=mch_e7d9bf5cc1697bc15ecf vs parent=mch_f4d8409a22102176d652"
           },
           {
             "name": "guest_fork_audit_healthy",
@@ -252,7 +252,7 @@
           {
             "name": "zero_failed_writer_txns",
             "ok": true,
-            "detail": "committed=72 failed=0"
+            "detail": "committed=63 failed=0"
           },
           {
             "name": "pre_capture_witness_present",
@@ -272,12 +272,12 @@
           {
             "name": "fork_transfer_audit_1to1",
             "ok": true,
-            "detail": "transfers=84 audit=84"
+            "detail": "transfers=83 audit=83"
           },
           {
             "name": "parent_ledger_conserved_and_progressed",
             "ok": true,
-            "detail": "parentSum=80000000 parentTx=104 forkTx=84"
+            "detail": "parentSum=80000000 parentTx=99 forkTx=83"
           },
           {
             "name": "branch_write_isolation",
@@ -295,15 +295,15 @@
     "allInvariantsPassed": true,
     "passedChecks": 38,
     "totalChecks": 38,
-    "medianForkReadyMs": 3717,
-    "medianDumpRestoreMs": 11191,
-    "ratioOfMedians": 3.01,
-    "medianSpeedupVsDumpRestore": 4.17,
-    "minSpeedupVsDumpRestore": 1.79,
-    "maxSpeedupVsDumpRestore": 6.55,
-    "maxWriterCommitMs": 940,
-    "maxWriterGapMs": 946,
-    "totalCommittedTxns": 104,
+    "medianForkReadyMs": 3991,
+    "medianDumpRestoreMs": 10335,
+    "ratioOfMedians": 2.59,
+    "medianSpeedupVsDumpRestore": 2.78,
+    "minSpeedupVsDumpRestore": 2,
+    "maxSpeedupVsDumpRestore": 3.55,
+    "maxWriterCommitMs": 1051,
+    "maxWriterGapMs": 1057,
+    "totalCommittedTxns": 99,
     "totalFailedTxns": 0
   },
   "warmSharedBuffers": {
@@ -311,38 +311,38 @@
       {
         "pair": 1,
         "order": "warm-first",
-        "warmFirstQueryMs": 133.465,
-        "coldFirstQueryMs": 598.359,
-        "firstQuerySpeedup": 4.48,
+        "warmFirstQueryMs": 116.606,
+        "coldFirstQueryMs": 355.578,
+        "firstQuerySpeedup": 3.05,
         "warmSharedHitBlocks": 15000,
         "warmSharedReadBlocks": 0,
         "coldSharedHitBlocks": 10334,
         "coldSharedReadBlocks": 4666,
-        "warmRepeatQueryMs": 12.822,
-        "coldRepeatQueryMs": 11.524
+        "warmRepeatQueryMs": 13.349,
+        "coldRepeatQueryMs": 9.371
       },
       {
         "pair": 2,
         "order": "cold-first",
-        "warmFirstQueryMs": 132.686,
-        "coldFirstQueryMs": 608.543,
-        "firstQuerySpeedup": 4.59,
+        "warmFirstQueryMs": 108.043,
+        "coldFirstQueryMs": 362.163,
+        "firstQuerySpeedup": 3.35,
         "warmSharedHitBlocks": 15000,
         "warmSharedReadBlocks": 0,
         "coldSharedHitBlocks": 10334,
         "coldSharedReadBlocks": 4666,
-        "warmRepeatQueryMs": 13.426,
-        "coldRepeatQueryMs": 12.016
+        "warmRepeatQueryMs": 13.493,
+        "coldRepeatQueryMs": 9.214
       }
     ],
-    "medianWarmFirstMs": 133.08,
-    "medianColdFirstMs": 603.45,
-    "ratioOfMedians": 4.53,
-    "medianFirstQuerySpeedup": 4.54,
+    "medianWarmFirstMs": 112.32,
+    "medianColdFirstMs": 358.87,
+    "ratioOfMedians": 3.2,
+    "medianFirstQuerySpeedup": 3.2,
     "medianWarmSharedReadBlocks": 0,
     "medianColdSharedReadBlocks": 4666,
-    "medianWarmRepeatMs": 13.12,
-    "medianColdRepeatMs": 11.77
+    "medianWarmRepeatMs": 13.42,
+    "medianColdRepeatMs": 9.29
   },
   "cowMemoryDensity": {
     "branchCount": 4,
@@ -352,22 +352,22 @@
       "cow": 4,
       "independent": 4
     },
-    "cowBaselineMiB": 4075.95,
-    "cowAfterIdleMiB": 4147.61,
-    "cowIdleAddedMiB": 71.66,
-    "cowIdlePerBranchMiB": 17.92,
-    "cowAfterMiB": 4143.05,
-    "cowAddedMiB": 67.1,
-    "cowPerBranchMiB": 16.77,
-    "independentBaselineMiB": 4037.49,
-    "independentAfterIdleMiB": 4620.81,
-    "independentIdleAddedMiB": 583.32,
-    "independentIdlePerBranchMiB": 145.83,
-    "independentAfterMiB": 4804.11,
-    "independentAddedMiB": 766.62,
-    "independentPerBranchMiB": 191.66,
-    "idleMemorySavingsPct": 87.7,
-    "memorySavingsPct": 91.2
+    "cowBaselineMiB": 4580.46,
+    "cowAfterIdleMiB": 4456.66,
+    "cowIdleAddedMiB": 0.1,
+    "cowIdlePerBranchMiB": 0.03,
+    "cowAfterMiB": 4381.47,
+    "cowAddedMiB": 0.1,
+    "cowPerBranchMiB": 0.03,
+    "independentBaselineMiB": 4200.78,
+    "independentAfterIdleMiB": 4794.36,
+    "independentIdleAddedMiB": 593.58,
+    "independentIdlePerBranchMiB": 148.4,
+    "independentAfterMiB": 4975.61,
+    "independentAddedMiB": 774.83,
+    "independentPerBranchMiB": 193.71,
+    "idleMemorySavingsPct": 100,
+    "memorySavingsPct": 100
   },
   "twoPhaseCaptureAB": {
     "pairs": [
@@ -375,48 +375,48 @@
         "pair": 1,
         "order": "single-first",
         "dirtyRowsUpdated": 80000,
-        "singlePhaseCaptureMs": 4328,
-        "singlePhaseHookMs": 3507.476,
-        "twoPhasePrepareMs": 3878,
-        "twoPhaseCaptureMs": 906,
-        "twoPhaseTotalMs": 4784,
-        "twoPhaseHookMs": 12.603,
-        "hookReductionRatio": 278.3
+        "singlePhaseCaptureMs": 4857,
+        "singlePhaseHookMs": 3235.982,
+        "twoPhasePrepareMs": 6452,
+        "twoPhaseCaptureMs": 2208,
+        "twoPhaseTotalMs": 8660,
+        "twoPhaseHookMs": 7.987,
+        "hookReductionRatio": 405.16
       },
       {
         "pair": 2,
         "order": "two-phase-first",
         "dirtyRowsUpdated": 80000,
-        "singlePhaseCaptureMs": 4413,
-        "singlePhaseHookMs": 3503.299,
-        "twoPhasePrepareMs": 10409,
-        "twoPhaseCaptureMs": 1035,
-        "twoPhaseTotalMs": 11444,
-        "twoPhaseHookMs": 103.854,
-        "hookReductionRatio": 33.73
+        "singlePhaseCaptureMs": 5637,
+        "singlePhaseHookMs": 3504.39,
+        "twoPhasePrepareMs": 9461,
+        "twoPhaseCaptureMs": 2145,
+        "twoPhaseTotalMs": 11606,
+        "twoPhaseHookMs": 12.631,
+        "hookReductionRatio": 277.44
       },
       {
         "pair": 3,
         "order": "single-first",
         "dirtyRowsUpdated": 80000,
-        "singlePhaseCaptureMs": 3446,
-        "singlePhaseHookMs": 2348.469,
-        "twoPhasePrepareMs": 8411,
-        "twoPhaseCaptureMs": 955,
-        "twoPhaseTotalMs": 9366,
-        "twoPhaseHookMs": 26.49,
-        "hookReductionRatio": 88.65
+        "singlePhaseCaptureMs": 3483,
+        "singlePhaseHookMs": 592.324,
+        "twoPhasePrepareMs": 4776,
+        "twoPhaseCaptureMs": 2398,
+        "twoPhaseTotalMs": 7174,
+        "twoPhaseHookMs": 221.839,
+        "hookReductionRatio": 2.67
       }
     ],
     "dirtyRowsUpdated": 80000,
-    "medianSinglePhaseHookMs": 3503,
-    "medianTwoPhaseHookMs": 26,
-    "medianTwoPhasePrepareMs": 8411,
-    "medianSinglePhaseCaptureMs": 4328,
-    "medianTwoPhaseCaptureMs": 955,
-    "medianTwoPhaseTotalMs": 9366,
-    "hookReductionRatio": 134.73,
-    "hookReductionPct": 99.3,
+    "medianSinglePhaseHookMs": 3236,
+    "medianTwoPhaseHookMs": 13,
+    "medianTwoPhasePrepareMs": 6452,
+    "medianSinglePhaseCaptureMs": 4857,
+    "medianTwoPhaseCaptureMs": 2208,
+    "medianTwoPhaseTotalMs": 8660,
+    "hookReductionRatio": 248.92,
+    "hookReductionPct": 99.6,
     "allTwoPhaseWithinHookBudget": true
   },
   "multiplexedTlsContinuity": {
@@ -424,15 +424,15 @@
     "tlsMode": "sslmode=require",
     "tlsSessionsVerified": 4,
     "beforeHibernateAllOk": true,
-    "hibernateMs": 4152,
+    "hibernateMs": 962,
     "hibernatedPhaseObserved": "hibernated",
     "afterWakeAllOk": true,
-    "wakeQueryMs": 1011,
-    "promoteMs": 6420,
-    "promotedFromMachineId": "mch_04d6e6327fcf4dbb0955",
-    "promotedToMachineId": "mch_38c992c76f654bd0ab5e",
+    "wakeQueryMs": 701,
+    "promoteMs": 1085,
+    "promotedFromMachineId": "mch_f4d8409a22102176d652",
+    "promotedToMachineId": "mch_2b3aaa533a93a589c456",
     "afterPromoteAllOk": true,
-    "promoteQueryMs": 23,
+    "promoteQueryMs": 32,
     "droppedConnections": 0,
     "cancelRequestVerified": true,
     "cancelLatencyMs": 51,
@@ -448,12 +448,12 @@
         "walJournalMode": "wal",
         "pendingOpsBeforeReconcile": 1,
         "pendingOpsAfterReconcile": 0,
-        "orphanedDiskId": "dsk_dc3532496b587f8d2efa",
-        "orphanedPointId": "pnt_27166e70f3eba5d6db1c",
+        "orphanedDiskId": "dsk_66a047e0ba83e5d9d0e1",
+        "orphanedPointId": "pnt_5ce133c20b2cd244ad0a",
         "machineRemovedOnCluster": true,
         "diskRemovedOnCluster": true,
         "pointRemovedOnCluster": true,
-        "reconcileMs": 33,
+        "reconcileMs": 20,
         "cleanAfterReconcile": true
       },
       {
@@ -463,13 +463,13 @@
         "walJournalMode": "wal",
         "pendingOpsBeforeReconcile": 1,
         "pendingOpsAfterReconcile": 0,
-        "orphanedMachineId": "mch_38dd69c27563f35808aa",
-        "orphanedDiskId": "dsk_462de8bd52941e8613e1",
-        "orphanedPointId": "pnt_3422ecb6a185ff6b5bd4",
+        "orphanedMachineId": "mch_7b49a95127800e2a4bec",
+        "orphanedDiskId": "dsk_79869eb03dcf23263285",
+        "orphanedPointId": "pnt_c0cd0767fcddbfc1dade",
         "machineRemovedOnCluster": true,
         "diskRemovedOnCluster": true,
         "pointRemovedOnCluster": true,
-        "reconcileMs": 146,
+        "reconcileMs": 125,
         "cleanAfterReconcile": true
       },
       {
@@ -479,13 +479,13 @@
         "walJournalMode": "wal",
         "pendingOpsBeforeReconcile": 1,
         "pendingOpsAfterReconcile": 0,
-        "orphanedMachineId": "mch_fe6a13a002077586f89d",
-        "orphanedDiskId": "dsk_3e742f2f05e7970ff2f9",
-        "orphanedPointId": "pnt_ee28c7c988dacaa331b5",
+        "orphanedMachineId": "mch_2a94a2fb2402342606cc",
+        "orphanedDiskId": "dsk_12dba0cdd3bb940128a5",
+        "orphanedPointId": "pnt_d9d4c41a887e3d86fd22",
         "machineRemovedOnCluster": true,
         "diskRemovedOnCluster": true,
         "pointRemovedOnCluster": true,
-        "reconcileMs": 134,
+        "reconcileMs": 125,
         "cleanAfterReconcile": true
       }
     ],
@@ -495,7 +495,7 @@
     "clientCount": 4,
     "tlsMode": "sslmode=require",
     "safeCandidate": {
-      "branchName": "prove-shd-safe-horl",
+      "branchName": "prove-shd-safe-aq2q",
       "replayedTurns": 64,
       "replayedQueries": 64,
       "errorDivergences": 0,
@@ -503,15 +503,15 @@
       "checksumDivergences": 0,
       "nonDeterministicSkipped": 4,
       "droppedForBackpressure": 0,
-      "primaryP50Ms": 4.37,
-      "primaryP95Ms": 41.58,
-      "shadowP50Ms": 1.33,
-      "shadowP95Ms": 10.51,
-      "p95Ratio": 0.25,
+      "primaryP50Ms": 4.8,
+      "primaryP95Ms": 33.67,
+      "shadowP50Ms": 1.13,
+      "shadowP95Ms": 3.82,
+      "p95Ratio": 0.11,
       "gatePassed": true
     },
     "brokenCandidate": {
-      "branchName": "prove-shd-bad-horl",
+      "branchName": "prove-shd-bad-aq2q",
       "injectedBugs": [
         "UPDATE shadow_probe SET price_cents = price_cents + 999 WHERE id = 10",
         "ALTER TABLE shadow_probe DROP COLUMN sku"
@@ -525,7 +525,7 @@
         "42703"
       ],
       "promoteGateBlocked": true,
-      "promoteGateError": "Shadow gate blocked promote prove-shd-bad-horl -> prove-main-horl: errorDivergences=10 > maxErrorDivergences=0; checksumDivergences=10 > maxChecksumDivergences=0",
+      "promoteGateError": "Shadow gate blocked promote prove-shd-bad-aq2q -> prove-main-aq2q: errorDivergences=10 > maxErrorDivergences=0; checksumDivergences=10 > maxChecksumDivergences=0",
       "primaryUntouched": true
     },
     "allPassed": true
@@ -536,13 +536,13 @@
     "maxTheoreticalSteps": 4,
     "forksTested": 4,
     "lastGoodIndex": 10,
-    "lastGoodPointId": "pnt_1354143566476fbcfa5d",
+    "lastGoodPointId": "pnt_be535c3221ed74ae3016",
     "firstBadIndex": 11,
-    "firstBadPointId": "pnt_2928d8ddc087b9bdc6e8",
-    "expectedBadPointId": "pnt_2928d8ddc087b9bdc6e8",
+    "firstBadPointId": "pnt_6f604b60091a886393a1",
+    "expectedBadPointId": "pnt_6f604b60091a886393a1",
     "exactMatch": true,
-    "captureAllPointsMs": 8632,
-    "bisectTotalMs": 3256,
+    "captureAllPointsMs": 9344,
+    "bisectTotalMs": 2789,
     "leakedMachines": 0,
     "culpritDiff": {
       "lastGoodLsn": "0/1570CF8",
@@ -562,11 +562,11 @@
       {
         "step": 1,
         "index": 7,
-        "pointId": "pnt_bda4e1f3ae693d0db670",
-        "machineId": "mch_80aefd61a872225c072c",
-        "forkReadyMs": 592,
-        "checkMs": 20.61,
-        "teardownMs": 126,
+        "pointId": "pnt_b1019c313b4350ab3cdb",
+        "machineId": "mch_dd7c79c35a43a71d89bc",
+        "forkReadyMs": 510,
+        "checkMs": 11.64,
+        "teardownMs": 101,
         "verdict": "good",
         "actualValue": "true",
         "lsn": "0/156D428"
@@ -574,11 +574,11 @@
       {
         "step": 2,
         "index": 11,
-        "pointId": "pnt_2928d8ddc087b9bdc6e8",
-        "machineId": "mch_f24ec9e68a050095287f",
-        "forkReadyMs": 637,
-        "checkMs": 13.43,
-        "teardownMs": 117,
+        "pointId": "pnt_6f604b60091a886393a1",
+        "machineId": "mch_c26bc726c0348044739b",
+        "forkReadyMs": 523,
+        "checkMs": 30.69,
+        "teardownMs": 121,
         "verdict": "bad",
         "actualValue": "false",
         "lsn": "0/1572038"
@@ -586,11 +586,11 @@
       {
         "step": 3,
         "index": 9,
-        "pointId": "pnt_0859c995850683a0b5eb",
-        "machineId": "mch_de0e76bd03c3ee9bd2de",
-        "forkReadyMs": 643,
-        "checkMs": 36.13,
-        "teardownMs": 111,
+        "pointId": "pnt_13a0406ef2735fdaa017",
+        "machineId": "mch_ed65df3ed87670aedd2e",
+        "forkReadyMs": 520,
+        "checkMs": 17.65,
+        "teardownMs": 139,
         "verdict": "good",
         "actualValue": "true",
         "lsn": "0/156F9B8"
@@ -598,11 +598,11 @@
       {
         "step": 4,
         "index": 10,
-        "pointId": "pnt_1354143566476fbcfa5d",
-        "machineId": "mch_006f1423db00f13d397c",
-        "forkReadyMs": 601,
-        "checkMs": 25.73,
-        "teardownMs": 120,
+        "pointId": "pnt_be535c3221ed74ae3016",
+        "machineId": "mch_554fbb43cb7b6008289e",
+        "forkReadyMs": 528,
+        "checkMs": 15.59,
+        "teardownMs": 105,
         "verdict": "good",
         "actualValue": "true",
         "lsn": "0/1570CF8"
@@ -615,43 +615,43 @@
     "guestMemoryMiB": 384,
     "sharedBuffers": "128MB",
     "unfrozen": {
-      "executionMs": 3273.78,
+      "executionMs": 2594.15,
       "sharedHitBlocks": 5715,
       "sharedReadBlocks": 0,
       "sharedDirtiedBlocks": 5715,
-      "minfltDelta": 25584,
-      "privateDirtyBeforeMiB": 16.39,
-      "privateDirtyAfterMiB": 65.81,
-      "privateDirtyDeltaMiB": 49.42,
-      "rssBeforeMiB": 55.5,
-      "rssAfterMiB": 108.62
+      "minfltDelta": 25960,
+      "privateDirtyBeforeMiB": 15.17,
+      "privateDirtyAfterMiB": 66.1,
+      "privateDirtyDeltaMiB": 50.93,
+      "rssBeforeMiB": 54.1,
+      "rssAfterMiB": 108.59
     },
     "frozen": {
-      "executionMs": 442.4,
+      "executionMs": 357.13,
       "sharedHitBlocks": 5715,
       "sharedReadBlocks": 0,
       "sharedDirtiedBlocks": 0,
-      "minfltDelta": 13369,
-      "privateDirtyBeforeMiB": 14.59,
-      "privateDirtyAfterMiB": 16.81,
-      "privateDirtyDeltaMiB": 2.22,
-      "rssBeforeMiB": 54.03,
-      "rssAfterMiB": 104.18
+      "minfltDelta": 13328,
+      "privateDirtyBeforeMiB": 14.9,
+      "privateDirtyAfterMiB": 17.03,
+      "privateDirtyDeltaMiB": 2.13,
+      "rssBeforeMiB": 54.34,
+      "rssAfterMiB": 104.42
     },
-    "speedupRatio": 7.4,
-    "minfltReductionPct": 47.7,
-    "privateDirtyReductionPct": 95.5,
-    "privateDirtyRatio": 22.3,
+    "speedupRatio": 7.26,
+    "minfltReductionPct": 48.7,
+    "privateDirtyReductionPct": 95.8,
+    "privateDirtyRatio": 23.9,
     "hostCowTelemetryObserved": true,
     "hostVmmCount": 3,
-    "hostTotalMinflt": 52015,
+    "hostTotalMinflt": 52032,
     "allPassed": true
   },
   "ebpfIsolationAndSecrets": {
-    "branchA": "prove-iso-a-horl",
-    "branchB": "prove-iso-b-horl",
-    "networkA": "net_962c0b3cc22fd75c9a76",
-    "networkB": "net_70840a92d9750be45143",
+    "branchA": "prove-iso-a-aq2q",
+    "branchB": "prove-iso-b-aq2q",
+    "networkA": "net_4424205258a4714e10eb",
+    "networkB": "net_66a99911383b46df811b",
     "distinctNetworks": true,
     "egressDisabledOnBoth": true,
     "probeToolVerifiedLocal5432": true,
@@ -673,8 +673,8 @@
     "initialResult": "3|Asia/Jakarta",
     "afterHibernateWakeResult": "3|Asia/Jakarta",
     "afterPromoteResult": "5|Asia/Jakarta",
-    "promotedFromMachineId": "mch_d9c9dbfb6e07be90cdbb",
-    "promotedToMachineId": "mch_af1292e338f2c680ee9b",
+    "promotedFromMachineId": "mch_b9a351ed1341e4c8bd1e",
+    "promotedToMachineId": "mch_134bc2846ce7b13b9451",
     "statementsRehydrated": 2,
     "setsRehydrated": 2,
     "droppedConnections": 0,
@@ -686,52 +686,52 @@
     "allPassed": true
   },
   "cowExtensionAndPrng": {
-    "image": "ghcr.io/gifarz/vxpg/pg17:d153b564368b8316c503c5a59338a19ff5d5849f",
+    "image": "ghcr.io/gifarz/vxpg/pg17:b0203ca632b29c64bf84c9025f28a54ffc59bb95",
     "rows": 80000,
     "guestMemoryMiB": 384,
     "sharedBuffers": "128MB",
     "dataChecksumsOn": true,
     "trialsCount": 5,
     "scrubTrialsMs": [
-      83.96,
-      81.24,
-      82.32,
-      111.4,
-      84.41
+      106.5,
+      65.39,
+      65.89,
+      66.99,
+      66.67
     ],
     "vacuumTrialsMs": [
-      383.37,
-      376.61,
-      369.42,
-      399.35,
-      345.94
+      283.15,
+      274.82,
+      276.73,
+      406.06,
+      441.51
     ],
     "prepareTrialsMs": [
-      171,
-      169,
-      171,
-      201,
-      176
+      185,
+      137,
+      141,
+      141,
+      140
     ],
     "vacuumPrepareTrialsMs": [
-      458,
-      451,
-      441,
-      475,
-      418
+      340,
+      329,
+      332,
+      462,
+      498
     ],
     "shmemActive": true,
     "unfrozen": {
-      "executionMs": 4163.22,
+      "executionMs": 3215.04,
       "sharedHitBlocks": 5715,
       "sharedReadBlocks": 0,
       "sharedDirtiedBlocks": 5715,
-      "minfltDelta": 37554,
-      "privateDirtyBeforeMiB": 18.21,
-      "privateDirtyAfterMiB": 70.54,
-      "privateDirtyDeltaMiB": 52.33,
-      "rssBeforeMiB": 57.24,
-      "rssAfterMiB": 155.06,
+      "minfltDelta": 38696,
+      "privateDirtyBeforeMiB": 14.29,
+      "privateDirtyAfterMiB": 70.3,
+      "privateDirtyDeltaMiB": 56.01,
+      "rssBeforeMiB": 54.03,
+      "rssAfterMiB": 156.27,
       "pagemap": {
         "supported": true,
         "pageBytes": 4096,
@@ -742,19 +742,19 @@
         "bufferDescriptorsSoftDirtyMiB": 0
       },
       "prepareMs": 0,
-      "captureMs": 987
+      "captureMs": 2575
     },
     "vacuumFreeze": {
-      "executionMs": 481.59,
+      "executionMs": 360.7,
       "sharedHitBlocks": 5715,
       "sharedReadBlocks": 0,
       "sharedDirtiedBlocks": 0,
-      "minfltDelta": 12832,
-      "privateDirtyBeforeMiB": 32.53,
-      "privateDirtyAfterMiB": 34.81,
+      "minfltDelta": 13373,
+      "privateDirtyBeforeMiB": 14.63,
+      "privateDirtyAfterMiB": 16.91,
       "privateDirtyDeltaMiB": 2.28,
-      "rssBeforeMiB": 85.13,
-      "rssAfterMiB": 133.16,
+      "rssBeforeMiB": 53.87,
+      "rssAfterMiB": 104.04,
       "pagemap": {
         "supported": true,
         "pageBytes": 4096,
@@ -764,21 +764,21 @@
         "bufferDescriptorsSoftDirtyPages": 0,
         "bufferDescriptorsSoftDirtyMiB": 0
       },
-      "scrubElapsedMs": 376.61,
-      "prepareMs": 451,
-      "captureMs": 1210
+      "scrubElapsedMs": 283.15,
+      "prepareMs": 340,
+      "captureMs": 3207
     },
     "extensionScrub": {
-      "executionMs": 455.39,
+      "executionMs": 387.29,
       "sharedHitBlocks": 5715,
       "sharedReadBlocks": 0,
       "sharedDirtiedBlocks": 0,
-      "minfltDelta": 14128,
-      "privateDirtyBeforeMiB": 14.56,
-      "privateDirtyAfterMiB": 19.3,
-      "privateDirtyDeltaMiB": 4.74,
-      "rssBeforeMiB": 53.4,
-      "rssAfterMiB": 106.35,
+      "minfltDelta": 14310,
+      "privateDirtyBeforeMiB": 14.06,
+      "privateDirtyAfterMiB": 19.49,
+      "privateDirtyDeltaMiB": 5.43,
+      "rssBeforeMiB": 53.51,
+      "rssAfterMiB": 107.08,
       "amcheckCorruptions": 0,
       "pagemap": {
         "supported": true,
@@ -789,22 +789,22 @@
         "bufferDescriptorsSoftDirtyPages": 0,
         "bufferDescriptorsSoftDirtyMiB": 0
       },
-      "scrubElapsedMs": 83.96,
-      "prepareMs": 171,
-      "captureMs": 1483,
+      "scrubElapsedMs": 66.67,
+      "prepareMs": 141,
+      "captureMs": 3100,
       "buffersScanned": 16384,
       "heapBuffersScanned": 5824,
       "buffersDirtied": 5723,
       "sharedBlksRead": 0,
       "tuplesHinted": 80045
     },
-    "prepareSpeedupVsVacuum": 4.49,
-    "scanSpeedupVsUnfrozen": 9.14,
-    "privateDirtyReductionPct": 90.9,
+    "prepareSpeedupVsVacuum": 4.25,
+    "scanSpeedupVsUnfrozen": 8.3,
+    "privateDirtyReductionPct": 90.3,
     "amcheckZeroCorruptions": true,
     "prngEpochCheck": {
-      "forkAMachineId": "mch_9905c3d8c5f99bd47629",
-      "forkBMachineId": "mch_8200a3d8302240f4678a",
+      "forkAMachineId": "mch_4e4eebcbdf05561c56eb",
+      "forkBMachineId": "mch_52b4930e0d88880c4ff4",
       "forkAEpoch": 2,
       "forkBEpoch": 2,
       "forkAReseededBackends": 8,
@@ -814,8 +814,8 @@
       "clientAuthReseeds": 24,
       "scramNoncesTested": 10,
       "scramNonceCollisions": 0,
-      "forkARandomSample": "0.6497535385169615,0.6997617319700704,0.3893294711278339",
-      "forkBRandomSample": "0.8292292290765324,0.012656097941345923,0.6500446146761485",
+      "forkARandomSample": "0.7269761393208267,0.2365579503626689,0.36861799652784866",
+      "forkBRandomSample": "0.530975541780069,0.9828238311233142,0.582904166920212",
       "distinctRandomOutputs": true,
       "bothForkAuditsBumpedEpoch": true
     },
@@ -823,7 +823,7 @@
       "sharedBuffers": "32MB",
       "dataChecksumsOn": true,
       "totalTableBlocks": 5358,
-      "heapBuffersScanned": 3043,
+      "heapBuffersScanned": 3044,
       "sharedCatalogBuffersScanned": 6,
       "visibilityMapPagesSet": 2659,
       "relallvisibleUpdates": 2,
@@ -854,18 +854,18 @@
       "device": "/dev/virtax-control",
       "abiVersion": 2,
       "mostLayers": 64,
-      "heldInMemoryMiB": 415.62,
+      "heldInMemoryMiB": 416.39,
       "heldPutAwayMiB": 0,
       "heldLayers": 3,
       "heldRegions": 2,
       "regionCount": 2,
       "totalVirtualMiB": 768,
-      "totalOwnHeldMiB": 53.52,
-      "dedupRatio": 1.85
+      "totalOwnHeldMiB": 54.13,
+      "dedupRatio": 1.84
     },
     "ebpfActivePolicy": {
       "baselinePort4444Reachable": true,
-      "policyActivatedOnMachineId": "mch_9905c3d8c5f99bd47629",
+      "policyActivatedOnMachineId": "mch_4e4eebcbdf05561c56eb",
       "policyMatchedBy": "machineId",
       "targetedByMachineId": true,
       "siblingUnrestrictedObserved": true,
@@ -873,7 +873,7 @@
         76
       ],
       "policyAppliedIfnames": [
-        "virtax-xd0d5553"
+        "virtax-xe3c7efc"
       ],
       "policyPort4444Dropped": true,
       "policyUdpDropped": true,
@@ -899,7 +899,7 @@
       "allPassed": true
     },
     "liveCompaction": {
-      "branchName": "prove-cmp-horl",
+      "branchName": "prove-cmp-aq2q",
       "compactionMethod": "pg_basebackup-vm2vm",
       "transferredBytes": 65294926,
       "previousCowDepth": 58,
@@ -907,9 +907,9 @@
       "postCompactGenerationsReached": 65,
       "kernelLayersBefore": 29,
       "kernelLayersAfter": 4,
-      "previousMachineId": "mch_e33fc2b71b3fc649139c",
-      "newMachineId": "mch_07eff7d2912ffd5d7fa5",
-      "compactedMs": 4241,
+      "previousMachineId": "mch_e650cce1154d833f2c47",
+      "newMachineId": "mch_d0efabf1ea8d3201c2c8",
+      "compactedMs": 4495,
       "databasesCopied": [
         "postgres",
         "appdb"
@@ -917,7 +917,7 @@
       "customRoleAndGrantsPreserved": true,
       "customGucWorkMemPreserved": true,
       "forkOffloadVerified": true,
-      "forkOffloadMs": 1246,
+      "forkOffloadMs": 1139,
       "openTlsClientPreserved": true,
       "postgresRowsVerified": true,
       "appdbRowsVerified": true,
@@ -933,15 +933,15 @@
       "statefulFirewall": true,
       "ipv6AntiSpoofEnabled": true,
       "netlinkActive": true,
-      "netlinkEventsHandled": 776,
+      "netlinkEventsHandled": 777,
       "netlinkAttachments": 70,
-      "netlinkLastAttachUs": 13320,
-      "totalPgPackets": 598,
-      "totalPgRxBytes": 31698,
-      "totalPgTxBytes": 31846,
+      "netlinkLastAttachUs": 25242,
+      "totalPgPackets": 616,
+      "totalPgRxBytes": 32476,
+      "totalPgTxBytes": 32624,
       "totalPgTcpRst": 0,
-      "totalAllTcpPackets": 29090,
-      "totalAllTcpRst": 42,
+      "totalAllTcpPackets": 27712,
+      "totalAllTcpRst": 44,
       "totalPolicyDroppedPackets": 7,
       "totalPolicyDroppedBytes": 459,
       "totalPolicyDroppedNonTcp": 2,

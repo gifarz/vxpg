@@ -273,7 +273,7 @@ function verifyProof(
     );
   }
 
-  // 8. Automated O(log N) VirtaX CoW Point regression bisection (Exp H)
+  // 8. Automated O(log N) virtax CoW Point regression bisection (Exp H)
   assert(Boolean(data.livePointBisect), `${path}: missing livePointBisect (Exp H)`);
   if (data.livePointBisect) {
     const h = data.livePointBisect;
@@ -308,7 +308,7 @@ function verifyProof(
     assert(i.hostCowTelemetryObserved === true, `${path}: expected vxpg-host /cow-telemetry observed live`);
   }
 
-  // 10. Per-branch VirtaX eBPF isolation + Secret Store password rotation + API Bearer auth (Exp J)
+  // 10. Per-branch virtax eBPF isolation + Secret Store password rotation + API Bearer auth (Exp J)
   assert(Boolean(data.ebpfIsolationAndSecrets), `${path}: missing ebpfIsolationAndSecrets (Exp J)`);
   if (data.ebpfIsolationAndSecrets) {
     const j = data.ebpfIsolationAndSecrets;
@@ -780,12 +780,12 @@ function verifyMirror(docsPath, sitePath, docsRaw) {
   console.log(`[OK]   mirror ${sitePath} === ${docsPath} (byte-for-byte)`);
 }
 
-// 1. Unified Public GitHub Actions Stock virtax 0.1.26 Run 52564860254 (ALL 3 JOBS GREEN @ d153b56):
+// 1. Unified Public GitHub Actions Stock virtax 0.1.27 (rules 15) Run 52723810954 (ALL 3 JOBS GREEN @ b0203ca):
 //    1a. L1 KVM Full Proof & Bench (Exp A-K + Exp M v4) + Live Real-VM Exp O (RFC 7323 + AF_PACKET Replay) + Live Merge Exp P
-const benchCi = resolve("docs/bench-results-virtax-0.1.26-ci-l1.json");
-const proofCi = resolve("docs/proof-virtax-0.1.26-ci-l1.json");
-const ebpfHibCi = resolve("docs/proof-ebpf-hibernate-gate-0.1.26-ci.json");
-const liveMergeCi = resolve("docs/proof-live-merge-0.1.26-ci.json");
+const benchCi = resolve("docs/bench-results-virtax-0.1.27-ci-l1.json");
+const proofCi = resolve("docs/proof-virtax-0.1.27-ci-l1.json");
+const ebpfHibCi = resolve("docs/proof-ebpf-hibernate-gate-0.1.27-ci.json");
+const liveMergeCi = resolve("docs/proof-live-merge-0.1.27-ci.json");
 const benchCiRaw = verifyBench(benchCi);
 const proofCiRaw = verifyProof(proofCi, {
   requireMultiWorker: false,
@@ -800,13 +800,13 @@ verifyMirror(proofCi, resolve("site/proof-results-ci-l1.json"), proofCiRaw);
 verifyMirror(ebpfHibCi, resolve("site/proof-ebpf-hibernate-gate-ci.json"), ebpfHibCiRaw);
 verifyMirror(liveMergeCi, resolve("site/proof-live-merge-ci.json"), liveMergeCiRaw);
 
-//    1b. 50-Branch Warm CoW Density Proof on Stock virtax 0.1.26 (put_away=25GiB + keep=2GiB + overcommit=2.0, active put_away eviction!)
-const density50v26 = resolve("docs/proof-density50-virtax-0.1.26-ci-l1.json");
-const density50v26Raw = verifyDensity50(density50v26, { minDedup: 10, requireActivePutAway: true });
-verifyMirror(density50v26, resolve("site/proof-density50-ci-l1.json"), density50v26Raw);
+//    1b. 50-Branch Warm CoW Density Proof on Stock virtax 0.1.27 (put_away=25GiB + keep=1850MiB + overcommit=2.0, active put_away eviction!)
+const density50v27 = resolve("docs/proof-density50-virtax-0.1.27-ci-l1.json");
+const density50v27Raw = verifyDensity50(density50v27, { minDedup: 10, requireActivePutAway: true });
+verifyMirror(density50v27, resolve("site/proof-density50-ci-l1.json"), density50v27Raw);
 
-//    1c. 2-Worker NVMe-oF TCP Real OS kill -9 virtax-vmm + Autonomous Hot-Standby RPO=0 + Auto-Rearm Proof on Stock virtax 0.1.26
-const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.26.json");
+//    1c. 2-Worker NVMe-oF TCP Real OS kill -9 virtax-vmm + Autonomous Hot-Standby RPO=0 + Auto-Rearm Proof on Stock virtax 0.1.27
+const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.27.json");
 const proofExpLCiRaw = verifyExpLStress(proofExpLCi, {
   minClients: 4,
   minMoves: 5,
@@ -819,11 +819,11 @@ const proofExpLCiRaw = verifyExpLStress(proofExpLCi, {
 });
 verifyMirror(proofExpLCi, resolve("site/proof-exp-l-2worker-ci.json"), proofExpLCiRaw);
 
-// 2. Historical Stock VirtaX 0.1.24 50-Branch Warm CoW Density Proof (13.07x kernel dedup, 92.4% RAM saved, Run 52197367008)
+// 2. Historical Stock virtax 0.1.24 50-Branch Warm CoW Density Proof (13.07x kernel dedup, 92.4% RAM saved, Run 52197367008)
 const density50v24 = resolve("docs/proof-density50-virtax-0.1.24-ci-l1.json");
 verifyDensity50(density50v24, { minDedup: 10 });
 
-// 3. High-N 2-Worker NVMe-oF TCP RPO=0 Torture Proof (VirtaX 0.1.24, 100x live move + 20x RPO=0 hard-kill failover, 8 TLS writers)
+// 3. High-N 2-Worker NVMe-oF TCP RPO=0 Torture Proof (virtax 0.1.24, 100x live move + 20x RPO=0 hard-kill failover, 8 TLS writers)
 const proofExpL = resolve("docs/proof-exp-l-2worker-0.1.24.json");
 const proofExpLRaw = verifyExpLStress(proofExpL, {
   minClients: 8,
@@ -835,7 +835,7 @@ const proofExpLRaw = verifyExpLStress(proofExpL, {
 });
 verifyMirror(proofExpL, resolve("site/proof-exp-l-2worker.json"), proofExpLRaw);
 
-// 5. 2-Worker NVMe-oF TCP 450k-row / 12-branch proof & benchmark (VirtaX 0.1.21, Exp A-M, 76/76 invariants)
+// 5. 2-Worker NVMe-oF TCP 450k-row / 12-branch proof & benchmark (virtax 0.1.21, Exp A-M, 76/76 invariants)
 const bench2w = resolve("docs/bench-results-virtax-0.1.21-l3.json");
 const proof2w = resolve("docs/proof-virtax-0.1.21.json");
 const bench2wRaw = verifyBench(bench2w);
