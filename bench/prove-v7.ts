@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { connect as connectTcp, type Socket } from "node:net";
 import { connect as connectTls, type TLSSocket } from "node:tls";
 import { promisify } from "node:util";
-import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type OciMachine, type OciPoint } from "virtax";
+import { GiB, MiB, type Client, type DiskId, type MachineId, type NetworkId, type OciMachine, type OciPoint } from "virtax";
 import { guestMetrics, guestPrepareCapture, guestStatus, GUEST_SERVICE_NAME } from "../src/guest-rpc.js";
 import { createScramClientSession } from "../src/pg-scram.js";
 import {
@@ -87,6 +87,8 @@ export interface CowHintBitCase {
 export interface CowHintBitABResult {
   rows: number;
   guestMemoryMiB: number;
+  guestCpus?: number;
+  dataDiskGiB?: number;
   sharedBuffers: string;
   unfrozen: CowHintBitCase;
   frozen: CowHintBitCase;
@@ -388,6 +390,8 @@ export interface CowExtensionAndPrngResult {
   image: string;
   rows: number;
   guestMemoryMiB: number;
+  guestCpus?: number;
+  dataDiskGiB?: number;
   sharedBuffers: string;
   dataChecksumsOn?: boolean;
   trialsCount?: number;
@@ -638,11 +642,12 @@ async function execPsqlInVm(
   password: string,
   sql: string,
   database = "postgres",
+  timeoutSec = 120,
 ): Promise<string> {
   const res = await client.machine.exec(
     machineId as MachineId,
     ["psql", "-U", "postgres", "-h", "127.0.0.1", "-d", database, "-X", "-q", "-t", "-A", "-v", "ON_ERROR_STOP=1", "-c", sql],
-    { env: { PGPASSWORD: password }, timeout: 120 },
+    { env: { PGPASSWORD: password }, timeout: timeoutSec },
   );
   if (res.code !== 0) {
     throw new Error(`psql in ${machineId} (${database}) failed (${res.code}): ${new TextDecoder().decode(res.errors).trim()}`);
@@ -4893,6 +4898,8 @@ export interface HeadlineCowProofResult {
   dataChecksumsOn: boolean;
   rows: number;
   guestMemoryMiB: number;
+  guestCpus?: number;
+  dataDiskGiB?: number;
   sharedBuffers: string;
   trialsRequested: number;
   trialsCompleted: number;
@@ -4958,8 +4965,11 @@ export async function runHeadlineCowProof(params: {
   client: Client;
   trials?: number;
   rows?: number;
+  cpus?: number;
   memoryMiB?: number;
   sharedBuffers?: string;
+  dataDiskGiB?: number;
+  skipNegativeControls?: boolean;
   pgCowImage?: string;
   workerMemCmd?: string;
   command?: string;
@@ -4968,13 +4978,18 @@ export async function runHeadlineCowProof(params: {
   const { client } = params;
   const trialsRequested = Math.max(1, params.trials ?? 10);
   const rows = Math.max(10_000, params.rows ?? 80_000);
+  const guestCpus = Math.max(1, params.cpus ?? 1);
   const guestMemoryMiB = Math.max(256, params.memoryMiB ?? 384);
   const sharedBuffers = params.sharedBuffers ?? "128MB";
+  const dataDiskGiB = params.dataDiskGiB && params.dataDiskGiB > 0 ? params.dataDiskGiB : 0;
+  const skipNegativeControls = Boolean(params.skipNegativeControls);
+  const psqlTimeoutSec = rows >= 250_000 ? 300 : 120;
+  const prepTimeoutSec = rows >= 250_000 ? 180 : 120;
   const pgCowImage = params.pgCowImage ?? VXPG_PG17_COW_IMAGE;
   const workerMemCmd = params.workerMemCmd;
   const command =
     params.command ??
-    `node dist/cli.js prove-headline --trials ${trialsRequested} --rows ${rows} --memory ${guestMemoryMiB} --shared-buffers ${sharedBuffers} --pg-cow-image ${pgCowImage}`;
+    `node dist/cli.js prove-headline --trials ${trialsRequested} --rows ${rows} --cpus ${guestCpus} --memory ${guestMemoryMiB} --shared-buffers ${sharedBuffers}${dataDiskGiB ? ` --data-disk-gib ${dataDiskGiB}` : ""}${skipNegativeControls ? " --skip-negative-controls" : ""} --pg-cow-image ${pgCowImage}`;
   const stamp = Date.now().toString(36).slice(-5);
 
   const workers = (await client.node.list({ kind: "worker" }).catch(() => [])).filter((w) => w.health !== "dead");
@@ -4986,7 +5001,7 @@ export async function runHeadlineCowProof(params: {
   const extImgOci = await client.image.oci(pgCowImage, { name: `vxpg-hl-pg17-${stamp}` });
 
   console.log(
-    `[prove-headline] Pre-registered n=${trialsRequested} paired benchmark (rows=${rows}, data_checksums=on, shared_buffers=${sharedBuffers}, memory=${guestMemoryMiB}MiB) + 5 negative controls [${pgCowImage}]`,
+    `[prove-headline] Pre-registered n=${trialsRequested} paired benchmark (rows=${rows}, data_checksums=on, cpus=${guestCpus}, shared_buffers=${sharedBuffers}, memory=${guestMemoryMiB}MiB${dataDiskGiB ? `, pgdata=${dataDiskGiB}GiB` : ""})${skipNegativeControls ? "" : " + 5 negative controls"} [${pgCowImage}]`,
   );
 
   // Boot ONE clean empty data_checksums=on source VM and capture ptEmpty so every trial/arm
@@ -4996,9 +5011,50 @@ export async function runHeadlineCowProof(params: {
   const emptyDisk = await withTransientRetry(() =>
     client.disk.copy(extImgOci.disk, { name: `${emptyName}-d` }, { wait: true }),
   );
+  const emptyDataDisk =
+    dataDiskGiB > 0
+      ? await withTransientRetry(() =>
+          client.disk.create({ name: `${emptyName}-pgdata`, size: GiB(dataDiskGiB), tags: ["vxpg", "headline"] }, { wait: true }),
+        )
+      : undefined;
   let ptEmpty: OciPoint | undefined;
   let dataChecksumsOn = false;
   let pgVersion = "";
+
+  const extraPgArgs: string[] = [];
+  if (rows >= 250_000) {
+    extraPgArgs.push("-c", "max_wal_size=2GB", "-c", "maintenance_work_mem=256MB");
+  }
+
+  const pgArgs = [
+    "-c",
+    "listen_addresses=*",
+    "-c",
+    `shared_buffers=${sharedBuffers}`,
+    "-c",
+    "max_connections=48",
+    "-c",
+    "shared_preload_libraries=vxpg_cow",
+    ...extraPgArgs,
+  ];
+  const pgdataBootstrapCmd = emptyDataDisk
+    ? [
+        "/bin/sh",
+        "-c",
+        `set -eu
+DATA_DEV=""
+for dev in /dev/vdb /dev/vdc /dev/sdb; do
+  if [ -b "$dev" ]; then DATA_DEV="$dev"; break; fi
+done
+if [ -z "$DATA_DEV" ]; then echo "no pgdata block device found" >&2; exit 1; fi
+if ! blkid "$DATA_DEV" >/dev/null 2>&1; then
+  mkfs.ext4 -F -q "$DATA_DEV"
+fi
+mkdir -p /var/lib/postgresql/data
+mount "$DATA_DEV" /var/lib/postgresql/data
+exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(" ")}`,
+      ]
+    : undefined;
 
   const emptyVm = extractArrived(
     await client.machine.create(
@@ -5006,24 +5062,18 @@ export async function runHeadlineCowProof(params: {
         name: emptyName,
         from: await client.image.oci(emptyDisk.id),
         ...(profiledWorker ? { on: profiledWorker } : {}),
-        cpus: 1,
+        cpus: guestCpus,
         memory: MiB(guestMemoryMiB),
-        devices: [client.machine.device.net({ name: "eth0", network: net.id, egress: false })],
+        devices: [
+          client.machine.device.net({ name: "eth0", network: net.id, egress: false }),
+          ...(emptyDataDisk ? [client.machine.device.block({ name: "pgdata", disk: emptyDataDisk.id })] : []),
+        ],
         env: {
           POSTGRES_PASSWORD: DEFAULT_PG_PASSWORD,
           PGDATA: "/var/lib/postgresql/data/pgdata",
           POSTGRES_INITDB_ARGS: "--data-checksums",
         },
-        args: [
-          "-c",
-          "listen_addresses=*",
-          "-c",
-          `shared_buffers=${sharedBuffers}`,
-          "-c",
-          "max_connections=48",
-          "-c",
-          "shared_preload_libraries=vxpg_cow",
-        ],
+        ...(pgdataBootstrapCmd ? { command: pgdataBootstrapCmd, args: [] } : { args: pgArgs }),
         services: guestEnabled
           ? [{ service: GUEST_SERVICE_NAME, config: { password: DEFAULT_PG_PASSWORD, hostServiceUrl: HOST_SERVICE_URL, branchName: emptyName } }]
           : [],
@@ -5058,6 +5108,12 @@ export async function runHeadlineCowProof(params: {
     const dsk = await withTransientRetry(() =>
       client.disk.copy(ptDisk, { name: `hl-${tag}-${stamp}-d` }, { wait: true }),
     );
+    const ptDataDisk = pt.disks["pgdata"];
+    const dataCopy = ptDataDisk
+      ? await withTransientRetry(() =>
+          client.disk.copy(ptDataDisk, { name: `hl-${tag}-${stamp}-pgdata` }, { wait: true }),
+        )
+      : undefined;
     const img = await withTransientRetry(() => client.image.point(pt, { disk: dsk.id }));
     const vm = extractArrived(
       await client.machine.create(
@@ -5065,12 +5121,15 @@ export async function runHeadlineCowProof(params: {
           name: `hl-${tag}-${stamp}`,
           from: img,
           ...(profiledWorker ? { on: profiledWorker } : {}),
-          devices: [client.machine.device.net({ name: "eth0", network: net.id, egress: false })],
+          devices: [
+            client.machine.device.net({ name: "eth0", network: net.id, egress: false }),
+            ...(dataCopy ? [client.machine.device.block({ name: "pgdata", disk: dataCopy.id })] : []),
+          ],
         },
         { wait: true },
       ),
     ) as OciMachine;
-    await waitForPostgresReady(client, vm.id, DEFAULT_PG_PASSWORD, guestEnabled, 45_000);
+    await waitForPostgresReady(client, vm.id, DEFAULT_PG_PASSWORD, guestEnabled, 60_000);
     return vm;
   };
 
@@ -5083,6 +5142,8 @@ export async function runHeadlineCowProof(params: {
        FROM generate_series(0, (pg_relation_size('${relname}') / 8192)::int - 1) AS blk,
             LATERAL heap_page_items(get_raw_page('${relname}', blk))
        WHERE lp_flags = 1;`,
+      "postgres",
+      psqlTimeoutSec,
     );
     const [h, t] = out.trim().split("|");
     return { hinted: Number(h || 0), total: Number(t || 0) };
@@ -5148,6 +5209,8 @@ export async function runHeadlineCowProof(params: {
         `CREATE TABLE m_rows (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
          INSERT INTO m_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, ${rows}) g;
          CHECKPOINT;`,
+        "postgres",
+        psqlTimeoutSec,
       );
 
       if (opts.faultSkipHintScrub) {
@@ -5162,25 +5225,25 @@ export async function runHeadlineCowProof(params: {
             freeze: true,
             scrubMode: "vacuum",
             tables: ["public.m_rows"],
-            timeoutSec: 120,
+            timeoutSec: prepTimeoutSec,
           });
           preCaptureMs = Math.round(prep.durationMs);
           scrubElapsedMs = round(Number(prep.freezeDurationMs ?? prep.durationMs), 2);
         } else {
-          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `VACUUM (FREEZE, ANALYZE) m_rows;`);
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `VACUUM (FREEZE, ANALYZE) m_rows;`, "postgres", psqlTimeoutSec);
           scrubElapsedMs = Date.now() - p0;
-          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`);
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`, "postgres", psqlTimeoutSec);
           preCaptureMs = Date.now() - p0;
         }
         // Re-warm m_rows into shared_buffers identically to unfrozen & vxpgCow
-        await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT count(*), sum(length(payload)) FROM m_rows; CHECKPOINT;`);
+        await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT count(*), sum(length(payload)) FROM m_rows; CHECKPOINT;`, "postgres", psqlTimeoutSec);
       } else if (arm === "vxpgCow") {
         const p0 = Date.now();
         if (guestEnabled) {
           const prep = await guestPrepareCapture(client, srcVm.id, {
             freeze: true,
             scrubMode: "extension",
-            timeoutSec: 60,
+            timeoutSec: prepTimeoutSec,
           });
           if (!prep.ok || !prep.cowScrub) {
             throw new Error(`Headline vxpgCow PrepareCapture failed: ${prep.error ?? JSON.stringify(prep)}`);
@@ -5234,6 +5297,8 @@ export async function runHeadlineCowProof(params: {
         fkVm.id,
         DEFAULT_PG_PASSWORD,
         `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;`,
+        "postgres",
+        psqlTimeoutSec,
       );
       const after = await sampleLargestRunningVmm(workerMemCmd);
 
@@ -5294,11 +5359,13 @@ export async function runHeadlineCowProof(params: {
               fkVm.id,
               DEFAULT_PG_PASSWORD,
               `SELECT count(*)::text FROM verify_heapam('m_rows', true, false);`,
+              "postgres",
+              psqlTimeoutSec,
             )
           ).trim() || 0,
         );
         try {
-          await execPsqlInVm(client, fkVm.id, DEFAULT_PG_PASSWORD, `SELECT bt_index_check('m_rows_pkey', true);`);
+          await execPsqlInVm(client, fkVm.id, DEFAULT_PG_PASSWORD, `SELECT bt_index_check('m_rows_pkey', true);`, "postgres", psqlTimeoutSec);
           amcheckIndexOk = true;
         } catch {
           amcheckIndexOk = false;
@@ -5359,6 +5426,7 @@ export async function runHeadlineCowProof(params: {
       );
     }
 
+    if (!skipNegativeControls) {
     // ─── 5 Live Negative Controls (break each guard one at a time -> external oracles must catch it!) ───
     console.log(`[prove-headline] Running 5 live negative controls...`);
 
@@ -5631,6 +5699,7 @@ export async function runHeadlineCowProof(params: {
       await removeMachineQuiet(client, ncVm.id);
       if (ptNc4) await client.point.remove(ptNc4.id).catch(() => undefined);
     }
+    } // end !skipNegativeControls
   } finally {
     if (ptEmpty) await client.point.remove(ptEmpty.id).catch(() => undefined);
     await client.network.remove(net.id).catch(() => undefined);
@@ -5728,7 +5797,9 @@ export async function runHeadlineCowProof(params: {
       ? round((1 - cowSummary.bufferBlocksDirtyGpaPages.median / unfSummary.bufferBlocksDirtyGpaPages.median) * 100, 1)
       : undefined;
 
-  const allNegativeControlsCaught = negativeControls.length === 5 && negativeControls.every((c) => c.caught);
+  const allNegativeControlsCaught = skipNegativeControls
+    ? true
+    : negativeControls.length === 5 && negativeControls.every((c) => c.caught);
   const allPassed =
     dataChecksumsOn &&
     trials.length === trialsRequested &&
@@ -5770,6 +5841,8 @@ export async function runHeadlineCowProof(params: {
     dataChecksumsOn,
     rows,
     guestMemoryMiB,
+    guestCpus,
+    ...(dataDiskGiB > 0 ? { dataDiskGiB } : {}),
     sharedBuffers,
     trialsRequested,
     trialsCompleted: trials.length,

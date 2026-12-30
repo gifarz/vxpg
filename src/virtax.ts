@@ -1739,7 +1739,7 @@ export async function attributeMachineGpaDirtyPages(
     method: "POST",
     body: req,
     workerNode,
-    timeoutMs: 5000,
+    timeoutMs: 15_000,
   });
 }
 

@@ -106,7 +106,7 @@ Usage:
   vxpg prove-merge [--out docs/proof-live-merge.json]
   vxpg prove-copy-rescue [--rows 40000] [--out docs/proof-copy-rescue.json]
   vxpg prove-archive-dr [--probe-url http://127.0.0.1:9464] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--out docs/proof-archive-dr.json]
-  vxpg prove-headline [--trials 10] [--rows 80000] [--memory 384] [--shared-buffers 128MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--worker-mem-cmd "..."] [--out docs/proof-headline.json]
+  vxpg prove-headline [--trials 10] [--rows 80000] [--cpus 1] [--memory 384] [--shared-buffers 128MB] [--data-disk-gib 0] [--skip-negative-controls] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--worker-mem-cmd "..."] [--out docs/proof-headline.json]
   vxpg demo [--keep] [--local]
 `);
 }
@@ -729,8 +729,11 @@ async function main(): Promise<void> {
             client: typeof client;
             trials?: number;
             rows?: number;
+            cpus?: number;
             memoryMiB?: number;
             sharedBuffers?: string;
+            dataDiskGiB?: number;
+            skipNegativeControls?: boolean;
             pgCowImage?: string;
             workerMemCmd?: string;
             command?: string;
@@ -742,8 +745,11 @@ async function main(): Promise<void> {
           client,
           trials: flags.trials ? Number(flags.trials) : 10,
           rows: flags.rows ? Number(flags.rows) : 80_000,
+          cpus: flags.cpus ? Number(flags.cpus) : 1,
           memoryMiB: flags.memory ? Number(flags.memory) : 384,
           sharedBuffers: typeof flags["shared-buffers"] === "string" ? flags["shared-buffers"] : "128MB",
+          dataDiskGiB: flags["data-disk-gib"] ? Number(flags["data-disk-gib"]) : 0,
+          skipNegativeControls: Boolean(flags["skip-negative-controls"]),
           pgCowImage: typeof flags["pg-cow-image"] === "string" ? flags["pg-cow-image"] : undefined,
           workerMemCmd: typeof flags["worker-mem-cmd"] === "string" ? flags["worker-mem-cmd"] : undefined,
           command: `node dist/cli.js ${process.argv.slice(2).join(" ")}`,
