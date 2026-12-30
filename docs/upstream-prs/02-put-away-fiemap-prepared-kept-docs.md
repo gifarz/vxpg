@@ -1,7 +1,7 @@
 # Upstream PR Draft 02 — Document & Improve Diagnostics for `put_away` FIEMAP `Prepared::Kept` vs `Remade::Unwritten` on First Worker Start
 
 - **Target repository:** `boxd-sh/virtax`
-- **Filed upstream (per `CONTRIBUTING.md` "Issues, not pull requests"):** [`boxd-sh/virtax#3078`](https://github.com/boxd-sh/virtax/issues/3078)
+- **Filed upstream (per `CONTRIBUTING.md` "Issues, not pull requests"):** [`boxd-sh/virtax#3078`](https://github.com/boxd-sh/virtax/issues/3078) — **confirmed by `laurci`**, queued for the release after `0.1.27` (worker upfront `why` log + `virtax-install up` wait on active put-away write + docs)
 - **Target area:** `worker/bin/src/away.rs` + `virtax-install` / `put_away` operator documentation
 - **Kind:** Operator documentation + actionable startup log diagnostic
 - **Observed on:** `virtax 0.1.26` (rules 14) on Ubuntu 26.04 (`7.0.0-1024-azure`, Standard SSD)

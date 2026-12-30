@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ./try — Idempotent single-command evaluator harness for vxpg on any Ubuntu 24.04/26.04 KVM host.
-# Bootstraps stock VirtaX (if VIRTAX_API is unset), compiles & starts vxpg-tap-probe (stateful
+# Bootstraps stock virtax (if VIRTAX_API is unset), compiles & starts vxpg-tap-probe (stateful
 # CO-RE eBPF TCX firewall + /dev/virtax-control ABI v2 telemetry), builds vxpg, and runs the live
 # end-to-end demo (warm template, CoW fork + WhoIs, isolated eBPF networks, stateful TCX_DROP,
 # safety-Point rollback, hibernate -> TLS Wake-on-Connect, and doctor verification).
@@ -30,7 +30,7 @@ done
 
 echo "=== [1/5] Preflight: Linux KVM + Node.js 22 + Go 1.24 + clang/libbpf ==="
 if [ ! -e /dev/kvm ]; then
-  echo "ERROR: /dev/kvm is required to run live VirtaX microVMs." >&2
+  echo "ERROR: /dev/kvm is required to run live virtax microVMs." >&2
   exit 1
 fi
 
@@ -55,7 +55,7 @@ if command -v go >/dev/null 2>&1; then
   make -C services/ebpf all
 fi
 
-echo "=== [3/5] Ensure stock VirtaX cluster + authenticated vxpg-host admin ==="
+echo "=== [3/5] Ensure stock virtax cluster + authenticated vxpg-host admin ==="
 CLUSTER_DIR="${VXPG_CLUSTER_DIR:-$HOME/virtax-try}"
 if [ -z "${VIRTAX_API:-}" ] || [ -z "${VIRTAX_API_KEY:-}" ]; then
   if [ -f "$CLUSTER_DIR/env.sh" ]; then

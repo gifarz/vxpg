@@ -13,7 +13,13 @@ echo "=== Host kernel & KVM preflight ==="
 uname -a
 ls -l /dev/kvm || { echo "ERROR: /dev/kvm not available on this runner"; exit 1; }
 if [ -f "/boot/config-$(uname -r)" ]; then
-  grep -E 'CONFIG_MAPPING_DIRTY_HELPERS|CONFIG_BPF_SYSCALL|CONFIG_NET_TCX' "/boot/config-$(uname -r)" || true
+  grep -E 'CONFIG_MAPPING_DIRTY_HELPERS|CONFIG_BPF_SYSCALL|CONFIG_NET_TCX|CONFIG_NF_CT_NETLINK' "/boot/config-$(uname -r)" || true
+fi
+# virtax 0.1.27 preflight requires nf_conntrack_netlink (built-in or loadable module)
+if ! sudo modprobe nf_conntrack_netlink 2>/dev/null; then
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
+  sudo modprobe nf_conntrack_netlink || true
 fi
 
 echo "=== Configure loopback SSH for virtax-install ==="

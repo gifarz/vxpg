@@ -186,11 +186,12 @@ echo "=== 6. Setup NVMe-oF TCP target (prefer L1 host 192.168.100.1:4420 to avoi
 for h in virtax-node0 virtax-node1; do
   ssh "$h" 'sudo bash -s' <<'MODS'
 set -euo pipefail
-if ! modprobe nvme_tcp 2>/dev/null; then
+if ! modprobe nvme_tcp 2>/dev/null || ! modprobe nf_conntrack_netlink 2>/dev/null; then
   apt-get update -qq
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
 fi
 modprobe nvme_tcp
+modprobe nf_conntrack_netlink || true
 MODS
 done
 

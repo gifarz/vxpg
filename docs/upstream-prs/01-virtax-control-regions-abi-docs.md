@@ -1,7 +1,7 @@
 # Upstream PR Draft 01 — Document `Listed.held` / `Listed.away` Unit Convention (4 KiB Pages vs Bytes) in `worker/kernel/src/abi.rs`
 
 - **Target repository:** `boxd-sh/virtax`
-- **Filed upstream (per `CONTRIBUTING.md` "Issues, not pull requests"):** [`boxd-sh/virtax#3077`](https://github.com/boxd-sh/virtax/issues/3077)
+- **Filed upstream (per `CONTRIBUTING.md` "Issues, not pull requests"):** [`boxd-sh/virtax#3077`](https://github.com/boxd-sh/virtax/issues/3077) — **confirmed by `laurci`**, queued for the release after `0.1.27` (noting `/dev/virtax-control` is the worker's internal ABI-versioned interface)
 - **Target files:** `worker/kernel/src/abi.rs` and `worker/kernel/zig/abi.zig`
 - **Kind:** Documentation / ABI contract clarification (zero runtime behavior change)
 - **Observed on:** `virtax 0.1.24` – `0.1.26` (ABI v2, rules 14)
