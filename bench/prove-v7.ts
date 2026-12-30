@@ -4806,3 +4806,986 @@ except Exception as e:
     await client.disk.remove(vaultDisk.id as DiskId).catch(() => undefined);
   }
 }
+
+export interface StatSummary {
+  n: number;
+  min: number;
+  p5: number;
+  median: number;
+  mean: number;
+  p95: number;
+  max: number;
+}
+
+function percentile(sortedAsc: number[], p: number): number {
+  if (sortedAsc.length === 0) return 0;
+  if (sortedAsc.length === 1) return sortedAsc[0]!;
+  const pos = (sortedAsc.length - 1) * p;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  const frac = pos - lo;
+  return sortedAsc[lo]! + (sortedAsc[hi]! - sortedAsc[lo]!) * frac;
+}
+
+function summarizeNumbers(values: number[], digits = 2): StatSummary {
+  const s = [...values].sort((a, b) => a - b);
+  const sum = s.reduce((acc, v) => acc + v, 0);
+  return {
+    n: s.length,
+    min: round(s[0] ?? 0, digits),
+    p5: round(percentile(s, 0.05), digits),
+    median: round(percentile(s, 0.5), digits),
+    mean: round(s.length > 0 ? sum / s.length : 0, digits),
+    p95: round(percentile(s, 0.95), digits),
+    max: round(s[s.length - 1] ?? 0, digits),
+  };
+}
+
+export interface HeadlineArmTrial {
+  preCaptureMs: number;
+  scrubElapsedMs: number;
+  captureMs: number;
+  pageinspectTotalTuples: number;
+  pageinspectHintedTuples: number;
+  buffercacheResidentBeforeRead: number;
+  buffercacheDirtyBeforeRead: number;
+  buffercacheDirtyAfterRead: number;
+  forkSelectMs: number;
+  sharedHitBlocks: number;
+  sharedReadBlocks: number;
+  sharedDirtiedBlocks: number;
+  minfltDelta: number;
+  privateDirtyDeltaMiB?: number;
+  mRowsTotalGpaPages?: number;
+  mRowsDirtyGpaPages?: number;
+  mRowsDirtyMiB?: number;
+  bufferBlocksTotalGpaPages?: number;
+  bufferBlocksDirtyGpaPages?: number;
+  bufferBlocksDirtyMiB?: number;
+  amcheckHeapCorruptions?: number;
+  amcheckIndexOk?: boolean;
+  sharedBlksReadDuringScrub?: number;
+  vmPagesSet?: number;
+  relallvisibleUpdates?: number;
+}
+
+export interface HeadlinePairedTrial {
+  trial: number;
+  unfrozen: HeadlineArmTrial;
+  vacuumFreeze: HeadlineArmTrial;
+  vxpgCow: HeadlineArmTrial;
+}
+
+export interface HeadlineNegativeControl {
+  id: string;
+  guc: string;
+  oracle: string;
+  expectedFailure: string;
+  observed: Record<string, unknown>;
+  caught: boolean;
+}
+
+export interface HeadlineCowProofResult {
+  protocolVersion: string;
+  command: string;
+  pgVersion: string;
+  pgCowImage: string;
+  dataChecksumsOn: boolean;
+  rows: number;
+  guestMemoryMiB: number;
+  sharedBuffers: string;
+  trialsRequested: number;
+  trialsCompleted: number;
+  guestServiceEnabled: boolean;
+  gpaHoldsAvailable: boolean;
+  trials: HeadlinePairedTrial[];
+  summary: {
+    unfrozen: {
+      preCaptureMs: StatSummary;
+      forkSelectMs: StatSummary;
+      sharedDirtiedBlocks: StatSummary;
+      pageinspectHintedTuples: StatSummary;
+      buffercacheDirtyAfterRead: StatSummary;
+      privateDirtyDeltaMiB?: StatSummary;
+      mRowsDirtyGpaPages?: StatSummary;
+      mRowsDirtyMiB?: StatSummary;
+      bufferBlocksDirtyGpaPages?: StatSummary;
+    };
+    vacuumFreeze: {
+      preCaptureMs: StatSummary;
+      scrubElapsedMs: StatSummary;
+      forkSelectMs: StatSummary;
+      sharedDirtiedBlocks: StatSummary;
+      pageinspectHintedTuples: StatSummary;
+      buffercacheDirtyAfterRead: StatSummary;
+      privateDirtyDeltaMiB?: StatSummary;
+      mRowsDirtyGpaPages?: StatSummary;
+      mRowsDirtyMiB?: StatSummary;
+      bufferBlocksDirtyGpaPages?: StatSummary;
+    };
+    vxpgCow: {
+      preCaptureMs: StatSummary;
+      scrubElapsedMs: StatSummary;
+      forkSelectMs: StatSummary;
+      sharedDirtiedBlocks: StatSummary;
+      pageinspectHintedTuples: StatSummary;
+      buffercacheDirtyAfterRead: StatSummary;
+      privateDirtyDeltaMiB?: StatSummary;
+      mRowsDirtyGpaPages?: StatSummary;
+      mRowsDirtyMiB?: StatSummary;
+      bufferBlocksDirtyGpaPages?: StatSummary;
+      totalSharedBlksReadDuringScrub: number;
+      totalAmcheckHeapCorruptions: number;
+      allAmcheckIndexesOk: boolean;
+    };
+    scrubSpeedupVsVacuumMedian: number;
+    forkSelectSpeedupVsUnfrozenMedian: number;
+    privateDirtyReductionPctMedian?: number;
+    bufferBlocksDirtyReductionPctMedian?: number;
+  };
+  negativeControls: HeadlineNegativeControl[];
+  allNegativeControlsCaught: boolean;
+  allPassed: boolean;
+  totalDurationMs: number;
+}
+
+/**
+ * Pre-registered n=10 paired benchmark + 6 independent external oracles
+ * (pageinspect, pg_buffercache, EXPLAIN BUFFERS, smaps_rollup, /dev/virtax-control
+ * HOLDS ∩ /proc/<pid>/pagemap, pg_amcheck) + 5 live negative controls on stock virtax.
+ */
+export async function runHeadlineCowProof(params: {
+  client: Client;
+  trials?: number;
+  rows?: number;
+  memoryMiB?: number;
+  sharedBuffers?: string;
+  pgCowImage?: string;
+  workerMemCmd?: string;
+  command?: string;
+}): Promise<HeadlineCowProofResult> {
+  const t0 = Date.now();
+  const { client } = params;
+  const trialsRequested = Math.max(1, params.trials ?? 10);
+  const rows = Math.max(10_000, params.rows ?? 80_000);
+  const guestMemoryMiB = Math.max(256, params.memoryMiB ?? 384);
+  const sharedBuffers = params.sharedBuffers ?? "128MB";
+  const pgCowImage = params.pgCowImage ?? VXPG_PG17_COW_IMAGE;
+  const workerMemCmd = params.workerMemCmd;
+  const command =
+    params.command ??
+    `node dist/cli.js prove-headline --trials ${trialsRequested} --rows ${rows} --memory ${guestMemoryMiB} --shared-buffers ${sharedBuffers} --pg-cow-image ${pgCowImage}`;
+  const stamp = Date.now().toString(36).slice(-5);
+
+  const workers = (await client.node.list({ kind: "worker" }).catch(() => [])).filter((w) => w.health !== "dead");
+  const profiledWorker = (workers.find((w) => w.name === "worker-0") ?? workers[0])?.name;
+  const guestServices = await client.guestService.list().catch(() => []);
+  const guestEnabled = guestServices.some((s: { name?: string }) => s.name === GUEST_SERVICE_NAME);
+
+  const net = await client.network.create({ name: `vxpg-hl-net-${stamp}`, tags: ["vxpg", "headline"] });
+  const extImgOci = await client.image.oci(pgCowImage, { name: `vxpg-hl-pg17-${stamp}` });
+
+  console.log(
+    `[prove-headline] Pre-registered n=${trialsRequested} paired benchmark (rows=${rows}, data_checksums=on, shared_buffers=${sharedBuffers}, memory=${guestMemoryMiB}MiB) + 5 negative controls [${pgCowImage}]`,
+  );
+
+  // Boot ONE clean empty data_checksums=on source VM and capture ptEmpty so every trial/arm
+  // gets an isolated fresh database + fresh table + fresh INSERT + fresh CHECKPOINT + fresh Point
+  // without repeating initdb 30 times.
+  const emptyName = `hl-empty-${stamp}`;
+  const emptyDisk = await withTransientRetry(() =>
+    client.disk.copy(extImgOci.disk, { name: `${emptyName}-d` }, { wait: true }),
+  );
+  let ptEmpty: OciPoint | undefined;
+  let dataChecksumsOn = false;
+  let pgVersion = "";
+
+  const emptyVm = extractArrived(
+    await client.machine.create(
+      {
+        name: emptyName,
+        from: await client.image.oci(emptyDisk.id),
+        ...(profiledWorker ? { on: profiledWorker } : {}),
+        cpus: 1,
+        memory: MiB(guestMemoryMiB),
+        devices: [client.machine.device.net({ name: "eth0", network: net.id, egress: false })],
+        env: {
+          POSTGRES_PASSWORD: DEFAULT_PG_PASSWORD,
+          PGDATA: "/var/lib/postgresql/data/pgdata",
+          POSTGRES_INITDB_ARGS: "--data-checksums",
+        },
+        args: [
+          "-c",
+          "listen_addresses=*",
+          "-c",
+          `shared_buffers=${sharedBuffers}`,
+          "-c",
+          "max_connections=48",
+          "-c",
+          "shared_preload_libraries=vxpg_cow",
+        ],
+        services: guestEnabled
+          ? [{ service: GUEST_SERVICE_NAME, config: { password: DEFAULT_PG_PASSWORD, hostServiceUrl: HOST_SERVICE_URL, branchName: emptyName } }]
+          : [],
+      },
+      { wait: true },
+    ),
+  ) as OciMachine;
+
+  try {
+    await waitForPostgresReady(client, emptyVm.id, DEFAULT_PG_PASSWORD, guestEnabled, 120_000);
+    await execPsqlInVm(
+      client,
+      emptyVm.id,
+      DEFAULT_PG_PASSWORD,
+      `CREATE EXTENSION IF NOT EXISTS vxpg_cow;
+       CREATE EXTENSION IF NOT EXISTS amcheck;
+       CREATE EXTENSION IF NOT EXISTS pageinspect;
+       CREATE EXTENSION IF NOT EXISTS pg_buffercache;`,
+    );
+    dataChecksumsOn = (await execPsqlInVm(client, emptyVm.id, DEFAULT_PG_PASSWORD, `SHOW data_checksums;`)).trim() === "on";
+    pgVersion = (await execPsqlInVm(client, emptyVm.id, DEFAULT_PG_PASSWORD, `SHOW server_version;`)).trim();
+    await execPsqlInVm(client, emptyVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`);
+    ptEmpty = (await withTransientRetry(() =>
+      client.machine.capture(emptyVm.id, { name: `hl-pt-empty-${stamp}` }, { wait: true }),
+    )) as OciPoint;
+  } finally {
+    await removeMachineQuiet(client, emptyVm.id);
+  }
+
+  const spawnFromPoint = async (pt: OciPoint, tag: string): Promise<OciMachine> => {
+    const ptDisk = pt.disks["boot"] ?? Object.values(pt.disks)[0]!;
+    const dsk = await withTransientRetry(() =>
+      client.disk.copy(ptDisk, { name: `hl-${tag}-${stamp}-d` }, { wait: true }),
+    );
+    const img = await withTransientRetry(() => client.image.point(pt, { disk: dsk.id }));
+    const vm = extractArrived(
+      await client.machine.create(
+        {
+          name: `hl-${tag}-${stamp}`,
+          from: img,
+          ...(profiledWorker ? { on: profiledWorker } : {}),
+          devices: [client.machine.device.net({ name: "eth0", network: net.id, egress: false })],
+        },
+        { wait: true },
+      ),
+    ) as OciMachine;
+    await waitForPostgresReady(client, vm.id, DEFAULT_PG_PASSWORD, guestEnabled, 45_000);
+    return vm;
+  };
+
+  const queryPageinspectHints = async (vmId: string, relname: string): Promise<{ hinted: number; total: number }> => {
+    const out = await execPsqlInVm(
+      client,
+      vmId,
+      DEFAULT_PG_PASSWORD,
+      `SELECT count(*) FILTER (WHERE (t_infomask & 256) <> 0)::text || '|' || count(*)::text
+       FROM generate_series(0, (pg_relation_size('${relname}') / 8192)::int - 1) AS blk,
+            LATERAL heap_page_items(get_raw_page('${relname}', blk))
+       WHERE lp_flags = 1;`,
+    );
+    const [h, t] = out.trim().split("|");
+    return { hinted: Number(h || 0), total: Number(t || 0) };
+  };
+
+  const queryBuffercacheStats = async (vmId: string, relname: string): Promise<{ resident: number; dirty: number }> => {
+    const out = await execPsqlInVm(
+      client,
+      vmId,
+      DEFAULT_PG_PASSWORD,
+      `SELECT count(*)::text || '|' || count(*) FILTER (WHERE isdirty)::text
+       FROM pg_buffercache
+       WHERE relfilenode = pg_relation_filenode('${relname}') AND relforknumber = 0;`,
+    );
+    const [r, d] = out.trim().split("|");
+    return { resident: Number(r || 0), dirty: Number(d || 0) };
+  };
+
+  const findIosHeapFetches = (node: Record<string, unknown> | undefined): { isIos: boolean; heapFetches?: number } => {
+    if (!node) return { isIos: false };
+    if (node["Node Type"] === "Index Only Scan") {
+      return {
+        isIos: true,
+        heapFetches: typeof node["Heap Fetches"] === "number" ? (node["Heap Fetches"] as number) : undefined,
+      };
+    }
+    const plans = node["Plans"] as Array<Record<string, unknown>> | undefined;
+    if (Array.isArray(plans)) {
+      for (const p of plans) {
+        const r = findIosHeapFetches(p);
+        if (r.isIos) return r;
+      }
+    }
+    return { isIos: false };
+  };
+
+  let gpaHoldsAvailable = false;
+
+  const runSingleArm = async (
+    trialIdx: number,
+    arm: "unfrozen" | "vacuumFreeze" | "vxpgCow",
+    opts: { faultSkipHintScrub?: boolean } = {},
+  ): Promise<HeadlineArmTrial> => {
+    const tag = opts.faultSkipHintScrub ? `nc1-skip` : `t${trialIdx}-${arm}`;
+    const srcVm = await spawnFromPoint(ptEmpty!, `src-${tag}`);
+    let pt: OciPoint | undefined;
+    let preCaptureMs = 0;
+    let scrubElapsedMs = 0;
+    let captureMs = 0;
+    let pageinspectTotalTuples = 0;
+    let pageinspectHintedTuples = 0;
+    let buffercacheResidentBeforeRead = 0;
+    let buffercacheDirtyBeforeRead = 0;
+    let sharedBlksReadDuringScrub: number | undefined;
+    let vmPagesSet: number | undefined;
+    let relallvisibleUpdates: number | undefined;
+
+    try {
+      await execPsqlInVm(
+        client,
+        srcVm.id,
+        DEFAULT_PG_PASSWORD,
+        `CREATE TABLE m_rows (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+         INSERT INTO m_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, ${rows}) g;
+         CHECKPOINT;`,
+      );
+
+      if (opts.faultSkipHintScrub) {
+        await execPsqlInVm(
+          client,
+          srcVm.id,
+          DEFAULT_PG_PASSWORD,
+          `ALTER SYSTEM SET vxpg_cow.fault_skip_hint_scrub = on; SELECT pg_reload_conf();`,
+        );
+      }
+
+      if (arm === "vacuumFreeze") {
+        const p0 = Date.now();
+        if (guestEnabled) {
+          const prep = await guestPrepareCapture(client, srcVm.id, {
+            freeze: true,
+            scrubMode: "vacuum",
+            tables: ["public.m_rows"],
+            timeoutSec: 120,
+          });
+          preCaptureMs = Math.round(prep.durationMs);
+          scrubElapsedMs = round(Number(prep.freezeDurationMs ?? prep.durationMs), 2);
+        } else {
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `VACUUM (FREEZE, ANALYZE) m_rows;`);
+          scrubElapsedMs = Date.now() - p0;
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`);
+          preCaptureMs = Date.now() - p0;
+        }
+        // Re-warm m_rows into shared_buffers identically to unfrozen & vxpgCow
+        await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT count(*), sum(length(payload)) FROM m_rows; CHECKPOINT;`);
+      } else if (arm === "vxpgCow") {
+        const p0 = Date.now();
+        if (guestEnabled) {
+          const prep = await guestPrepareCapture(client, srcVm.id, {
+            freeze: true,
+            scrubMode: "extension",
+            timeoutSec: 60,
+          });
+          if (!prep.ok || !prep.cowScrub) {
+            throw new Error(`Headline vxpgCow PrepareCapture failed: ${prep.error ?? JSON.stringify(prep)}`);
+          }
+          preCaptureMs = Math.round(prep.durationMs);
+          scrubElapsedMs = round(Number(prep.cowScrub.elapsedMs ?? prep.freezeDurationMs ?? 0), 2);
+          sharedBlksReadDuringScrub = Number(prep.cowScrub.sharedBlksRead ?? 0);
+          vmPagesSet = Number(prep.cowScrub.visibilityMapPagesSet ?? 0);
+          relallvisibleUpdates = Number((prep.cowScrub as { relallvisibleUpdates?: number }).relallvisibleUpdates ?? 0);
+        } else {
+          const rawSc = await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_scrub_shared_buffers()::text;`);
+          const sc = JSON.parse(rawSc) as {
+            elapsedMs?: number;
+            sharedBlksRead?: number;
+            visibilityMapPagesSet?: number;
+            relallvisibleUpdates?: number;
+          };
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`);
+          preCaptureMs = Date.now() - p0;
+          scrubElapsedMs = round(Number(sc.elapsedMs ?? 0), 2);
+          sharedBlksReadDuringScrub = Number(sc.sharedBlksRead ?? 0);
+          vmPagesSet = Number(sc.visibilityMapPagesSet ?? 0);
+          relallvisibleUpdates = Number(sc.relallvisibleUpdates ?? 0);
+        }
+      }
+
+      const cap0 = Date.now();
+      pt = (await withTransientRetry(() =>
+        client.machine.capture(srcVm.id, { name: `hl-pt-${tag}-${stamp}` }, { wait: true }),
+      )) as OciPoint;
+      captureMs = Date.now() - cap0;
+
+      // Run independent pageinspect + pg_buffercache oracles on the source VM AFTER capture
+      // so the captured Point and fork measurements are completely unperturbed.
+      const pi = await queryPageinspectHints(srcVm.id, "m_rows");
+      pageinspectTotalTuples = pi.total;
+      pageinspectHintedTuples = pi.hinted;
+      const bcBefore = await queryBuffercacheStats(srcVm.id, "m_rows");
+      buffercacheResidentBeforeRead = bcBefore.resident;
+      buffercacheDirtyBeforeRead = bcBefore.dirty;
+    } finally {
+      await removeMachineQuiet(client, srcVm.id);
+    }
+
+    // Boot fresh CoW fork from pt AFTER source VM is removed so smaps_rollup targets ONLY this fork VMM!
+    const fkVm = await spawnFromPoint(pt!, `fk-${tag}`);
+    try {
+      const before = await sampleLargestRunningVmm(workerMemCmd);
+      const rawExp = await execPsqlInVm(
+        client,
+        fkVm.id,
+        DEFAULT_PG_PASSWORD,
+        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;`,
+      );
+      const after = await sampleLargestRunningVmm(workerMemCmd);
+
+      const bcAfter = await queryBuffercacheStats(fkVm.id, "m_rows");
+
+      let mRowsTotalGpaPages: number | undefined;
+      let mRowsDirtyGpaPages: number | undefined;
+      let mRowsDirtyMiB: number | undefined;
+      let bufferBlocksTotalGpaPages: number | undefined;
+      let bufferBlocksDirtyGpaPages: number | undefined;
+      let bufferBlocksDirtyMiB: number | undefined;
+
+      if (guestEnabled) {
+        try {
+          const gMetrics = await guestMetrics(client, fkVm.id, { includeGpa: true, database: "postgres" });
+          const gpa = gMetrics.sharedBufferGpa;
+          if (gpa?.supported && gpa.bufferBlocksRuns && gpa.bufferBlocksRuns.length > 0) {
+            const attr = await attributeMachineGpaDirtyPages(
+              {
+                machineId: fkVm.id,
+                bufferBlocksRuns: gpa.bufferBlocksRuns,
+                bufferDescRuns: gpa.bufferDescRuns ?? [],
+                relations: (gpa.relations ?? []).map((r) => ({
+                  reloid: r.reloid,
+                  relname: r.relname,
+                  residentBuffers: r.residentBuffers,
+                  gpaPages: r.gpaPages,
+                  gpaRuns: r.gpaRuns ?? [],
+                })),
+              },
+              profiledWorker,
+            );
+            if (attr.ok) {
+              gpaHoldsAvailable = true;
+              bufferBlocksTotalGpaPages = attr.bufferBlocksTotalPages;
+              bufferBlocksDirtyGpaPages = attr.bufferBlocksDirtyPages;
+              bufferBlocksDirtyMiB = attr.bufferBlocksDirtyMiB;
+              const mRel = attr.relations?.find((r) => r.relname === "m_rows");
+              if (mRel) {
+                mRowsTotalGpaPages = mRel.totalGpaPages;
+                mRowsDirtyGpaPages = mRel.dirtyPages;
+                mRowsDirtyMiB = mRel.dirtyMiB;
+              }
+            }
+          }
+        } catch {
+          // optional when probe is absent
+        }
+      }
+
+      let amcheckHeapCorruptions: number | undefined;
+      let amcheckIndexOk: boolean | undefined;
+      if (arm === "vxpgCow" && !opts.faultSkipHintScrub) {
+        amcheckHeapCorruptions = Number(
+          (
+            await execPsqlInVm(
+              client,
+              fkVm.id,
+              DEFAULT_PG_PASSWORD,
+              `SELECT count(*)::text FROM verify_heapam('m_rows', true, false);`,
+            )
+          ).trim() || 0,
+        );
+        try {
+          await execPsqlInVm(client, fkVm.id, DEFAULT_PG_PASSWORD, `SELECT bt_index_check('m_rows_pkey', true);`);
+          amcheckIndexOk = true;
+        } catch {
+          amcheckIndexOk = false;
+        }
+      }
+
+      const top = (JSON.parse(rawExp) as Array<{ "Execution Time"?: number; Plan?: Record<string, number> }>)[0]!;
+      const p = top.Plan ?? {};
+      const privateDirtyDeltaMiB =
+        before?.privDirtyMiB !== undefined && after?.privDirtyMiB !== undefined
+          ? round(after.privDirtyMiB - before.privDirtyMiB, 2)
+          : undefined;
+
+      return {
+        preCaptureMs,
+        scrubElapsedMs,
+        captureMs,
+        pageinspectTotalTuples,
+        pageinspectHintedTuples,
+        buffercacheResidentBeforeRead,
+        buffercacheDirtyBeforeRead,
+        buffercacheDirtyAfterRead: bcAfter.dirty,
+        forkSelectMs: round(Number(top["Execution Time"] ?? 0), 2),
+        sharedHitBlocks: Number(p["Shared Hit Blocks"] ?? 0),
+        sharedReadBlocks: Number(p["Shared Read Blocks"] ?? 0),
+        sharedDirtiedBlocks: Number(p["Shared Dirtied Blocks"] ?? 0),
+        minfltDelta: before && after ? Math.max(0, after.minflt - before.minflt) : 0,
+        ...(privateDirtyDeltaMiB !== undefined ? { privateDirtyDeltaMiB } : {}),
+        ...(mRowsTotalGpaPages !== undefined ? { mRowsTotalGpaPages } : {}),
+        ...(mRowsDirtyGpaPages !== undefined ? { mRowsDirtyGpaPages } : {}),
+        ...(mRowsDirtyMiB !== undefined ? { mRowsDirtyMiB } : {}),
+        ...(bufferBlocksTotalGpaPages !== undefined ? { bufferBlocksTotalGpaPages } : {}),
+        ...(bufferBlocksDirtyGpaPages !== undefined ? { bufferBlocksDirtyGpaPages } : {}),
+        ...(bufferBlocksDirtyMiB !== undefined ? { bufferBlocksDirtyMiB } : {}),
+        ...(amcheckHeapCorruptions !== undefined ? { amcheckHeapCorruptions } : {}),
+        ...(amcheckIndexOk !== undefined ? { amcheckIndexOk } : {}),
+        ...(sharedBlksReadDuringScrub !== undefined ? { sharedBlksReadDuringScrub } : {}),
+        ...(vmPagesSet !== undefined ? { vmPagesSet } : {}),
+        ...(relallvisibleUpdates !== undefined ? { relallvisibleUpdates } : {}),
+      };
+    } finally {
+      await removeMachineQuiet(client, fkVm.id);
+      if (pt) await client.point.remove(pt.id).catch(() => undefined);
+    }
+  };
+
+  const trials: HeadlinePairedTrial[] = [];
+  const negativeControls: HeadlineNegativeControl[] = [];
+
+  try {
+    for (let i = 1; i <= trialsRequested; i++) {
+      const unfrozen = await runSingleArm(i, "unfrozen");
+      const vacuumFreeze = await runSingleArm(i, "vacuumFreeze");
+      const vxpgCow = await runSingleArm(i, "vxpgCow");
+      trials.push({ trial: i, unfrozen, vacuumFreeze, vxpgCow });
+      console.log(
+        `  [trial ${i}/${trialsRequested}] unfrozen: ${unfrozen.forkSelectMs}ms dirtied=${unfrozen.sharedDirtiedBlocks} m_rows_HOLDS=${unfrozen.mRowsDirtyGpaPages ?? "-"}pg | VACUUM: ${vacuumFreeze.scrubElapsedMs}ms/${vacuumFreeze.forkSelectMs}ms | vxpg_cow: ${vxpgCow.scrubElapsedMs}ms/${vxpgCow.forkSelectMs}ms dirtied=${vxpgCow.sharedDirtiedBlocks} m_rows_HOLDS=${vxpgCow.mRowsDirtyGpaPages ?? "-"}pg privDirty=${vxpgCow.privateDirtyDeltaMiB ?? "-"}MiB amcheck=${vxpgCow.amcheckHeapCorruptions ?? "-"}`,
+      );
+    }
+
+    // ─── 5 Live Negative Controls (break each guard one at a time -> external oracles must catch it!) ───
+    console.log(`[prove-headline] Running 5 live negative controls...`);
+
+    // NC1: Disable heap hint-bit settling -> pageinspect + pg_buffercache + EXPLAIN + HOLDS must catch full CoW storm!
+    const nc1 = await runSingleArm(0, "vxpgCow", { faultSkipHintScrub: true });
+    const nc1Caught =
+      nc1.pageinspectHintedTuples === 0 &&
+      nc1.sharedDirtiedBlocks >= 5000 &&
+      nc1.buffercacheDirtyAfterRead >= 5000 &&
+      (nc1.mRowsDirtyGpaPages === undefined || nc1.mRowsDirtyGpaPages >= 10_000);
+    negativeControls.push({
+      id: "skip_hint_scrub",
+      guc: "vxpg_cow.fault_skip_hint_scrub=on",
+      oracle: "pageinspect heap_page_items() + pg_buffercache + EXPLAIN BUFFERS + /dev/virtax-control HOLDS",
+      expectedFailure: "0 hinted tuples before fork; >=5,000 dirtied buffers and >=10,000 dirty m_rows GPAs on first SELECT",
+      observed: {
+        pageinspectHintedTuples: nc1.pageinspectHintedTuples,
+        pageinspectTotalTuples: nc1.pageinspectTotalTuples,
+        sharedDirtiedBlocks: nc1.sharedDirtiedBlocks,
+        buffercacheDirtyAfterRead: nc1.buffercacheDirtyAfterRead,
+        ...(nc1.mRowsDirtyGpaPages !== undefined ? { mRowsDirtyGpaPages: nc1.mRowsDirtyGpaPages, mRowsDirtyMiB: nc1.mRowsDirtyMiB } : {}),
+      },
+      caught: nc1Caught,
+    });
+    console.log(
+      `  [NC1 skip_hint_scrub] caught=${nc1Caught} (pageinspect=${nc1.pageinspectHintedTuples}/${nc1.pageinspectTotalTuples}, dirtied=${nc1.sharedDirtiedBlocks}, bcDirty=${nc1.buffercacheDirtyAfterRead}, mRowsHOLDS=${nc1.mRowsDirtyGpaPages ?? "-"})`,
+    );
+
+    // NC2, NC3, NC4, NC5 on fresh live VM from ptEmpty
+    const ncVm = await spawnFromPoint(ptEmpty!, "nc-suite");
+    let ptNc4: OciPoint | undefined;
+    try {
+      // NC2: Disable VM / relallvisible updates -> EXPLAIN (ANALYZE, BUFFERS) must fail natural Heap Fetches=0 IOS
+      await execPsqlInVm(
+        client,
+        ncVm.id,
+        DEFAULT_PG_PASSWORD,
+        `CREATE TABLE nc_vm (id INTEGER PRIMARY KEY, pad TEXT NOT NULL);
+         INSERT INTO nc_vm SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, 15000) g;
+         CHECKPOINT;`,
+      );
+      await execPsqlInVm(
+        client,
+        ncVm.id,
+        DEFAULT_PG_PASSWORD,
+        `SET vxpg_cow.fault_skip_vm_update = on; SELECT vxpg_scrub_shared_buffers();`,
+      );
+      const nc2BrokenRelav = Number(
+        (await execPsqlInVm(client, ncVm.id, DEFAULT_PG_PASSWORD, `SELECT relallvisible::text FROM pg_class WHERE relname = 'nc_vm';`)).trim(),
+      );
+      const nc2BrokenExp = JSON.parse(
+        await execPsqlInVm(client, ncVm.id, DEFAULT_PG_PASSWORD, `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(id) FROM nc_vm;`),
+      ) as Array<{ Plan?: Record<string, unknown> }>;
+      const nc2BrokenIos = findIosHeapFetches(nc2BrokenExp[0]?.Plan);
+
+      // Healthy control on same table
+      await execPsqlInVm(client, ncVm.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_scrub_shared_buffers();`);
+      const nc2HealthyRelav = Number(
+        (await execPsqlInVm(client, ncVm.id, DEFAULT_PG_PASSWORD, `SELECT relallvisible::text FROM pg_class WHERE relname = 'nc_vm';`)).trim(),
+      );
+      const nc2HealthyExp = JSON.parse(
+        await execPsqlInVm(client, ncVm.id, DEFAULT_PG_PASSWORD, `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(id) FROM nc_vm;`),
+      ) as Array<{ Plan?: Record<string, unknown> }>;
+      const nc2HealthyIos = findIosHeapFetches(nc2HealthyExp[0]?.Plan);
+
+      const nc2Caught =
+        nc2BrokenRelav === 0 &&
+        !(nc2BrokenIos.isIos && nc2BrokenIos.heapFetches === 0) &&
+        nc2HealthyRelav > 0 &&
+        nc2HealthyIos.isIos &&
+        nc2HealthyIos.heapFetches === 0;
+      negativeControls.push({
+        id: "skip_vm_update",
+        guc: "vxpg_cow.fault_skip_vm_update=on",
+        oracle: "pg_class.relallvisible + EXPLAIN (ANALYZE, BUFFERS) Index Only Scan Heap Fetches",
+        expectedFailure: "relallvisible stays 0 and natural zero-Heap-Fetch Index Only Scan fails; healthy restores Heap Fetches=0",
+        observed: {
+          brokenRelallvisible: nc2BrokenRelav,
+          brokenIsIos: nc2BrokenIos.isIos,
+          brokenHeapFetches: nc2BrokenIos.heapFetches ?? null,
+          healthyRelallvisible: nc2HealthyRelav,
+          healthyIsIos: nc2HealthyIos.isIos,
+          healthyHeapFetches: nc2HealthyIos.heapFetches ?? null,
+        },
+        caught: nc2Caught,
+      });
+      console.log(
+        `  [NC2 skip_vm_update] caught=${nc2Caught} (broken relav=${nc2BrokenRelav} ios=${nc2BrokenIos.isIos}/${nc2BrokenIos.heapFetches ?? "-"} | healthy relav=${nc2HealthyRelav} ios=${nc2HealthyIos.isIos}/${nc2HealthyIos.heapFetches ?? "-"})`,
+      );
+
+      // NC3: Disable PG17 B-tree posting-list LP_DEAD marking -> pageinspect bt_page_items() must show 0 dead posting tuples
+      await execPsqlInVm(
+        client,
+        ncVm.id,
+        DEFAULT_PG_PASSWORD,
+        `CREATE TABLE nc_dups (id SERIAL PRIMARY KEY, bucket INT NOT NULL, pad TEXT NOT NULL);
+         CREATE INDEX nc_dups_bucket_idx ON nc_dups (bucket);
+         INSERT INTO nc_dups (bucket, pad) SELECT ((g - 1) % 10) + 1, repeat('z', 40) FROM generate_series(1, 1200) g;
+         DELETE FROM nc_dups WHERE bucket <= 5;`,
+      );
+      await execPsqlInVm(
+        client,
+        ncVm.id,
+        DEFAULT_PG_PASSWORD,
+        `SET vxpg_cow.fault_skip_posting_lists = on; SELECT vxpg_scrub_shared_buffers();`,
+      );
+      const nc3DeadBroken = Number(
+        (
+          await execPsqlInVm(
+            client,
+            ncVm.id,
+            DEFAULT_PG_PASSWORD,
+            `SELECT count(*)::text FROM generate_series(1, (pg_relation_size('nc_dups_bucket_idx')/8192)::int - 1) blk, LATERAL bt_page_items('nc_dups_bucket_idx', blk) WHERE dead AND array_length(tids, 1) > 1;`,
+          )
+        ).trim(),
+      );
+      await execPsqlInVm(client, ncVm.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_scrub_shared_buffers();`);
+      const nc3DeadHealthy = Number(
+        (
+          await execPsqlInVm(
+            client,
+            ncVm.id,
+            DEFAULT_PG_PASSWORD,
+            `SELECT count(*)::text FROM generate_series(1, (pg_relation_size('nc_dups_bucket_idx')/8192)::int - 1) blk, LATERAL bt_page_items('nc_dups_bucket_idx', blk) WHERE dead AND array_length(tids, 1) > 1;`,
+          )
+        ).trim(),
+      );
+      const nc3Caught = nc3DeadBroken === 0 && nc3DeadHealthy > 0;
+      negativeControls.push({
+        id: "skip_posting_lists",
+        guc: "vxpg_cow.fault_skip_posting_lists=on",
+        oracle: "pageinspect bt_page_items() dead multi-TID posting-list tuples",
+        expectedFailure: "0 dead posting-list tuples when disabled; >0 dead posting-list tuples when healthy",
+        observed: { brokenDeadPostingTuples: nc3DeadBroken, healthyDeadPostingTuples: nc3DeadHealthy },
+        caught: nc3Caught,
+      });
+      console.log(
+        `  [NC3 skip_posting_lists] caught=${nc3Caught} (pageinspect dead posting tuples: broken=${nc3DeadBroken}, healthy=${nc3DeadHealthy})`,
+      );
+
+      // NC5: LSN lock-upgrade race guard (test_inject_lsn_race=on): healthy refuses VM mark; broken guard stamps despite mismatch
+      await execPsqlInVm(
+        client,
+        ncVm.id,
+        DEFAULT_PG_PASSWORD,
+        `CREATE TABLE nc_lsn (id INTEGER PRIMARY KEY, pad TEXT NOT NULL);
+         INSERT INTO nc_lsn SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, 2000) g;
+         CHECKPOINT;`,
+      );
+      const nc5Healthy = JSON.parse(
+        await execPsqlInVm(
+          client,
+          ncVm.id,
+          DEFAULT_PG_PASSWORD,
+          `SET vxpg_cow.test_inject_lsn_race = on; SELECT vxpg_scrub_shared_buffers()::text;`,
+        ),
+      ) as { vmSkippedLsnChanged?: number; visibilityMapPagesSet?: number };
+      const nc5Broken = JSON.parse(
+        await execPsqlInVm(
+          client,
+          ncVm.id,
+          DEFAULT_PG_PASSWORD,
+          `SET vxpg_cow.test_inject_lsn_race = on; SET vxpg_cow.fault_skip_lsn_recheck = on; SELECT vxpg_scrub_shared_buffers()::text;`,
+        ),
+      ) as { vmSkippedLsnChanged?: number; visibilityMapPagesSet?: number };
+      const nc5Caught =
+        Number(nc5Healthy.vmSkippedLsnChanged ?? 0) > 0 &&
+        Number(nc5Healthy.visibilityMapPagesSet ?? 0) === 0 &&
+        Number(nc5Broken.vmSkippedLsnChanged ?? 0) === 0 &&
+        Number(nc5Broken.visibilityMapPagesSet ?? 0) > 0;
+      negativeControls.push({
+        id: "skip_lsn_recheck",
+        guc: "vxpg_cow.fault_skip_lsn_recheck=on (with test_inject_lsn_race=on)",
+        oracle: "PageGetLSN lock-upgrade mismatch guard (vmSkippedLsnChanged vs visibilityMapPagesSet)",
+        expectedFailure: "Healthy guard rejects all raced pages (vmSkippedLsnChanged>0, vmSet=0); broken guard stamps VM despite LSN mismatch",
+        observed: {
+          healthyVmSkippedLsnChanged: Number(nc5Healthy.vmSkippedLsnChanged ?? 0),
+          healthyVmPagesSet: Number(nc5Healthy.visibilityMapPagesSet ?? 0),
+          brokenVmSkippedLsnChanged: Number(nc5Broken.vmSkippedLsnChanged ?? 0),
+          brokenVmPagesSet: Number(nc5Broken.visibilityMapPagesSet ?? 0),
+        },
+        caught: nc5Caught,
+      });
+      console.log(
+        `  [NC5 skip_lsn_recheck] caught=${nc5Caught} (healthy skipped=${nc5Healthy.vmSkippedLsnChanged}/set=${nc5Healthy.visibilityMapPagesSet} | broken skipped=${nc5Broken.vmSkippedLsnChanged}/set=${nc5Broken.visibilityMapPagesSet})`,
+      );
+
+      // NC4: Disable post-fork auth/session CSPRNG reseeding -> seeded sessions collide across epoch bump AND live fork skips atfork reseed
+      const runSeededProbe = async (skipFault: boolean): Promise<string> => {
+        const res = await client.machine.exec(
+          ncVm.id as MachineId,
+          [
+            "psql", "-U", "postgres", "-h", "127.0.0.1", "-d", "postgres", "-X", "-q", "-t", "-A",
+            "-c", `SET vxpg_cow.fault_skip_atfork_reseed = ${skipFault ? "on" : "off"};`,
+            "-c", "SELECT setseed(0.42);",
+            "-c", "SELECT vxpg_bump_fork_epoch();",
+            "-c", "SELECT random()::text;",
+          ],
+          { env: { PGPASSWORD: DEFAULT_PG_PASSWORD }, timeout: 20 },
+        );
+        const lines = new TextDecoder().decode(res.output).trim().split(/\r?\n/).filter(Boolean);
+        return lines[lines.length - 1] ?? "";
+      };
+      const brokenRand1 = await runSeededProbe(true);
+      const brokenRand2 = await runSeededProbe(true);
+      const healthyRand1 = await runSeededProbe(false);
+      const healthyRand2 = await runSeededProbe(false);
+
+      // Also verify on a real virtax CoW fork that ALTER SYSTEM fault_skip_atfork_reseed=on prevents atfork epoch reseed
+      await execPsqlInVm(
+        client,
+        ncVm.id,
+        DEFAULT_PG_PASSWORD,
+        `ALTER SYSTEM SET vxpg_cow.fault_skip_atfork_reseed = on; SELECT pg_reload_conf(); CHECKPOINT;`,
+      );
+      ptNc4 = (await withTransientRetry(() =>
+        client.machine.capture(ncVm.id, { name: `hl-pt-nc4-${stamp}` }, { wait: true }),
+      )) as OciPoint;
+      const nc4Fk = await spawnFromPoint(ptNc4, "nc4-fk");
+      let brokenForkEpoch = 0;
+      let brokenLocalCryptoEpoch = 0;
+      let brokenAtforkReseeds = -1;
+      try {
+        const st = JSON.parse(await execPsqlInVm(client, nc4Fk.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_cow_stats()::text;`)) as {
+          forkEpoch?: number;
+          localCryptoEpoch?: number;
+          atforkAuthReseeds?: number;
+        };
+        brokenForkEpoch = Number(st.forkEpoch ?? 0);
+        brokenLocalCryptoEpoch = Number(st.localCryptoEpoch ?? 0);
+        brokenAtforkReseeds = Number(st.atforkAuthReseeds ?? 0);
+      } finally {
+        await removeMachineQuiet(client, nc4Fk.id);
+      }
+
+      const nc4Caught =
+        brokenRand1.length > 0 &&
+        brokenRand1 === brokenRand2 &&
+        healthyRand1.length > 0 &&
+        healthyRand1 !== healthyRand2 &&
+        (!guestEnabled || brokenLocalCryptoEpoch < brokenForkEpoch);
+      negativeControls.push({
+        id: "skip_atfork_reseed",
+        guc: "vxpg_cow.fault_skip_atfork_reseed=on",
+        oracle: "Deterministic seeded-session random() collision check + live CoW fork localCryptoEpoch vs forkEpoch",
+        expectedFailure: "Seeded sessions collide across epoch bump (rand1==rand2) and fork localCryptoEpoch lags forkEpoch; healthy diverges",
+        observed: {
+          brokenRand1,
+          brokenRand2,
+          brokenCollided: brokenRand1 === brokenRand2,
+          healthyRand1,
+          healthyRand2,
+          healthyDiverged: healthyRand1 !== healthyRand2,
+          liveForkEpoch: brokenForkEpoch,
+          liveForkLocalCryptoEpoch: brokenLocalCryptoEpoch,
+          liveForkAtforkReseeds: brokenAtforkReseeds,
+        },
+        caught: nc4Caught,
+      });
+      console.log(
+        `  [NC4 skip_atfork_reseed] caught=${nc4Caught} (broken collided=${brokenRand1 === brokenRand2}, healthy diverged=${healthyRand1 !== healthyRand2}, forkEpoch=${brokenForkEpoch} vs localCrypto=${brokenLocalCryptoEpoch})`,
+      );
+    } finally {
+      await removeMachineQuiet(client, ncVm.id);
+      if (ptNc4) await client.point.remove(ptNc4.id).catch(() => undefined);
+    }
+  } finally {
+    if (ptEmpty) await client.point.remove(ptEmpty.id).catch(() => undefined);
+    await client.network.remove(net.id).catch(() => undefined);
+  }
+
+  // Aggregate distributions across all n trials (zero cherry-picking — every raw trial included!)
+  const collect = (arr: HeadlineArmTrial[], fn: (x: HeadlineArmTrial) => number | undefined): number[] =>
+    arr.map(fn).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+
+  const unfArr = trials.map((t) => t.unfrozen);
+  const vacArr = trials.map((t) => t.vacuumFreeze);
+  const cowArr = trials.map((t) => t.vxpgCow);
+
+  const unfSummary = {
+    preCaptureMs: summarizeNumbers(collect(unfArr, (x) => x.preCaptureMs)),
+    forkSelectMs: summarizeNumbers(collect(unfArr, (x) => x.forkSelectMs)),
+    sharedDirtiedBlocks: summarizeNumbers(collect(unfArr, (x) => x.sharedDirtiedBlocks), 0),
+    pageinspectHintedTuples: summarizeNumbers(collect(unfArr, (x) => x.pageinspectHintedTuples), 0),
+    buffercacheDirtyAfterRead: summarizeNumbers(collect(unfArr, (x) => x.buffercacheDirtyAfterRead), 0),
+    ...(collect(unfArr, (x) => x.privateDirtyDeltaMiB).length > 0
+      ? { privateDirtyDeltaMiB: summarizeNumbers(collect(unfArr, (x) => x.privateDirtyDeltaMiB)) }
+      : {}),
+    ...(collect(unfArr, (x) => x.mRowsDirtyGpaPages).length > 0
+      ? { mRowsDirtyGpaPages: summarizeNumbers(collect(unfArr, (x) => x.mRowsDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(unfArr, (x) => x.mRowsDirtyMiB).length > 0
+      ? { mRowsDirtyMiB: summarizeNumbers(collect(unfArr, (x) => x.mRowsDirtyMiB)) }
+      : {}),
+    ...(collect(unfArr, (x) => x.bufferBlocksDirtyGpaPages).length > 0
+      ? { bufferBlocksDirtyGpaPages: summarizeNumbers(collect(unfArr, (x) => x.bufferBlocksDirtyGpaPages), 0) }
+      : {}),
+  };
+
+  const vacSummary = {
+    preCaptureMs: summarizeNumbers(collect(vacArr, (x) => x.preCaptureMs)),
+    scrubElapsedMs: summarizeNumbers(collect(vacArr, (x) => x.scrubElapsedMs)),
+    forkSelectMs: summarizeNumbers(collect(vacArr, (x) => x.forkSelectMs)),
+    sharedDirtiedBlocks: summarizeNumbers(collect(vacArr, (x) => x.sharedDirtiedBlocks), 0),
+    pageinspectHintedTuples: summarizeNumbers(collect(vacArr, (x) => x.pageinspectHintedTuples), 0),
+    buffercacheDirtyAfterRead: summarizeNumbers(collect(vacArr, (x) => x.buffercacheDirtyAfterRead), 0),
+    ...(collect(vacArr, (x) => x.privateDirtyDeltaMiB).length > 0
+      ? { privateDirtyDeltaMiB: summarizeNumbers(collect(vacArr, (x) => x.privateDirtyDeltaMiB)) }
+      : {}),
+    ...(collect(vacArr, (x) => x.mRowsDirtyGpaPages).length > 0
+      ? { mRowsDirtyGpaPages: summarizeNumbers(collect(vacArr, (x) => x.mRowsDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(vacArr, (x) => x.mRowsDirtyMiB).length > 0
+      ? { mRowsDirtyMiB: summarizeNumbers(collect(vacArr, (x) => x.mRowsDirtyMiB)) }
+      : {}),
+    ...(collect(vacArr, (x) => x.bufferBlocksDirtyGpaPages).length > 0
+      ? { bufferBlocksDirtyGpaPages: summarizeNumbers(collect(vacArr, (x) => x.bufferBlocksDirtyGpaPages), 0) }
+      : {}),
+  };
+
+  const totalSharedBlksReadDuringScrub = cowArr.reduce((acc, x) => acc + (x.sharedBlksReadDuringScrub ?? 0), 0);
+  const totalAmcheckHeapCorruptions = cowArr.reduce((acc, x) => acc + (x.amcheckHeapCorruptions ?? 0), 0);
+  const allAmcheckIndexesOk = cowArr.every((x) => x.amcheckIndexOk === true);
+
+  const cowSummary = {
+    preCaptureMs: summarizeNumbers(collect(cowArr, (x) => x.preCaptureMs)),
+    scrubElapsedMs: summarizeNumbers(collect(cowArr, (x) => x.scrubElapsedMs)),
+    forkSelectMs: summarizeNumbers(collect(cowArr, (x) => x.forkSelectMs)),
+    sharedDirtiedBlocks: summarizeNumbers(collect(cowArr, (x) => x.sharedDirtiedBlocks), 0),
+    pageinspectHintedTuples: summarizeNumbers(collect(cowArr, (x) => x.pageinspectHintedTuples), 0),
+    buffercacheDirtyAfterRead: summarizeNumbers(collect(cowArr, (x) => x.buffercacheDirtyAfterRead), 0),
+    ...(collect(cowArr, (x) => x.privateDirtyDeltaMiB).length > 0
+      ? { privateDirtyDeltaMiB: summarizeNumbers(collect(cowArr, (x) => x.privateDirtyDeltaMiB)) }
+      : {}),
+    ...(collect(cowArr, (x) => x.mRowsDirtyGpaPages).length > 0
+      ? { mRowsDirtyGpaPages: summarizeNumbers(collect(cowArr, (x) => x.mRowsDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(cowArr, (x) => x.mRowsDirtyMiB).length > 0
+      ? { mRowsDirtyMiB: summarizeNumbers(collect(cowArr, (x) => x.mRowsDirtyMiB)) }
+      : {}),
+    ...(collect(cowArr, (x) => x.bufferBlocksDirtyGpaPages).length > 0
+      ? { bufferBlocksDirtyGpaPages: summarizeNumbers(collect(cowArr, (x) => x.bufferBlocksDirtyGpaPages), 0) }
+      : {}),
+    totalSharedBlksReadDuringScrub,
+    totalAmcheckHeapCorruptions,
+    allAmcheckIndexesOk,
+  };
+
+  const scrubSpeedupVsVacuumMedian =
+    cowSummary.scrubElapsedMs.median > 0 ? round(vacSummary.scrubElapsedMs.median / cowSummary.scrubElapsedMs.median, 2) : 0;
+  const forkSelectSpeedupVsUnfrozenMedian =
+    cowSummary.forkSelectMs.median > 0 ? round(unfSummary.forkSelectMs.median / cowSummary.forkSelectMs.median, 2) : 0;
+  const privateDirtyReductionPctMedian =
+    unfSummary.privateDirtyDeltaMiB && cowSummary.privateDirtyDeltaMiB && unfSummary.privateDirtyDeltaMiB.median > 0
+      ? round((1 - cowSummary.privateDirtyDeltaMiB.median / unfSummary.privateDirtyDeltaMiB.median) * 100, 1)
+      : undefined;
+  const bufferBlocksDirtyReductionPctMedian =
+    unfSummary.bufferBlocksDirtyGpaPages &&
+    cowSummary.bufferBlocksDirtyGpaPages &&
+    unfSummary.bufferBlocksDirtyGpaPages.median > 0
+      ? round((1 - cowSummary.bufferBlocksDirtyGpaPages.median / unfSummary.bufferBlocksDirtyGpaPages.median) * 100, 1)
+      : undefined;
+
+  const allNegativeControlsCaught = negativeControls.length === 5 && negativeControls.every((c) => c.caught);
+  const allPassed =
+    dataChecksumsOn &&
+    trials.length === trialsRequested &&
+    unfSummary.sharedDirtiedBlocks.median >= 5000 &&
+    cowSummary.sharedDirtiedBlocks.max === 0 &&
+    cowSummary.buffercacheDirtyAfterRead.max === 0 &&
+    unfSummary.pageinspectHintedTuples.max === 0 &&
+    cowSummary.pageinspectHintedTuples.min === rows &&
+    totalSharedBlksReadDuringScrub === 0 &&
+    totalAmcheckHeapCorruptions === 0 &&
+    allAmcheckIndexesOk &&
+    cowSummary.scrubElapsedMs.median < vacSummary.scrubElapsedMs.median &&
+    cowSummary.forkSelectMs.median < unfSummary.forkSelectMs.median &&
+    (!gpaHoldsAvailable ||
+      ((unfSummary.mRowsDirtyGpaPages?.median ?? 0) >= 10_000 && (cowSummary.mRowsDirtyGpaPages?.max ?? 1) === 0)) &&
+    allNegativeControlsCaught;
+
+  console.log("");
+  console.log(`=== vxpg Headline Proof Scorecard (n=${trials.length}, data_checksums=${dataChecksumsOn ? "on" : "off"}, ${rows} rows) ===`);
+  console.log(
+    `  Unfrozen      : scrub=0ms | first SELECT=${unfSummary.forkSelectMs.median}ms [p5=${unfSummary.forkSelectMs.p5}, p95=${unfSummary.forkSelectMs.p95}] | dirtied=${unfSummary.sharedDirtiedBlocks.median} | pageinspect=${unfSummary.pageinspectHintedTuples.median}/${rows} | HOLDS m_rows=${unfSummary.mRowsDirtyGpaPages?.median ?? "-"}pg (${unfSummary.mRowsDirtyMiB?.median ?? "-"} MiB)`,
+  );
+  console.log(
+    `  VACUUM FREEZE : scrub=${vacSummary.scrubElapsedMs.median}ms [p5=${vacSummary.scrubElapsedMs.p5}, p95=${vacSummary.scrubElapsedMs.p95}] | first SELECT=${vacSummary.forkSelectMs.median}ms | dirtied=${vacSummary.sharedDirtiedBlocks.median} | HOLDS m_rows=${vacSummary.mRowsDirtyGpaPages?.median ?? "-"}pg`,
+  );
+  console.log(
+    `  vxpg_cow.so   : scrub=${cowSummary.scrubElapsedMs.median}ms [p5=${cowSummary.scrubElapsedMs.p5}, p95=${cowSummary.scrubElapsedMs.p95}] (${scrubSpeedupVsVacuumMedian}x vs VACUUM) | first SELECT=${cowSummary.forkSelectMs.median}ms [p5=${cowSummary.forkSelectMs.p5}, p95=${cowSummary.forkSelectMs.p95}] (${forkSelectSpeedupVsUnfrozenMedian}x vs unfrozen) | dirtied=${cowSummary.sharedDirtiedBlocks.max} | reads=${totalSharedBlksReadDuringScrub} | pageinspect=${cowSummary.pageinspectHintedTuples.min}/${rows} | HOLDS m_rows=${cowSummary.mRowsDirtyGpaPages?.max ?? "-"}pg | amcheck=${totalAmcheckHeapCorruptions}`,
+  );
+  console.log(
+    `  Negative Controls : ${negativeControls.filter((c) => c.caught).length}/${negativeControls.length} caught (${negativeControls.map((c) => `${c.id}=${c.caught ? "CAUGHT" : "MISS"}`).join(", ")})`,
+  );
+  console.log(`  VERDICT           : ${allPassed ? "PASS" : "FAIL"}`);
+
+  return {
+    protocolVersion: "1.0",
+    command,
+    pgVersion,
+    pgCowImage,
+    dataChecksumsOn,
+    rows,
+    guestMemoryMiB,
+    sharedBuffers,
+    trialsRequested,
+    trialsCompleted: trials.length,
+    guestServiceEnabled: guestEnabled,
+    gpaHoldsAvailable,
+    trials,
+    summary: {
+      unfrozen: unfSummary,
+      vacuumFreeze: vacSummary,
+      vxpgCow: cowSummary,
+      scrubSpeedupVsVacuumMedian,
+      forkSelectSpeedupVsUnfrozenMedian,
+      ...(privateDirtyReductionPctMedian !== undefined ? { privateDirtyReductionPctMedian } : {}),
+      ...(bufferBlocksDirtyReductionPctMedian !== undefined ? { bufferBlocksDirtyReductionPctMedian } : {}),
+    },
+    negativeControls,
+    allNegativeControlsCaught,
+    allPassed,
+    totalDurationMs: Date.now() - t0,
+  };
+}

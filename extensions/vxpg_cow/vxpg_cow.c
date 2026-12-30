@@ -95,6 +95,7 @@
 #include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
+#include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/rel.h"
 #include "utils/relmapper.h"
@@ -135,6 +136,7 @@ typedef struct VxpgCowShmem
 	pg_atomic_uint64 last_shared_blks_read;
 	pg_atomic_uint64 last_tuples_hinted;
 	pg_atomic_uint64 last_vm_pages_set;
+	pg_atomic_uint64 last_vm_skipped_lsn_changed;
 	pg_atomic_uint64 last_relallvisible_updates;
 	pg_atomic_uint64 last_index_pages_scanned;
 	pg_atomic_uint64 last_index_tuples_hinted;
@@ -167,6 +169,14 @@ static VxpgCowShmem *vxpg_shmem = NULL;
 static volatile uint64 *vxpg_mmap_epoch = NULL;
 static uint64 local_fork_epoch = 0;
 static uint64 local_crypto_epoch = 0;
+
+/* Test-only fault-injection GUCs (all default false) for negative-control verification. */
+static bool vxpg_fault_skip_hint_scrub = false;
+static bool vxpg_fault_skip_vm_update = false;
+static bool vxpg_fault_skip_posting_lists = false;
+static bool vxpg_fault_skip_atfork_reseed = false;
+static bool vxpg_fault_skip_lsn_recheck = false;
+static bool vxpg_test_inject_lsn_race = false;
 
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
@@ -281,7 +291,12 @@ vxpg_reseed_crypto_only(uint64 *sql_bits_out)
 static void
 vxpg_atfork_child(void)
 {
-	uint64		cur_epoch = vxpg_read_current_fork_epoch();
+	uint64		cur_epoch;
+
+	if (vxpg_fault_skip_atfork_reseed)
+		return;
+
+	cur_epoch = vxpg_read_current_fork_epoch();
 
 	if (cur_epoch != local_crypto_epoch || cur_epoch > 0)
 	{
@@ -324,7 +339,12 @@ vxpg_reseed_current_backend(void)
 static void
 vxpg_maybe_reseed_backend(void)
 {
-	uint64		cur_epoch = vxpg_read_current_fork_epoch();
+	uint64		cur_epoch;
+
+	if (vxpg_fault_skip_atfork_reseed)
+		return;
+
+	cur_epoch = vxpg_read_current_fork_epoch();
 
 	if (cur_epoch == 0)
 		return;
@@ -378,9 +398,11 @@ vxpg_shmem_startup(void)
 		pg_atomic_init_u64(&vxpg_shmem->last_shared_blks_read, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_tuples_hinted, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_vm_pages_set, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_vm_skipped_lsn_changed, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_relallvisible_updates, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_index_pages_scanned, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_index_tuples_hinted, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_posting_lists_hinted, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_relations_visited, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_elapsed_us, 0);
 	}
@@ -390,21 +412,24 @@ vxpg_shmem_startup(void)
 static void
 vxpg_client_auth(Port *port, int status)
 {
-	uint64		cur_epoch = vxpg_read_current_fork_epoch();
+	if (!vxpg_fault_skip_atfork_reseed)
+	{
+		uint64		cur_epoch = vxpg_read_current_fork_epoch();
 
-	if (cur_epoch != local_crypto_epoch)
-	{
-		if (vxpg_reseed_crypto_only(NULL))
+		if (cur_epoch != local_crypto_epoch)
 		{
-			local_crypto_epoch = cur_epoch;
-			if (vxpg_shmem != NULL)
-				pg_atomic_add_fetch_u64(&vxpg_shmem->client_auth_reseeds, 1);
+			if (vxpg_reseed_crypto_only(NULL))
+			{
+				local_crypto_epoch = cur_epoch;
+				if (vxpg_shmem != NULL)
+					pg_atomic_add_fetch_u64(&vxpg_shmem->client_auth_reseeds, 1);
+			}
 		}
-	}
-	else if (cur_epoch > 0 && vxpg_shmem != NULL)
-	{
-		/* pthread_atfork already reseeded OpenSSL/pg_global_prng_state before SCRAM/TLS */
-		pg_atomic_add_fetch_u64(&vxpg_shmem->client_auth_reseeds, 1);
+		else if (cur_epoch > 0 && vxpg_shmem != NULL)
+		{
+			/* pthread_atfork already reseeded OpenSSL/pg_global_prng_state before SCRAM/TLS */
+			pg_atomic_add_fetch_u64(&vxpg_shmem->client_auth_reseeds, 1);
+		}
 	}
 
 	if (prev_client_auth_hook)
@@ -460,6 +485,56 @@ _PG_init(void)
 
 	vxpg_init_mmap_epoch();
 	(void) pthread_atfork(NULL, NULL, vxpg_atfork_child);
+
+	DefineCustomBoolVariable("vxpg_cow.fault_skip_hint_scrub",
+							 "Test-only negative control: skip heap hint-bit settling during scrub.",
+							 NULL,
+							 &vxpg_fault_skip_hint_scrub,
+							 false,
+							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("vxpg_cow.fault_skip_vm_update",
+							 "Test-only negative control: skip Visibility Map and relallvisible updates.",
+							 NULL,
+							 &vxpg_fault_skip_vm_update,
+							 false,
+							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("vxpg_cow.fault_skip_posting_lists",
+							 "Test-only negative control: skip PG17 B-tree posting-list LP_DEAD marking.",
+							 NULL,
+							 &vxpg_fault_skip_posting_lists,
+							 false,
+							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("vxpg_cow.fault_skip_atfork_reseed",
+							 "Test-only negative control: skip post-fork auth/backend CSPRNG reseeding.",
+							 NULL,
+							 &vxpg_fault_skip_atfork_reseed,
+							 false,
+							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("vxpg_cow.fault_skip_lsn_recheck",
+							 "Test-only negative control: bypass PageGetLSN re-check across lock upgrade.",
+							 NULL,
+							 &vxpg_fault_skip_lsn_recheck,
+							 false,
+							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("vxpg_cow.test_inject_lsn_race",
+							 "Test-only negative control: simulate a concurrent page LSN advance before exclusive VM lock.",
+							 NULL,
+							 &vxpg_test_inject_lsn_race,
+							 false,
+							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
+	MarkGUCPrefixReserved("vxpg_cow");
 
 	prev_shmem_request_hook = shmem_request_hook;
 	shmem_request_hook = vxpg_shmem_request;
@@ -749,6 +824,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	uint64		buffers_skipped_rewrite = 0;
 	uint64		tuples_hinted = 0;
 	uint64		vm_pages_set = 0;
+	uint64		vm_skipped_lsn_changed = 0;
 	uint64		relallvisible_updates = 0;
 	uint64		index_pages_scanned = 0;
 	uint64		index_tuples_hinted = 0;
@@ -969,6 +1045,8 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 			 * so never set VM bits on a hot standby still in recovery.
 			 */
 			bool		can_set_vm = (!is_shared &&
+									  !vxpg_fault_skip_hint_scrub &&
+									  !vxpg_fault_skip_vm_update &&
 									  !RecoveryInProgress() &&
 									  (rel->rd_rel->relkind == RELKIND_RELATION ||
 									   rel->rd_rel->relkind == RELKIND_MATVIEW));
@@ -1023,31 +1101,34 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					if (is_shared)
 						shared_catalog_buffers_scanned++;
 
-					for (OffsetNumber off = FirstOffsetNumber;
-						 off <= maxoff;
-						 off = OffsetNumberNext(off))
+					if (!vxpg_fault_skip_hint_scrub)
 					{
-						ItemId		lp = PageGetItemId(page, off);
-						HeapTupleData htup;
-						uint16		before_mask;
-						uint16		after_mask;
-
-						if (!ItemIdIsNormal(lp))
-							continue;
-
-						htup.t_data = (HeapTupleHeader) PageGetItem(page, lp);
-						htup.t_len = ItemIdGetLength(lp);
-						htup.t_tableOid = relid;
-						ItemPointerSet(&htup.t_self, blkno, off);
-
-						before_mask = htup.t_data->t_infomask;
-						(void) HeapTupleSatisfiesVisibility(&htup, snap, buf);
-						after_mask = htup.t_data->t_infomask;
-
-						if (after_mask != before_mask)
+						for (OffsetNumber off = FirstOffsetNumber;
+							 off <= maxoff;
+							 off = OffsetNumberNext(off))
 						{
-							tuples_hinted++;
-							page_hinted = true;
+							ItemId		lp = PageGetItemId(page, off);
+							HeapTupleData htup;
+							uint16		before_mask;
+							uint16		after_mask;
+
+							if (!ItemIdIsNormal(lp))
+								continue;
+
+							htup.t_data = (HeapTupleHeader) PageGetItem(page, lp);
+							htup.t_len = ItemIdGetLength(lp);
+							htup.t_tableOid = relid;
+							ItemPointerSet(&htup.t_self, blkno, off);
+
+							before_mask = htup.t_data->t_infomask;
+							(void) HeapTupleSatisfiesVisibility(&htup, snap, buf);
+							after_mask = htup.t_data->t_infomask;
+
+							if (after_mask != before_mask)
+							{
+								tuples_hinted++;
+								page_hinted = true;
+							}
 						}
 					}
 					if (page_hinted)
@@ -1089,25 +1170,33 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 
 						page = BufferGetPage(buf);
 						if (!PageIsNew(page) && PageGetSpecialSize(page) == 0 &&
-							!PageIsAllVisible(page) &&
-							PageGetLSN(page) == saved_lsn &&
-							vxpg_heap_page_all_visible(page, buf, relid, blkno, oldestXmin, &cutoff_xid))
+							!PageIsAllVisible(page))
 						{
-							/*
-							 * PostgreSQL 17 visibilitymap_set() contract (src/backend/access/heap/visibilitymap.c):
-							 * outside recovery, callers MUST pass recptr = InvalidXLogRecPtr; when
-							 * RelationNeedsWAL(rel) is true, visibilitymap_set() internally emits
-							 * log_heap_visible() (XLOG_HEAP2_VISIBLE) and updates heap PageSetLSN()
-							 * whenever XLogHintBitIsNeeded() (data_checksums=on / wal_log_hints=on).
-							 */
-							START_CRIT_SECTION();
-							PageSetAllVisible(page);
-							MarkBufferDirty(buf);
-							visibilitymap_set(rel, blkno, buf, InvalidXLogRecPtr,
-											  vmbuf, cutoff_xid, VISIBILITYMAP_ALL_VISIBLE);
-							END_CRIT_SECTION();
-							vm_pages_set++;
-							rel_vm_pages_set++;
+							XLogRecPtr	effective_saved_lsn = vxpg_test_inject_lsn_race ? (saved_lsn ^ 1) : saved_lsn;
+							bool		lsn_ok = vxpg_fault_skip_lsn_recheck || (PageGetLSN(page) == effective_saved_lsn);
+
+							if (!lsn_ok)
+							{
+								vm_skipped_lsn_changed++;
+							}
+							else if (vxpg_heap_page_all_visible(page, buf, relid, blkno, oldestXmin, &cutoff_xid))
+							{
+								/*
+								 * PostgreSQL 17 visibilitymap_set() contract (src/backend/access/heap/visibilitymap.c):
+								 * outside recovery, callers MUST pass recptr = InvalidXLogRecPtr; when
+								 * RelationNeedsWAL(rel) is true, visibilitymap_set() internally emits
+								 * log_heap_visible() (XLOG_HEAP2_VISIBLE) and updates heap PageSetLSN()
+								 * whenever XLogHintBitIsNeeded() (data_checksums=on / wal_log_hints=on).
+								 */
+								START_CRIT_SECTION();
+								PageSetAllVisible(page);
+								MarkBufferDirty(buf);
+								visibilitymap_set(rel, blkno, buf, InvalidXLogRecPtr,
+												  vmbuf, cutoff_xid, VISIBILITYMAP_ALL_VISIBLE);
+								END_CRIT_SECTION();
+								vm_pages_set++;
+								rel_vm_pages_set++;
+							}
 						}
 						LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 					}
@@ -1249,6 +1338,8 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 							itup = (IndexTuple) PageGetItem(ipage, iid);
 							if (BTreeTupleIsPosting(itup))
 							{
+								if (vxpg_fault_skip_posting_lists)
+									continue;
 								/*
 								 * PG17 deduplicated B-tree posting list: safe to set LP_DEAD
 								 * on the index ItemId ONLY when EVERY TID in the posting list
@@ -1322,6 +1413,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		pg_atomic_write_u64(&vxpg_shmem->last_shared_blks_read, shared_blks_read);
 		pg_atomic_write_u64(&vxpg_shmem->last_tuples_hinted, tuples_hinted);
 		pg_atomic_write_u64(&vxpg_shmem->last_vm_pages_set, vm_pages_set);
+		pg_atomic_write_u64(&vxpg_shmem->last_vm_skipped_lsn_changed, vm_skipped_lsn_changed);
 		pg_atomic_write_u64(&vxpg_shmem->last_relallvisible_updates, relallvisible_updates);
 		pg_atomic_write_u64(&vxpg_shmem->last_index_pages_scanned, index_pages_scanned);
 		pg_atomic_write_u64(&vxpg_shmem->last_index_tuples_hinted, index_tuples_hinted);
@@ -1342,6 +1434,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					 ",\"sharedBlksRead\":" UINT64_FORMAT
 					 ",\"tuplesHinted\":" UINT64_FORMAT
 					 ",\"visibilityMapPagesSet\":" UINT64_FORMAT
+					 ",\"vmSkippedLsnChanged\":" UINT64_FORMAT
 					 ",\"relallvisibleUpdates\":" UINT64_FORMAT
 					 ",\"indexPagesScanned\":" UINT64_FORMAT
 					 ",\"indexTuplesHinted\":" UINT64_FORMAT
@@ -1359,6 +1452,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					 shared_blks_read,
 					 tuples_hinted,
 					 vm_pages_set,
+					 vm_skipped_lsn_changed,
 					 relallvisible_updates,
 					 index_pages_scanned,
 					 index_tuples_hinted,
@@ -1388,7 +1482,7 @@ vxpg_bump_fork_epoch(PG_FUNCTION_ARGS)
 		pg_atomic_write_u64(&vxpg_shmem->fork_epoch, next_epoch);
 		if (vxpg_mmap_epoch != NULL)
 			__atomic_store_n(vxpg_mmap_epoch, next_epoch, __ATOMIC_RELEASE);
-		if (vxpg_reseed_current_backend())
+		if (!vxpg_fault_skip_atfork_reseed && vxpg_reseed_current_backend())
 		{
 			local_fork_epoch = next_epoch;
 			local_crypto_epoch = next_epoch;
@@ -1399,7 +1493,8 @@ vxpg_bump_fork_epoch(PG_FUNCTION_ARGS)
 	{
 		if (vxpg_mmap_epoch != NULL)
 			next_epoch = __atomic_add_fetch(vxpg_mmap_epoch, 1, __ATOMIC_ACQ_REL);
-		(void) vxpg_reseed_current_backend();
+		if (!vxpg_fault_skip_atfork_reseed)
+			(void) vxpg_reseed_current_backend();
 	}
 
 	PG_RETURN_INT64((int64) next_epoch);
@@ -1792,6 +1887,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 	uint64		blks_read = 0;
 	uint64		hinted = 0;
 	uint64		vm_set = 0;
+	uint64		vm_skipped_lsn = 0;
 	uint64		relallvisible_updates = 0;
 	uint64		idx_scanned = 0;
 	uint64		idx_hinted = 0;
@@ -1815,6 +1911,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 		blks_read = pg_atomic_read_u64(&vxpg_shmem->last_shared_blks_read);
 		hinted = pg_atomic_read_u64(&vxpg_shmem->last_tuples_hinted);
 		vm_set = pg_atomic_read_u64(&vxpg_shmem->last_vm_pages_set);
+		vm_skipped_lsn = pg_atomic_read_u64(&vxpg_shmem->last_vm_skipped_lsn_changed);
 		relallvisible_updates = pg_atomic_read_u64(&vxpg_shmem->last_relallvisible_updates);
 		idx_scanned = pg_atomic_read_u64(&vxpg_shmem->last_index_pages_scanned);
 		idx_hinted = pg_atomic_read_u64(&vxpg_shmem->last_index_tuples_hinted);
@@ -1844,6 +1941,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 ",\"lastSharedBlksRead\":" UINT64_FORMAT
 					 ",\"lastTuplesHinted\":" UINT64_FORMAT
 					 ",\"lastVisibilityMapPagesSet\":" UINT64_FORMAT
+					 ",\"lastVmSkippedLsnChanged\":" UINT64_FORMAT
 					 ",\"lastRelallvisibleUpdates\":" UINT64_FORMAT
 					 ",\"lastIndexPagesScanned\":" UINT64_FORMAT
 					 ",\"lastIndexTuplesHinted\":" UINT64_FORMAT
@@ -1869,6 +1967,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 blks_read,
 					 hinted,
 					 vm_set,
+					 vm_skipped_lsn,
 					 relallvisible_updates,
 					 idx_scanned,
 					 idx_hinted,

@@ -7,6 +7,15 @@ on:
         description: "GHCR image tag for guest/host/pg17 (defaults to latest)"
         required: false
         default: "latest"
+      run_headline_n10:
+        description: "Run pre-registered n=10 headline proof (Unfrozen vs VACUUM FREEZE vs vxpg_cow.so + 6 external oracles + 5 negative controls)"
+        required: false
+        type: boolean
+        default: true
+      headline_trials:
+        description: "Paired trials for headline proof"
+        required: false
+        default: "10"
       run_l1_proof:
         description: "Run single-node L1 KVM full proof (Exp A-K + M v2)"
         required: false
@@ -48,6 +57,135 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  live-headline-n10:
+    name: "Live Headline Proof (n=10 + 6 External Oracles + 5 Negative Controls)"
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_headline_n10 == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: |
+            services/ebpf/go.sum
+
+      - name: Build vxpg control plane and eBPF + /dev/virtax-control probe
+        run: |
+          npm ci
+          npm run build
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
+          make -C services/ebpf all
+
+      - name: Bootstrap stock virtax cluster on live KVM runner
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
+        run: |
+          chmod +x scripts/ci-bootstrap-virtax.sh
+          ./scripts/ci-bootstrap-virtax.sh "$IMAGE_TAG" "$HOME/virtax-ci"
+
+      - name: Start /dev/virtax-control + eBPF probe
+        run: |
+          set -a
+          source "$HOME/virtax-ci/env.sh"
+          set +a
+          sudo ./services/ebpf/vxpg-tap-probe \
+            --bpf-obj "$PWD/services/ebpf/vxpg_tap.bpf.o" \
+            --listen 127.0.0.1:9464 \
+            --pin /sys/fs/bpf/vxpg_tap_stats \
+            --stats-file /run/vxpg-tap-stats.json \
+            --virtax-control-file /run/vxpg-virtax-control.json \
+            --admin-token "$VXPG_TAP_ADMIN_TOKEN" \
+            >/tmp/vxpg-tap-probe.log 2>&1 &
+          sleep 1
+          curl -fsS http://127.0.0.1:9464/health
+          echo ""
+
+      - name: Run pre-registered n=10 headline proof + 5 live negative controls
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
+          HEADLINE_TRIALS: ${{ inputs.headline_trials || '10' }}
+        run: |
+          set -euo pipefail
+          set -a
+          source "$HOME/virtax-ci/env.sh"
+          set +a
+          export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
+          export VXPG_TAP_PROBE_URL="http://127.0.0.1:9464"
+          export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 L1 KVM ($(uname -r), $(nproc) vCPU, $(free -g | awk '/Mem:/{print $2}') GiB RAM)"
+          REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+
+          node dist/cli.js prove-headline \
+            --trials "$HEADLINE_TRIALS" \
+            --rows 80000 \
+            --memory 384 \
+            --shared-buffers 128MB \
+            --pg-cow-image "ghcr.io/${REPO_LC}/pg17:${IMAGE_TAG}" \
+            --worker-mem-cmd "cat /proc/meminfo" \
+            --out /tmp/ci-headline-n10.json | tee /tmp/ci-headline-n10.log
+
+          jq -e --argjson n "$HEADLINE_TRIALS" '
+            .headlineCowProof |
+            .allPassed == true and
+            .dataChecksumsOn == true and
+            .trialsCompleted == $n and
+            (.trials | length) == $n and
+            .gpaHoldsAvailable == true and
+            .summary.unfrozen.mRowsDirtyGpaPages.median >= 10000 and
+            .summary.vxpgCow.mRowsDirtyGpaPages.max == 0 and
+            .summary.vxpgCow.sharedDirtiedBlocks.max == 0 and
+            .summary.vxpgCow.buffercacheDirtyAfterRead.max == 0 and
+            .summary.vxpgCow.totalSharedBlksReadDuringScrub == 0 and
+            .summary.vxpgCow.totalAmcheckHeapCorruptions == 0 and
+            .summary.vxpgCow.allAmcheckIndexesOk == true and
+            .allNegativeControlsCaught == true and
+            (.negativeControls | length) == 5 and
+            (.negativeControls | all(.caught == true))
+          ' /tmp/ci-headline-n10.json >/dev/null
+
+          node -e '
+            const fs = require("fs");
+            const d = JSON.parse(fs.readFileSync("/tmp/ci-headline-n10.json", "utf8"));
+            const h = d.headlineCowProof;
+            const s = h.summary;
+            const fmt = (st, u = "") => `${st.median}${u} (p5 ${st.p5} / p95 ${st.p95})`;
+            const lines = [
+              `## Live Headline Proof (n=${h.trialsCompleted}, stock virtax ${d.clusterBuild}, data_checksums=on, ${h.rows.toLocaleString()} rows)`,
+              "",
+              "| Mode | Pre-Capture Scrub (med, p5/p95) | Fork 1st SELECT (med, p5/p95) | `pageinspect` Hinted Before Fork | `EXPLAIN` / `pg_buffercache` Dirtied | Host `HOLDS` `m_rows` Dirty GPAs | VMM `Private_Dirty` Delta | `pg_amcheck` |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|",
+              `| Unfrozen baseline | 0 ms | ${fmt(s.unfrozen.forkSelectMs, " ms")} | ${s.unfrozen.pageinspectHintedTuples.median} / ${h.rows} | ${s.unfrozen.sharedDirtiedBlocks.median} / ${s.unfrozen.buffercacheDirtyAfterRead.median} | ${s.unfrozen.mRowsDirtyGpaPages ? fmt(s.unfrozen.mRowsDirtyGpaPages, " pg") : "-"} (${s.unfrozen.mRowsDirtyMiB?.median ?? "-"} MiB) | ${s.unfrozen.privateDirtyDeltaMiB ? fmt(s.unfrozen.privateDirtyDeltaMiB, " MiB") : "-"} | - |`,
+              `| \`VACUUM (FREEZE, ANALYZE)\` | ${fmt(s.vacuumFreeze.scrubElapsedMs, " ms")} | ${fmt(s.vacuumFreeze.forkSelectMs, " ms")} | ${s.vacuumFreeze.pageinspectHintedTuples.median} / ${h.rows} | ${s.vacuumFreeze.sharedDirtiedBlocks.median} / ${s.vacuumFreeze.buffercacheDirtyAfterRead.median} | ${s.vacuumFreeze.mRowsDirtyGpaPages ? fmt(s.vacuumFreeze.mRowsDirtyGpaPages, " pg") : "-"} | ${s.vacuumFreeze.privateDirtyDeltaMiB ? fmt(s.vacuumFreeze.privateDirtyDeltaMiB, " MiB") : "-"} | - |`,
+              `| **\`vxpg_cow.so\`** | **${fmt(s.vxpgCow.scrubElapsedMs, " ms")}** (${s.scrubSpeedupVsVacuumMedian}x vs VACUUM) | **${fmt(s.vxpgCow.forkSelectMs, " ms")}** (${s.forkSelectSpeedupVsUnfrozenMedian}x vs unfrozen) | **${s.vxpgCow.pageinspectHintedTuples.min} / ${h.rows}** (0 disk reads) | **${s.vxpgCow.sharedDirtiedBlocks.max} / ${s.vxpgCow.buffercacheDirtyAfterRead.max}** | **${s.vxpgCow.mRowsDirtyGpaPages ? s.vxpgCow.mRowsDirtyGpaPages.max + " pg (0.00 MiB)" : "-"}** | **${s.vxpgCow.privateDirtyDeltaMiB ? fmt(s.vxpgCow.privateDirtyDeltaMiB, " MiB") : "-"}** | **${s.vxpgCow.totalAmcheckHeapCorruptions} errors** |`,
+              "",
+              `### Negative Controls (${h.negativeControls.filter((c) => c.caught).length}/${h.negativeControls.length} Caught)`,
+              "",
+              "| Control | Fault GUC | Independent Oracle | Caught |",
+              "|---|---|---|---|",
+              ...h.negativeControls.map((c) => `| \`${c.id}\` | \`${c.guc}\` | ${c.oracle} | **${c.caught ? "CAUGHT" : "MISS"}** |`),
+            ];
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+          '
+
+      - name: Upload headline n=10 proof artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-virtax-headline-n10-${{ github.run_id }}
+          path: |
+            /tmp/ci-headline-n10.json
+            /tmp/ci-headline-n10.log
+          if-no-files-found: ignore
+
   live-kvm-proof:
     name: Live virtax L1 KVM Proof (Exp A-K, M v5, Burst O, Merge P, COPY Rescue Q, DR R)
     if: (github.event_name == 'workflow_dispatch' && inputs.run_l1_proof == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')

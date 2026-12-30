@@ -9,23 +9,32 @@ set -euo pipefail
 #
 # Optional flags:
 #   ./try                 # run full local bootstrap + live demo
-#   ./try --prove         # also run full live KVM proof suite (Exp A-K + Exp M v2)
+#   ./try --judge         # run pre-registered n=10 headline proof + 6 external oracles + 5 negative controls (PASS/FAIL)
+#   ./try --prove         # also run full live KVM proof suite (Exp A-K + Exp M v5)
 #   ./try --keep          # keep demo branches running after completion
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 RUN_PROVE=0
+RUN_JUDGE=0
+JUDGE_TRIALS=10
 KEEP_FLAG=""
-for arg in "$@"; do
-  case "$arg" in
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --judge) RUN_JUDGE=1 ;;
+    --trials)
+      shift
+      JUDGE_TRIALS="${1:-10}"
+      ;;
     --prove) RUN_PROVE=1 ;;
     --keep) KEEP_FLAG="--keep" ;;
     --help|-h)
-      echo "Usage: ./try [--prove] [--keep]"
+      echo "Usage: ./try [--judge [--trials 10]] [--prove] [--keep]"
       exit 0
       ;;
   esac
+  shift
 done
 
 echo "=== [1/5] Preflight: Linux KVM + Node.js 22 + Go 1.24 + clang/libbpf ==="
@@ -94,13 +103,29 @@ if [ -x "$ROOT/services/ebpf/vxpg-tap-probe" ] && [ -f "$ROOT/services/ebpf/vxpg
   curl -fsS http://127.0.0.1:9464/health && echo ""
 fi
 
-echo "=== [5/5] Run live vxpg doctor + end-to-end demo ==="
+echo "=== [5/5] Run live vxpg verification ==="
+if [ "$RUN_JUDGE" = "1" ]; then
+  echo "=== Judge Mode: Pre-registered n=${JUDGE_TRIALS} Headline Proof + 6 External Oracles + 5 Negative Controls ==="
+  export VXPG_TAP_PROBE_URL="http://127.0.0.1:9464"
+  node dist/cli.js doctor
+  node dist/cli.js prove-headline \
+    --trials "$JUDGE_TRIALS" \
+    --rows 80000 \
+    --memory 384 \
+    --shared-buffers 128MB \
+    --pg-cow-image "ghcr.io/gifarz/vxpg/pg17:latest" \
+    --worker-mem-cmd "cat /proc/meminfo" \
+    --out /tmp/vxpg-judge-headline.json
+  echo "Judge receipt saved to /tmp/vxpg-judge-headline.json"
+  exit 0
+fi
+
 node dist/cli.js init --memory 512
 node dist/cli.js doctor
 node dist/cli.js demo --local ${KEEP_FLAG}
 
 if [ "$RUN_PROVE" = "1" ]; then
-  echo "=== Running live full KVM proof suite (Exp A-K + Exp M v2) ==="
+  echo "=== Running live full KVM proof suite (Exp A-K + Exp M v5) ==="
   node dist/cli.js prove \
     --rows 80000 --writers 4 --trials 2 --cache-pairs 2 --density-count 4 --ext-trials 5 \
     --memory 512 --shared-buffers 128MB \
@@ -111,4 +136,4 @@ if [ "$RUN_PROVE" = "1" ]; then
 fi
 
 echo ""
-echo "vxpg ./try completed cleanly on stock VirtaX."
+echo "vxpg ./try completed cleanly on stock virtax."

@@ -106,6 +106,7 @@ Usage:
   vxpg prove-merge [--out docs/proof-live-merge.json]
   vxpg prove-copy-rescue [--rows 40000] [--out docs/proof-copy-rescue.json]
   vxpg prove-archive-dr [--probe-url http://127.0.0.1:9464] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--out docs/proof-archive-dr.json]
+  vxpg prove-headline [--trials 10] [--rows 80000] [--memory 384] [--shared-buffers 128MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--worker-mem-cmd "..."] [--out docs/proof-headline.json]
   vxpg demo [--keep] [--local]
 `);
 }
@@ -716,6 +717,48 @@ async function main(): Promise<void> {
         };
         writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", "utf8");
         console.log(`Saved live fork-fenced S3 archival & DR proof JSON (Exp R) to ${out}`);
+        if (!res.allPassed) process.exitCode = 1;
+        break;
+      }
+
+      case "prove-headline": {
+        const out = typeof flags.out === "string" ? flags.out : "docs/proof-headline.json";
+        const compiled = new URL("../dist-bench/bench/prove-v7.js", import.meta.url).href;
+        const mod = (await import(compiled).catch(() => import(new URL("../bench/prove-v7.ts", import.meta.url).href))) as {
+          runHeadlineCowProof: (args: {
+            client: typeof client;
+            trials?: number;
+            rows?: number;
+            memoryMiB?: number;
+            sharedBuffers?: string;
+            pgCowImage?: string;
+            workerMemCmd?: string;
+            command?: string;
+          }) => Promise<{ allPassed: boolean }>;
+        };
+        const ver = await client.cluster.version();
+        const provenance = await collectProvenance(client);
+        const res = await mod.runHeadlineCowProof({
+          client,
+          trials: flags.trials ? Number(flags.trials) : 10,
+          rows: flags.rows ? Number(flags.rows) : 80_000,
+          memoryMiB: flags.memory ? Number(flags.memory) : 384,
+          sharedBuffers: typeof flags["shared-buffers"] === "string" ? flags["shared-buffers"] : "128MB",
+          pgCowImage: typeof flags["pg-cow-image"] === "string" ? flags["pg-cow-image"] : undefined,
+          workerMemCmd: typeof flags["worker-mem-cmd"] === "string" ? flags["worker-mem-cmd"] : undefined,
+          command: `node dist/cli.js ${process.argv.slice(2).join(" ")}`,
+        });
+        const payload = {
+          timestamp: new Date().toISOString(),
+          commit: provenance.commit,
+          serviceImagesTag: provenance.serviceImagesTag,
+          environment: provenance.environment,
+          clusterBuild: ver.build,
+          clusterRules: ver.rules,
+          headlineCowProof: res,
+        };
+        writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", "utf8");
+        console.log(`Saved pre-registered n=${flags.trials ?? 10} headline proof JSON to ${out}`);
         if (!res.allPassed) process.exitCode = 1;
         break;
       }

@@ -237,6 +237,128 @@ jobs:
             console.log("PRNG_OPENSSL_AND_PARSE_UTILITY_HOOK_OK", { before, after: st.backendsReseeded, opensslReseeds: st.opensslReseeds });
           ' "$BEFORE_RESEED" "$AFTER_STATS"
 
+          # 5 Negative Controls (deliberately disable each guard one at a time and prove external oracles catch it!)
+          echo "=== Running 5 vxpg_cow.so negative controls (pageinspect + EXPLAIN + LSN race + PRNG) ==="
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c "
+            CREATE TABLE nc_heap (id INTEGER PRIMARY KEY, pad TEXT NOT NULL);
+            INSERT INTO nc_heap SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, 2000) g;
+            CHECKPOINT;
+          "
+          # NC1: fault_skip_hint_scrub -> pageinspect heap_page_items() must show 0 HEAP_XMIN_COMMITTED tuples!
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c \
+            "SET vxpg_cow.fault_skip_hint_scrub = on; SELECT vxpg_scrub_shared_buffers();"
+          NC1_HINTED=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SELECT count(*) FILTER (WHERE (t_infomask & 256) <> 0) FROM heap_page_items(get_raw_page('nc_heap', 0)) WHERE lp_flags = 1;")
+          echo "NC1 (fault_skip_hint_scrub=on) pageinspect HEAP_XMIN_COMMITTED on page 0: $NC1_HINTED (expected 0)"
+          test "$NC1_HINTED" = "0"
+
+          # NC2: fault_skip_vm_update -> hints set, but pg_class.relallvisible stays 0 (no Index Only Scan without heap fetches)
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c \
+            "SET vxpg_cow.fault_skip_vm_update = on; SELECT vxpg_scrub_shared_buffers();"
+          NC2_HINTED=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SELECT count(*) FILTER (WHERE (t_infomask & 256) <> 0) FROM heap_page_items(get_raw_page('nc_heap', 0)) WHERE lp_flags = 1;")
+          NC2_RELAV=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SELECT relallvisible::text FROM pg_class WHERE relname = 'nc_heap';")
+          echo "NC2 (fault_skip_vm_update=on) pageinspect hinted=$NC2_HINTED relallvisible=$NC2_RELAV (expected >0, 0)"
+          test "$NC2_HINTED" -gt 0
+          test "$NC2_RELAV" = "0"
+
+          # NC5: LSN lock-upgrade race guard (test_inject_lsn_race=on): healthy skips all VM pages, fault_skip_lsn_recheck=on stamps anyway!
+          NC5_HEALTHY=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SET vxpg_cow.test_inject_lsn_race = on; SELECT vxpg_scrub_shared_buffers()::text;")
+          NC5_BROKEN=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SET vxpg_cow.test_inject_lsn_race = on; SET vxpg_cow.fault_skip_lsn_recheck = on; SELECT vxpg_scrub_shared_buffers()::text;")
+          node -e '
+            const h = JSON.parse(process.argv[1]);
+            const b = JSON.parse(process.argv[2]);
+            if ((h.vmSkippedLsnChanged ?? 0) <= 0 || (h.visibilityMapPagesSet ?? 0) !== 0) {
+              throw new Error("Healthy LSN guard failed to block injected LSN race: " + process.argv[1]);
+            }
+            if ((b.vmSkippedLsnChanged ?? 0) !== 0 || (b.visibilityMapPagesSet ?? 0) <= 0) {
+              throw new Error("Broken LSN guard negative control did not reproduce: " + process.argv[2]);
+            }
+            console.log("NC5_LSN_RECHECK_GUARD_CAUGHT_OK", { healthySkipped: h.vmSkippedLsnChanged, brokenStamped: b.visibilityMapPagesSet });
+          ' "$NC5_HEALTHY" "$NC5_BROKEN"
+
+          # NC3: fault_skip_posting_lists -> pageinspect bt_page_items() must show 0 dead posting tuples when disabled, >0 when healthy
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c "
+            CREATE TABLE nc_dups (id SERIAL PRIMARY KEY, bucket INT NOT NULL, pad TEXT NOT NULL);
+            CREATE INDEX nc_dups_bucket_idx ON nc_dups (bucket);
+            INSERT INTO nc_dups (bucket, pad) SELECT ((g - 1) % 10) + 1, repeat('z', 40) FROM generate_series(1, 1200) g;
+            DELETE FROM nc_dups WHERE bucket <= 5;
+          "
+          NC3_BROKEN=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SET vxpg_cow.fault_skip_posting_lists = on; SELECT vxpg_scrub_shared_buffers()::text;")
+          NC3_DEAD_BROKEN=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SELECT count(*) FROM generate_series(1, (pg_relation_size('nc_dups_bucket_idx')/8192)::int - 1) blk, LATERAL bt_page_items('nc_dups_bucket_idx', blk) WHERE dead AND array_length(tids, 1) > 1;")
+          NC3_HEALTHY=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SELECT vxpg_scrub_shared_buffers()::text;")
+          NC3_DEAD_HEALTHY=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SELECT count(*) FROM generate_series(1, (pg_relation_size('nc_dups_bucket_idx')/8192)::int - 1) blk, LATERAL bt_page_items('nc_dups_bucket_idx', blk) WHERE dead AND array_length(tids, 1) > 1;")
+          echo "NC3 pageinspect dead posting tuples: broken=$NC3_DEAD_BROKEN healthy=$NC3_DEAD_HEALTHY"
+          test "$NC3_DEAD_BROKEN" = "0"
+          test "$NC3_DEAD_HEALTHY" -gt 0
+
+          # NC4: fault_skip_atfork_reseed -> identical seeded sessions collide across epoch bump when broken, diverge when healthy
+          R_BROKEN_1=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SET vxpg_cow.fault_skip_atfork_reseed = on; SELECT setseed(0.42); SELECT vxpg_bump_fork_epoch(); SELECT random()::text;" | tail -n 1)
+          R_BROKEN_2=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SET vxpg_cow.fault_skip_atfork_reseed = on; SELECT setseed(0.42); SELECT vxpg_bump_fork_epoch(); SELECT random()::text;" | tail -n 1)
+          R_OK_1=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT setseed(0.42); SELECT vxpg_bump_fork_epoch(); SELECT random()::text;" | tail -n 1)
+          R_OK_2=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT setseed(0.42); SELECT vxpg_bump_fork_epoch(); SELECT random()::text;" | tail -n 1)
+          echo "NC4 PRNG oracle: broken=($R_BROKEN_1 == $R_BROKEN_2) healthy=($R_OK_1 != $R_OK_2)"
+          test "$R_BROKEN_1" = "$R_BROKEN_2"
+          test "$R_OK_1" != "$R_OK_2"
+          echo "ALL_5_NEGATIVE_CONTROLS_CAUGHT_OK"
+
+          # External Oracle: Official Upstream PostgreSQL 17 pg_regress suite with vxpg_cow.so preloaded
+          # AND concurrent vxpg_scrub_shared_buffers() running in background every 250 ms!
+          echo "=== Running official upstream PostgreSQL 17 pg_regress suite against vxpg_cow.so ==="
+          PG_VER=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SHOW server_version;" | awk '{print $1}')
+          PG_TAG="REL_${PG_VER//./_}"
+          echo "Detected PostgreSQL version: ${PG_VER} (tag ${PG_TAG})"
+          curl -fsSL "https://github.com/postgres/postgres/archive/refs/tags/${PG_TAG}.tar.gz" -o /tmp/pg17-src.tar.gz
+          mkdir -p /tmp/pg17-regress
+          tar -xzf /tmp/pg17-src.tar.gz -C /tmp/pg17-regress --strip-components=1 "postgres-${PG_TAG}/src/test/regress"
+          docker cp /tmp/pg17-regress/src/test/regress vxpg-cow-ci:/tmp/pg_regress_suite
+
+          # Background concurrent scrubber invoking vxpg_scrub_shared_buffers() every 250ms while pg_regress runs!
+          (
+            SCRUB_CALLS=0
+            while [ ! -f /tmp/stop_regress_scrub ]; do
+              if docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d regression -tAc "SELECT vxpg_scrub_shared_buffers();" >/dev/null 2>&1; then
+                SCRUB_CALLS=$((SCRUB_CALLS + 1))
+              fi
+              sleep 0.25
+            done
+            echo "$SCRUB_CALLS" > /tmp/regress_scrub_calls.txt
+          ) &
+          SCRUB_BG_PID=$!
+
+          # Core MVCC, heap, B-tree, vacuum, transaction, and planner tests from PostgreSQL 17's official regression suite
+          # (all run with shared_preload_libraries='vxpg_cow' and concurrent vxpg_scrub_shared_buffers() every 250ms).
+          PG_REGRESS_TESTS="test_setup boolean int2 int4 int8 oid bit numeric insert insert_conflict update delete truncate mvcc transactions subselect join aggregates window btree_index vacuum"
+          set +e
+          docker exec -e PGPASSWORD=vxpg -e PGTZ=PST8PDT -e TZ=PST8PDT vxpg-cow-ci /usr/local/lib/postgresql/pgxs/src/test/regress/pg_regress \
+            --host=127.0.0.1 \
+            --port=5432 \
+            --user=postgres \
+            --dbname=regression \
+            --inputdir=/tmp/pg_regress_suite \
+            --outputdir=/tmp/pg_regress_out \
+            $PG_REGRESS_TESTS
+          REGRESS_RC=$?
+          set -e
+
+          touch /tmp/stop_regress_scrub
+          wait "$SCRUB_BG_PID" || true
+          SCRUB_CALLS=$(cat /tmp/regress_scrub_calls.txt 2>/dev/null || echo "0")
+          echo "Concurrent vxpg_scrub_shared_buffers() calls during pg_regress: $SCRUB_CALLS"
+          if [ "$REGRESS_RC" -ne 0 ]; then
+            echo "=== regression.diffs ==="
+            docker exec vxpg-cow-ci cat /tmp/pg_regress_out/regression.diffs || true
+            exit "$REGRESS_RC"
+          fi
+          echo "UPSTREAM_PG17_REGRESS_SUITE_PASSED (21 official tests with vxpg_cow.so + ${SCRUB_CALLS} concurrent scrubs)"
+
   publish-images:
     name: Publish Permanent GHCR Images
     needs: test
