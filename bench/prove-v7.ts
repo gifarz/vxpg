@@ -5151,12 +5151,8 @@ export async function runHeadlineCowProof(params: {
       );
 
       if (opts.faultSkipHintScrub) {
-        await execPsqlInVm(
-          client,
-          srcVm.id,
-          DEFAULT_PG_PASSWORD,
-          `ALTER SYSTEM SET vxpg_cow.fault_skip_hint_scrub = on; SELECT pg_reload_conf();`,
-        );
+        await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `ALTER SYSTEM SET vxpg_cow.fault_skip_hint_scrub = on;`);
+        await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT pg_reload_conf();`);
       }
 
       if (arm === "vacuumFreeze") {
@@ -5581,12 +5577,9 @@ export async function runHeadlineCowProof(params: {
       const healthyRand2 = await runSeededProbe(false);
 
       // Also verify on a real virtax CoW fork that ALTER SYSTEM fault_skip_atfork_reseed=on prevents atfork epoch reseed
-      await execPsqlInVm(
-        client,
-        ncVm.id,
-        DEFAULT_PG_PASSWORD,
-        `ALTER SYSTEM SET vxpg_cow.fault_skip_atfork_reseed = on; SELECT pg_reload_conf(); CHECKPOINT;`,
-      );
+      await execPsqlInVm(client, ncVm.id, DEFAULT_PG_PASSWORD, `ALTER SYSTEM SET vxpg_cow.fault_skip_atfork_reseed = on;`);
+      await execPsqlInVm(client, ncVm.id, DEFAULT_PG_PASSWORD, `SELECT pg_reload_conf();`);
+      await execPsqlInVm(client, ncVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`);
       ptNc4 = (await withTransientRetry(() =>
         client.machine.capture(ncVm.id, { name: `hl-pt-nc4-${stamp}` }, { wait: true }),
       )) as OciPoint;
