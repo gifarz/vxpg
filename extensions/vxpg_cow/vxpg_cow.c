@@ -1265,7 +1265,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 				table_close(pg_class_rel, RowExclusiveLock);
 			}
 		}
-		else if (kind == VXPG_RELKIND_BTREE)
+		else if (kind == VXPG_RELKIND_BTREE && !vxpg_fault_skip_hint_scrub)
 		{
 			Relation	heapRel = NULL;
 			TransactionId oldestXmin = InvalidTransactionId;
