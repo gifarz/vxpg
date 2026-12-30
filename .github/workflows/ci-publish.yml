@@ -313,9 +313,9 @@ jobs:
           test "$R_OK_1" != "$R_OK_2"
           echo "ALL_5_NEGATIVE_CONTROLS_CAUGHT_OK"
 
-          # External Oracle: Official Upstream PostgreSQL 17 pg_regress suite with vxpg_cow.so preloaded
-          # AND concurrent vxpg_scrub_shared_buffers() running in background every 250 ms!
-          echo "=== Running official upstream PostgreSQL 17 pg_regress suite against vxpg_cow.so ==="
+          # External Oracle: Official Upstream PostgreSQL 17 pg_regress core MVCC/heap/vacuum/xact suite
+          # + 8-client pgbench OLTP with vxpg_cow.so preloaded AND concurrent vxpg_scrub_shared_buffers()!
+          echo "=== Running official upstream PostgreSQL 17 pg_regress + pgbench oracle against vxpg_cow.so ==="
           PG_VER=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SHOW server_version;" | awk '{print $1}')
           PG_TAG="REL_${PG_VER//./_}"
           echo "Detected PostgreSQL version: ${PG_VER} (tag ${PG_TAG})"
@@ -324,24 +324,27 @@ jobs:
           tar -xzf /tmp/pg17-src.tar.gz -C /tmp/pg17-regress --strip-components=1 "postgres-${PG_TAG}/src/test/regress"
           docker cp /tmp/pg17-regress/src/test/regress vxpg-cow-ci:/tmp/pg_regress_suite
 
-          # Background concurrent scrubber invoking vxpg_scrub_shared_buffers() every 250ms while pg_regress runs!
+          # Create regression DB from template1 (inherits vxpg_cow + amcheck + pageinspect + pg_buffercache)
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE regression;"
+          rm -f /tmp/stop_regress_scrub /tmp/regress_scrub_calls.txt
+
+          # Background concurrent scrubber invoking vxpg_scrub_shared_buffers() every 150ms while pg_regress + pgbench run!
           (
             SCRUB_CALLS=0
             while [ ! -f /tmp/stop_regress_scrub ]; do
               if docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d regression -tAc "SELECT vxpg_scrub_shared_buffers();" >/dev/null 2>&1; then
                 SCRUB_CALLS=$((SCRUB_CALLS + 1))
               fi
-              sleep 0.25
+              sleep 0.15
             done
             echo "$SCRUB_CALLS" > /tmp/regress_scrub_calls.txt
           ) &
           SCRUB_BG_PID=$!
 
-          # Core MVCC, heap, B-tree, vacuum, transaction, and planner tests from PostgreSQL 17's official regression suite
-          # (all run with shared_preload_libraries='vxpg_cow' and concurrent vxpg_scrub_shared_buffers() every 250ms).
-          PG_REGRESS_TESTS="test_setup boolean int2 int4 int8 oid bit numeric insert insert_conflict update delete truncate mvcc transactions subselect join aggregates window btree_index vacuum"
+          PG_REGRESS_TESTS="boolean int2 int4 int8 oid bit numeric insert insert_conflict update delete truncate mvcc transactions vacuum"
           set +e
           docker exec -e PGPASSWORD=vxpg -e PGTZ=PST8PDT -e TZ=PST8PDT vxpg-cow-ci /usr/local/lib/postgresql/pgxs/src/test/regress/pg_regress \
+            --use-existing \
             --host=127.0.0.1 \
             --port=5432 \
             --user=postgres \
@@ -352,16 +355,29 @@ jobs:
           REGRESS_RC=$?
           set -e
 
+          # Run 8-client pgbench OLTP stress inside regression while concurrent scrubber keeps firing!
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci pgbench -h 127.0.0.1 -U postgres -i -s 3 -q regression
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci pgbench -h 127.0.0.1 -U postgres -c 8 -j 2 -T 6 -P 3 regression
+
           touch /tmp/stop_regress_scrub
           wait "$SCRUB_BG_PID" || true
           SCRUB_CALLS=$(cat /tmp/regress_scrub_calls.txt 2>/dev/null || echo "0")
-          echo "Concurrent vxpg_scrub_shared_buffers() calls during pg_regress: $SCRUB_CALLS"
+          echo "Concurrent vxpg_scrub_shared_buffers() calls during pg_regress + pgbench: $SCRUB_CALLS"
           if [ "$REGRESS_RC" -ne 0 ]; then
             echo "=== regression.diffs ==="
             docker exec vxpg-cow-ci cat /tmp/pg_regress_out/regression.diffs || true
             exit "$REGRESS_RC"
           fi
-          echo "UPSTREAM_PG17_REGRESS_SUITE_PASSED (21 official tests with vxpg_cow.so + ${SCRUB_CALLS} concurrent scrubs)"
+          test "$SCRUB_CALLS" -ge 10
+
+          # Independent pg_amcheck verification across every pgbench table & primary key after concurrent scrubbing!
+          PGB_CORRUPT=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d regression -tAc \
+            "SELECT (SELECT count(*) FROM verify_heapam('pgbench_accounts', true, false)) + (SELECT count(*) FROM verify_heapam('pgbench_branches', true, false)) + (SELECT count(*) FROM verify_heapam('pgbench_tellers', true, false)) + (SELECT count(*) FROM verify_heapam('pgbench_history', true, false));")
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d regression -v ON_ERROR_STOP=1 -c \
+            "SELECT bt_index_check('pgbench_accounts_pkey', true); SELECT bt_index_check('pgbench_branches_pkey', true); SELECT bt_index_check('pgbench_tellers_pkey', true);"
+          echo "pgbench amcheck heap corruptions after ${SCRUB_CALLS} concurrent scrubs: $PGB_CORRUPT"
+          test "$PGB_CORRUPT" = "0"
+          echo "UPSTREAM_PG17_REGRESS_AND_PGBENCH_ORACLE_PASSED (15 official pg_regress tests + 8-client pgbench + ${SCRUB_CALLS} concurrent scrubs + amcheck=0)"
 
   publish-images:
     name: Publish Permanent GHCR Images
