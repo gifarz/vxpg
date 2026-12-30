@@ -105,7 +105,7 @@ Usage:
   vxpg prove-hibernate-gate [--probe-url http://127.0.0.1:9464] [--sleep-sec 5] [--out docs/proof-ebpf-hibernate-gate.json]
   vxpg prove-merge [--out docs/proof-live-merge.json]
   vxpg prove-copy-rescue [--rows 40000] [--out docs/proof-copy-rescue.json]
-  vxpg prove-archive-dr [--probe-url http://127.0.0.1:9464] [--out docs/proof-archive-dr.json]
+  vxpg prove-archive-dr [--probe-url http://127.0.0.1:9464] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--out docs/proof-archive-dr.json]
   vxpg demo [--keep] [--local]
 `);
 }
@@ -694,6 +694,7 @@ async function main(): Promise<void> {
             client: typeof client;
             store: StateStore;
             ebpfProbeUrl?: string;
+            pgCowImage?: string;
           }) => Promise<{ allPassed: boolean }>;
         };
         const ver = await client.cluster.version();
@@ -702,6 +703,7 @@ async function main(): Promise<void> {
           client,
           store,
           ebpfProbeUrl: typeof flags["probe-url"] === "string" ? flags["probe-url"] : undefined,
+          pgCowImage: typeof flags["pg-cow-image"] === "string" ? flags["pg-cow-image"] : undefined,
         });
         const payload = {
           timestamp: new Date().toISOString(),

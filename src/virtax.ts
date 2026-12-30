@@ -2718,7 +2718,8 @@ fi`;
   ).catch(() => undefined);
 
   // 5. Wait for standby to appear in pg_stat_replication (streaming), then enable synchronous_standby_names.
-  const deadline = Date.now() + 45_000;
+  const standbyTimeoutMs = 90_000;
+  const deadline = Date.now() + standbyTimeoutMs;
   let streaming = false;
   let walLiveLogs = "";
   const walLogAc = new AbortController();
@@ -2766,8 +2767,28 @@ fi`;
   walLogAc.abort();
   await walLogCollector.catch(() => undefined);
   if (!streaming) {
+    const replDiag = await client.machine
+      .exec(
+        branch.machineId as MachineId,
+        [
+          "psql",
+          "-U",
+          "postgres",
+          "-h",
+          "127.0.0.1",
+          "-d",
+          "postgres",
+          "-tAc",
+          "SELECT application_name || ':' || state || ':' || sync_state FROM pg_stat_replication;",
+        ],
+        { env: { PGPASSWORD: branch.password }, timeout: 5 },
+      )
+      .then((r) => new TextDecoder().decode(r.output).trim())
+      .catch(() => "");
     const logs = walLiveLogs.trim() || (await readMachineLogsTail(client, walMachine.id, 40));
-    throw new Error(`Sync standby (${mode}) on ${standbyWorker} (${walMachine.id}) did not reach streaming state within 45s${logs ? `\n[standby-logs]\n${logs}` : ""}`);
+    throw new Error(
+      `Sync standby (${mode}) on ${standbyWorker} (${walMachine.id}) did not reach streaming state within ${Math.round(standbyTimeoutMs / 1000)}s${replDiag ? ` [pg_stat_replication=${replDiag}]` : ""}${logs ? `\n[standby-logs]\n${logs}` : ""}`,
+    );
   }
 
   // Activate strict synchronous commit ACK from the surviving standby worker!

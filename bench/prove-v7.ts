@@ -4463,6 +4463,7 @@ export async function runLiveForkFencedArchiveDrProof(params: {
   client: Client;
   store: StateStore;
   ebpfProbeUrl?: string;
+  pgCowImage?: string;
 }): Promise<LiveForkFencedArchiveDrProofResult> {
   const { client, store } = params;
   const t0 = Date.now();
@@ -4471,10 +4472,16 @@ export async function runLiveForkFencedArchiveDrProof(params: {
   const rogueForkName = `dr-rogue-${stamp}`;
   const restoredName = `dr-restored-${stamp}`;
 
-  const tpl = store.getTemplate();
-  if (!tpl) {
-    throw new Error("Warm template not initialized. Run `vxpg init` first.");
-  }
+  const pgImage = params.pgCowImage ?? process.env.VXPG_PG_IMAGE ?? VXPG_PG17_COW_IMAGE;
+  console.log(
+    `[prove-archive-dr] Ensuring pg17 template (${pgImage}) + booting primary "${mainName}" + off-cluster S3 vault VM for Exp R (two-layer fork fencing + fresh-cluster PITR DR)...`,
+  );
+  const { template: tpl } = await ensureBaseTemplate(client, store, {
+    image: pgImage,
+    cpus: 1,
+    memoryMiB: 384,
+    force: true,
+  });
 
   const readTotalDrops = async (): Promise<number> => {
     const base = (params.ebpfProbeUrl ?? process.env.VXPG_TAP_PROBE_URL ?? "http://127.0.0.1:9464")
@@ -4489,10 +4496,6 @@ export async function runLiveForkFencedArchiveDrProof(params: {
       return 0;
     }
   };
-
-  console.log(
-    `[prove-archive-dr] Booting primary "${mainName}" + off-cluster S3 vault VM for Exp R (two-layer fork fencing + fresh-cluster PITR DR)...`,
-  );
 
   const mainBr = await createBranchFromTemplate(client, store, mainName, {
     autoHibernateSec: 0,
@@ -4690,6 +4693,7 @@ except Exception as e:
       networkId: mainBr.networkId,
       allowEgress: false,
       password: mainBr.password,
+      image: pgImage,
     });
 
     const verifyStr = (
@@ -4781,6 +4785,5 @@ except Exception as e:
     await destroyBranch(client, store, mainName).catch(() => undefined);
     await removeMachineQuiet(client, vaultVm.id);
     await client.disk.remove(vaultDisk.id as DiskId).catch(() => undefined);
-    await client.network.remove(mainBr.networkId as NetworkId).catch(() => undefined);
   }
 }

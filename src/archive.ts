@@ -666,7 +666,7 @@ fi`;
         "-d",
         "postgres",
         "-tAc",
-        "SELECT pg_is_in_recovery()::text || '|' || COALESCE(pg_current_wal_lsn()::text, '');",
+        "SELECT pg_is_in_recovery()::text || '|' || CASE WHEN pg_is_in_recovery() THEN '' ELSE pg_current_wal_lsn()::text END;",
       ],
       { env: { PGPASSWORD: password }, timeout: 10 },
     );
