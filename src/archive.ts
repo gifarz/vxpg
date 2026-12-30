@@ -720,7 +720,7 @@ fi`;
     if (r.code === 0) {
       const txt = new TextDecoder().decode(r.output).trim();
       const [recFlag, lsn] = txt.split("|");
-      if (recFlag === "f") {
+      if (recFlag === "f" || recFlag === "false") {
         inRecovery = false;
         recoveredLsn = lsn ?? "";
         break;
