@@ -218,7 +218,7 @@ export function buildGuestRestoreHelperScript(cfg: S3ArchiveTarget): string {
   const bearerToken = cfg.bearerToken ?? "";
 
   return `#!/usr/bin/env python3
-import datetime, hashlib, hmac, json, os, sys, tarfile, urllib.error, urllib.parse, urllib.request
+import datetime, hashlib, hmac, json, os, sys, tarfile, time, urllib.error, urllib.parse, urllib.request
 
 ENDPOINT = ${JSON.stringify(base)}
 BUCKET = ${JSON.stringify(bucket)}
@@ -255,9 +255,18 @@ def sign_get(url):
 
 def get_bytes(rel_key):
     url = f"{ENDPOINT}/{BUCKET}/{PREFIX}/{rel_key.lstrip('/')}"
-    req = urllib.request.Request(url, method="GET", headers=sign_get(url))
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return resp.read()
+    last_err = None
+    for attempt in range(5):
+        req = urllib.request.Request(url, method="GET", headers=sign_get(url))
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.read()
+        except urllib.error.HTTPError:
+            raise
+        except Exception as e:
+            last_err = e
+            time.sleep(0.3)
+    raise last_err
 
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--download-base":
@@ -451,7 +460,9 @@ chmod 755 /var/lib/postgresql/data/vxpg-archive-wal.py
 rm -f /var/lib/postgresql/data/pgdata/.vxpg_fork_fenced
 PGPASSWORD="${br.password}" psql -U postgres -h 127.0.0.1 -d postgres -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET archive_command = 'python3 /var/lib/postgresql/data/vxpg-archive-wal.py %p %f';" -c "SELECT pg_reload_conf();" >/dev/null
 AM=$(PGPASSWORD="${br.password}" psql -U postgres -h 127.0.0.1 -d postgres -tAc "SHOW archive_mode;")
-echo "ARCHIVE_MODE=$AM"`,
+AC=$(PGPASSWORD="${br.password}" psql -U postgres -h 127.0.0.1 -d postgres -tAc "SHOW archive_command;")
+echo "ARCHIVE_MODE=$AM"
+echo "ARCHIVE_CMD=$AC"`,
     ],
     { timeout: 30 },
   );
@@ -462,6 +473,11 @@ echo "ARCHIVE_MODE=$AM"`,
   if (!installOut.includes("ARCHIVE_MODE=on")) {
     throw new Error(
       `Branch "${branchName}" booted with archive_mode=off (${installOut.trim()}). Re-init template or create branch with archive_mode=on.`,
+    );
+  }
+  if (!installOut.includes("vxpg-archive-wal.py")) {
+    throw new Error(
+      `Branch "${branchName}" archive_command did not reload to vxpg-archive-wal.py (possible CLI -c override): ${installOut.trim()}`,
     );
   }
 
@@ -589,9 +605,10 @@ echo '${restoreHelperB64}' | base64 -d > /var/lib/postgresql/data/vxpg-restore-w
 chmod 755 /var/lib/postgresql/data/vxpg-restore-wal.py
 rm -rf "$PGDATA"
 python3 /var/lib/postgresql/data/vxpg-restore-wal.py --download-base "$PGDATA"
-mkdir -p "$PGDATA/pg_wal"
+mkdir -p "$PGDATA/pg_wal/archive_status"
 rm -f "$PGDATA/.vxpg_fork_fenced" "$PGDATA/standby.signal" "$PGDATA/postmaster.pid"
 touch "$PGDATA/recovery.signal"
+sed -i '/archive_command/d;/restore_command/d;/recovery_target/d' "$PGDATA/postgresql.auto.conf" 2>/dev/null || true
 cat >> "$PGDATA/postgresql.auto.conf" <<'EOF'
 restore_command = 'python3 /var/lib/postgresql/data/vxpg-restore-wal.py --wal %f %p'
 recovery_target_action = 'promote'
@@ -648,7 +665,37 @@ fi`;
   );
   const vm = extractArrived(arr) as OciMachine;
 
-  await waitForPostgresReady(client, vm.id, password, Boolean(tpl?.guestServiceEnabled), 120_000);
+  // Register fresh DR VM's IP as observe (clearing any recycled-IP policy left by a prior VM).
+  const initialDrIp = (await getMachinePrimaryIp(client, vm.id)) ?? undefined;
+  if (initialDrIp) {
+    await pushHostWhoIsAttribute({ ip: initialDrIp, machineId: vm.id, machineName: vm.name }, vm.on).catch(() => undefined);
+    await setHostTapPolicy({ machineId: vm.id, guestIp: initialDrIp, mode: "observe", allowedPort: 5432 }, vm.on).catch(() => undefined);
+  }
+
+  let drLiveLogs = "";
+  const drLogAc = new AbortController();
+  const drLogCollector = (async () => {
+    if (typeof client.machine.logs !== "function") return;
+    try {
+      for await (const entry of client.machine.logs(vm.id as MachineId, { follow: true, tail: 80, signal: drLogAc.signal })) {
+        drLiveLogs += `[${entry.stream}] ${entry.line}\n`;
+        if (drLiveLogs.length > 8192) drLiveLogs = drLiveLogs.slice(-8192);
+      }
+    } catch {
+      // ignore abort/eof
+    }
+  })();
+
+  try {
+    await waitForPostgresReady(client, vm.id, password, Boolean(tpl?.guestServiceEnabled), 120_000);
+  } catch (err) {
+    drLogAc.abort();
+    await drLogCollector.catch(() => undefined);
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`${msg}${drLiveLogs.trim() ? `\n[dr-restore-logs]\n${drLiveLogs.trim()}` : ""}`);
+  }
+  drLogAc.abort();
+  await drLogCollector.catch(() => undefined);
 
   // Wait until PITR archive recovery finishes replaying all archived WAL segments and promotes.
   let inRecovery = true;

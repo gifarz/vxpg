@@ -354,8 +354,6 @@ export async function ensureBaseTemplate(
         "max_connections=64",
         "-c",
         "archive_mode=on",
-        "-c",
-        "archive_command=/bin/true",
         ...(options.logical
           ? [
               "-c",
@@ -410,6 +408,12 @@ export async function ensureBaseTemplate(
         seedMachine.id,
         `INSERT INTO _vxpg_lineage (machine_id, event, lsn) VALUES ('${seedMachine.id}', 'template-initialized', pg_current_wal_lsn()::text)`,
       );
+      await guestQuery(
+        client,
+        seedMachine.id,
+        `ALTER SYSTEM SET archive_command = '/bin/true'`,
+      );
+      await guestQuery(client, seedMachine.id, `SELECT pg_reload_conf()`);
       await guestQuery(client, seedMachine.id, "CHECKPOINT");
     } else {
       await client.machine.exec(
@@ -421,7 +425,7 @@ export async function ensureBaseTemplate(
           "-h",
           "127.0.0.1",
           "-c",
-          `CREATE TABLE IF NOT EXISTS _vxpg_lineage (id BIGSERIAL PRIMARY KEY, machine_id TEXT NOT NULL, event TEXT NOT NULL, lsn TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now()); INSERT INTO _vxpg_lineage (machine_id, event, lsn) VALUES ('${seedMachine.id}', 'template-initialized', pg_current_wal_lsn()::text); CHECKPOINT;`,
+          `CREATE TABLE IF NOT EXISTS _vxpg_lineage (id BIGSERIAL PRIMARY KEY, machine_id TEXT NOT NULL, event TEXT NOT NULL, lsn TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now()); INSERT INTO _vxpg_lineage (machine_id, event, lsn) VALUES ('${seedMachine.id}', 'template-initialized', pg_current_wal_lsn()::text); ALTER SYSTEM SET archive_command = '/bin/true'; SELECT pg_reload_conf(); CHECKPOINT;`,
         ],
         { env: { PGPASSWORD: password }, timeout: 10 },
       );

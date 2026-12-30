@@ -4575,6 +4575,9 @@ export async function runLiveForkFencedArchiveDrProof(params: {
 
     // 2. Enable two-layer fork-fenced S3 archival + upload binary pg_basebackup + initial WAL.
     const archRes = await enableBranchArchive(client, store, mainName, s3Target);
+    console.log(
+      `  [Exp R] 1. enableBranchArchive OK: base=${archRes.baseBackupBytes}B walArchived=${archRes.walSegmentsArchived} ebpfAllow=${archRes.ebpfArchiveAllowApplied} (${archRes.durationMs}ms)`,
+    );
 
     // 3. Commit 50 post-basebackup rows (+50 * 2000 = +100,000) + UPDATE row 1 (+500) -> expected sum = 200,500!
     //    Force pg_switch_wal() and wait for that exact WAL segment to finish archiving to S3.
@@ -4683,6 +4686,15 @@ except Exception as e:
 
     const vaultStatsBeforeDr = await readVaultStats();
     const forkPoisonObjectsCount = forkIp ? Number(vaultStatsBeforeDr.putsByIp[forkIp] ?? 0) : 0;
+    console.log(
+      `  [Exp R] 2. Fork fencing verified: L1=(file=${layer1FenceFilePresent}, cmd=${layer1ArchiveCommandDisabled}, refused=${layer1UploadRefused}) L2=(blocked=${layer2RogueUploadBlocked}, ebpfDrops=+${layer2EbpfDropDelta}, poison=${forkPoisonObjectsCount}) vaultPuts=${vaultStatsBeforeDr.puts}`,
+    );
+
+    // Clear rogue fork's eBPF policy before destroying so IPAM reuse for DR VM starts clean.
+    await setHostTapPolicy(
+      { machineId: forked.branch.machineId, ...(forkIp ? { guestIp: forkIp } : {}), mode: "observe", allowedPort: 5432 },
+      forked.branch.workerNode,
+    ).catch(() => undefined);
 
     // 5. Destroy BOTH primary AND fork (simulating total cluster/disk/Point loss of main!).
     await destroyBranch(client, store, rogueForkName);
@@ -4736,6 +4748,7 @@ except Exception as e:
       archRes.baseBackupBytes > 0 &&
       archRes.baseBackupSha256.length === 64 &&
       walSegmentsArchived >= 2 &&
+      vaultStatsBeforeDr.puts >= 4 &&
       layer1FenceFilePresent &&
       layer1ArchiveCommandDisabled &&
       layer1UploadRefused &&
