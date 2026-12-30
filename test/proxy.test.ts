@@ -28,7 +28,7 @@ import {
   SSL_REQUEST_CODE,
   type PgFrame,
 } from "../src/pg-wire.js";
-import { startProxy, type RunningProxy } from "../src/proxy.js";
+import { isCopyOutSql, startProxy, type RunningProxy } from "../src/proxy.js";
 import { StateStore } from "../src/store.js";
 import type { BranchPhase } from "../src/types.js";
 
@@ -112,6 +112,8 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
   const receivedCancels: Array<{ machineId: string; pid: number; secretKey: number }> = [];
   let nextBackendPid = 5000;
   const activeTunnels = new Set<Duplex>();
+  let primaryCopyLocks = 0;
+  let ddlSawZeroCopyLocks = true;
 
   const client = {
     node: {
@@ -199,6 +201,16 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
         let boundStmtSql: string | null = null;
         let boundError: string | null = null;
         let sessionTz = "UTC";
+        let copyAborted = false;
+        let holdsPrimaryCopyLock = false;
+
+        const releaseCopyLock = () => {
+          copyAborted = true;
+          if (holdsPrimaryCopyLock) {
+            holdsPrimaryCopyLock = false;
+            primaryCopyLocks = Math.max(0, primaryCopyLocks - 1);
+          }
+        };
 
         const duplex = makeInMemoryDuplex((buf, reply) => {
           acc = Buffer.concat([acc, buf]);
@@ -258,6 +270,46 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
                 const m = /^SET\s+TimeZone\s*=\s*'([^']+)'/i.exec(sql);
                 if (m) sessionTz = m[1]!;
                 reply(Buffer.concat([encodeCommandComplete("SET"), encodeReadyForQuery(inTx ? "T" : "I")]));
+              } else if (/^SET\s+synchronize_seqscans\s*=\s*off/i.test(sql)) {
+                reply(Buffer.concat([encodeCommandComplete("SET"), encodeReadyForQuery(inTx ? "T" : "I")]));
+              } else if (/^COPY\s+big_table\s+TO\s+STDOUT/i.test(sql)) {
+                const copyOutHeader = encodePgFrame("H", Buffer.from([0, 0, 1, 0, 0]));
+                reply(copyOutHeader);
+                const totalRows = 20;
+                if (machineId === "mch_main") {
+                  holdsPrimaryCopyLock = true;
+                  primaryCopyLocks++;
+                  void (async () => {
+                    for (let r = 1; r <= totalRows; r++) {
+                      await new Promise((res) => setTimeout(res, 35));
+                      if (copyAborted) return;
+                      reply(encodePgFrame("d", Buffer.from(`row_${String(r).padStart(2, "0")}\n`, "utf8")));
+                    }
+                    if (copyAborted) return;
+                    releaseCopyLock();
+                    reply(
+                      Buffer.concat([
+                        encodePgFrame("c", Buffer.alloc(0)),
+                        encodeCommandComplete(`COPY ${totalRows}`),
+                        encodeReadyForQuery(inTx ? "T" : "I"),
+                      ]),
+                    );
+                  })();
+                } else {
+                  const chunks: Buffer[] = [];
+                  for (let r = 1; r <= totalRows; r++) {
+                    chunks.push(encodePgFrame("d", Buffer.from(`row_${String(r).padStart(2, "0")}\n`, "utf8")));
+                  }
+                  chunks.push(
+                    encodePgFrame("c", Buffer.alloc(0)),
+                    encodeCommandComplete(`COPY ${totalRows}`),
+                    encodeReadyForQuery(inTx ? "T" : "I"),
+                  );
+                  reply(Buffer.concat(chunks));
+                }
+              } else if (/^ALTER\s+TABLE\b/i.test(sql)) {
+                if (primaryCopyLocks > 0) ddlSawZeroCopyLocks = false;
+                reply(Buffer.concat([encodeCommandComplete("ALTER TABLE"), encodeReadyForQuery(inTx ? "T" : "I")]));
               } else if (/^SHOW\s+TimeZone/i.test(sql)) {
                 reply(
                   Buffer.concat([
@@ -318,6 +370,16 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
           }
         });
 
+        const origClose = duplex.close.bind(duplex);
+        duplex.close = async () => {
+          releaseCopyLock();
+          await origClose();
+        };
+        const origEnd = duplex.end.bind(duplex);
+        duplex.end = async () => {
+          releaseCopyLock();
+          await origEnd();
+        };
         activeTunnels.add(duplex);
         return duplex;
       },
@@ -326,10 +388,16 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
       async get(id: string) {
         return { id, phase: "ready", bootDiskId: `dsk_${id}`, disks: { boot: `dsk_${id}` } };
       },
+      async remove() {
+        return { removed: true };
+      },
     },
     disk: {
       async copy(id: string) {
         return { id: `dsk_copy_${id}` };
+      },
+      async remove() {
+        return { removed: true };
       },
     },
     image: {
@@ -345,6 +413,7 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
     getWakeCalls: () => wakeCalls,
     getHibernateCalls: () => hibernateCalls,
     getMoveCalls: () => moveCalls,
+    getDdlSawZeroCopyLocks: () => ddlSawZeroCopyLocks,
     receivedStartups,
     receivedQueries,
     receivedCancels,
@@ -1356,6 +1425,90 @@ describe("Multiplexed TLS PostgreSQL v3 Proxy", () => {
       expect(mock.getHibernateCalls()).toBe(1);
     } finally {
       pg.close();
+    }
+  });
+
+  it("rescues an in-flight COPY ... TO STDOUT onto a warm CoW fork when ALTER TABLE arrives, unblocking DDL with zero dropped or duplicated rows", async () => {
+    expect(isCopyOutSql("COPY big_table TO STDOUT")).toBe(true);
+    expect(isCopyOutSql("COPY (SELECT id, name FROM big_table ORDER BY id) TO STDOUT WITH (FORMAT csv)")).toBe(true);
+    expect(isCopyOutSql("COPY big_table FROM STDIN")).toBe(false);
+    expect(isCopyOutSql("COPY (SELECT random()) TO STDOUT")).toBe(false);
+
+    const store = setupStore();
+    const now = new Date().toISOString();
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: "pnt_tpl",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: false,
+    });
+
+    const mock = makeMockClient({ mch_main: "running" });
+    const proxy = await startProxy({
+      client: mock.client,
+      store,
+      pgPort: 0,
+      uiPort: 0,
+      enableForkOffload: true,
+      reaperIntervalMs: 60_000,
+    });
+    proxies.push(proxy);
+
+    const { client: copyClient } = await openTlsPgClient(proxy.pgPort);
+    const { client: ddlClient } = await openTlsPgClient(proxy.pgPort);
+    try {
+      expect((await copyClient.startupAndAuth({ user: "postgres", database: "main" }, "vxpg")).ok).toBe(true);
+      expect((await ddlClient.startupAndAuth({ user: "postgres", database: "main" }, "vxpg")).ok).toBe(true);
+
+      // Client A begins a slow COPY big_table TO STDOUT (20 rows @ 35 ms/row = 700 ms).
+      const copyPromise = copyClient.query("COPY big_table TO STDOUT");
+
+      // Wait until ~4-5 rows have been delivered to Client A while AccessShareLock is held.
+      await new Promise((r) => setTimeout(r, 175));
+
+      // Client B sends ALTER TABLE -> proxy pauses Client A at exact row N, forks warm Point,
+      // terminates primary COPY backend so ALTER TABLE commits immediately, and splices rows N+1..20!
+      const ddlRes = await ddlClient.query("ALTER TABLE big_table ADD COLUMN migrated_tag text");
+      expect(ddlRes.frames.some((f) => f.type === "C")).toBe(true);
+      expect(mock.getDdlSawZeroCopyLocks()).toBe(true);
+
+      const copyRes = await copyPromise;
+      const copyDataRows = copyRes.frames
+        .filter((f) => f.type === "d")
+        .map((f) => f.payload.toString("utf8"));
+      const expectedRows = Array.from({ length: 20 }, (_, i) => `row_${String(i + 1).padStart(2, "0")}\n`);
+      expect(copyDataRows).toEqual(expectedRows);
+      expect(copyRes.frames.filter((f) => f.type === "H")).toHaveLength(1);
+      expect(copyRes.frames.some((f) => f.type === "c")).toBe(true);
+      expect(copyRes.txStatus).toBe("I");
+
+      // Verify offload telemetry + SHA-256 boundary check + fork cleanup.
+      const m = proxy.getMetrics();
+      expect(m.totalInflightCopyRescues).toBe(1);
+      const offloads = proxy.getForkOffloads();
+      const rescue = offloads.find((o) => o.reason === "inflight-copy-rescue");
+      expect(rescue).toBeDefined();
+      expect(rescue!.boundaryHashVerified).toBe(true);
+      expect(rescue!.rowsDeliveredBeforeRescue!).toBeGreaterThanOrEqual(2);
+      expect(rescue!.rowsSplicedFromFork!).toBeGreaterThanOrEqual(2);
+      expect(rescue!.rowsDeliveredBeforeRescue! + rescue!.rowsSplicedFromFork!).toBe(20);
+      expect(store.listBranches().map((b) => b.name)).toEqual(["main"]);
+
+      // Client A's exact same TLS socket remains healthy for follow-up queries!
+      const afterRes = await copyClient.query("SELECT 'alive_after_copy_rescue'");
+      expect(decodeFirstDataRow(afterRes.frames)).toContain("alive_after_copy_rescue");
+    } finally {
+      copyClient.close();
+      ddlClient.close();
     }
   });
 });

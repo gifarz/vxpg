@@ -30,3 +30,8 @@ CREATE FUNCTION vxpg_pagemap_breakdown()
 RETURNS json
 AS 'MODULE_PATHNAME', 'vxpg_pagemap_breakdown'
 LANGUAGE C VOLATILE STRICT;
+
+CREATE FUNCTION vxpg_shared_buffer_vaddrs()
+RETURNS json
+AS 'MODULE_PATHNAME', 'vxpg_shared_buffer_vaddrs'
+LANGUAGE C VOLATILE STRICT;

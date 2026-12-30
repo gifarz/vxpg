@@ -432,9 +432,20 @@ func (s *vxpgGuestServer) Query(ctx context.Context, req *vxpgpb.JsonPayload) (*
 	return &vxpgpb.JsonPayload{Json: string(out)}, nil
 }
 
-func (s *vxpgGuestServer) Metrics(ctx context.Context, _ *vxpgpb.JsonPayload) (*vxpgpb.JsonPayload, error) {
+func (s *vxpgGuestServer) Metrics(ctx context.Context, req *vxpgpb.JsonPayload) (*vxpgpb.JsonPayload, error) {
 	machineID, cfg, _, _ := s.st.snapshotConfig()
-	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	var opts struct {
+		IncludeGpa bool   `json:"includeGpa"`
+		Database   string `json:"database"`
+	}
+	if req != nil && strings.TrimSpace(req.GetJson()) != "" {
+		_ = json.Unmarshal([]byte(req.GetJson()), &opts)
+	}
+	timeout := 5 * time.Second
+	if opts.IncludeGpa {
+		timeout = 15 * time.Second
+	}
+	qctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	dbSize, active, lsn, tables, err := pgMetricsSnapshot(qctx, cfg.Password)
@@ -447,6 +458,9 @@ func (s *vxpgGuestServer) Metrics(ctx context.Context, _ *vxpgpb.JsonPayload) (*
 	}
 	if err != nil {
 		m["error"] = err.Error()
+	}
+	if opts.IncludeGpa {
+		m["sharedBufferGpa"] = readSharedBufferGPAs(qctx, cfg.Password, opts.Database)
 	}
 	out, _ := json.Marshal(m)
 	return &vxpgpb.JsonPayload{Json: string(out)}, nil

@@ -69,7 +69,8 @@
 #define VXPG_POLICY_OBSERVE 0
 #define VXPG_POLICY_PG_ONLY_EGRESS 1
 
-#define VXPG_POLICY_FLAG_ALLOW_OUTBOUND_PG (1U << 0)
+#define VXPG_POLICY_FLAG_ALLOW_OUTBOUND_PG    (1U << 0)
+#define VXPG_POLICY_FLAG_ALLOW_ARCHIVE_EGRESS (1U << 1)
 
 /* 1 hour idle TTL for tracked inbound Postgres connections */
 #define VXPG_CONNTRACK_TTL_NS (3600ULL * 1000000000ULL)
@@ -108,7 +109,7 @@ struct tap_stats_t {
 	__u32 last_guest_ipv6[4];
 };
 
-/* 36 bytes, 4-byte aligned (must match TapPolicy in services/ebpf/stats.go). */
+/* 44 bytes, 4-byte aligned (must match TapPolicy in services/ebpf/stats.go). */
 struct tap_policy_t {
 	__u32 mode;
 	__u32 allowed_port;
@@ -116,6 +117,8 @@ struct tap_policy_t {
 	__u32 flags;
 	__u32 expected_guest_ipv6[4]; /* network byte order expected guest IPv6 */
 	__u32 has_expected_ipv6;      /* 1 = enforce IPv6 anti-spoofing */
+	__u32 archive_ipv4;           /* network byte order allowed S3/R2 archive IPv4 (0 = any when flag set) */
+	__u32 archive_port;           /* host byte order allowed S3/R2 archive TCP port (e.g. 443, 9000) */
 };
 
 /* 28 bytes (4-byte aligned, zero padding). */
@@ -181,21 +184,28 @@ struct hib_server_val_t {
 	__u32 branch_hash; /* opaque branch identifier */
 };
 
-#define VXPG_MAX_WAKE_PKT 1514
+#define VXPG_MAX_WAKE_PKT   1514
+#define VXPG_MAX_WAKE_BURST 16
+#define VXPG_AF_IPV4        4
+#define VXPG_AF_IPV6        6
 
-/* 1576 bytes (8-byte aligned): BPF_MAP_TYPE_RINGBUF wake notification + raw Ethernet frame for zero-RTO replay. */
+/* 1608 bytes (8-byte aligned): BPF_MAP_TYPE_RINGBUF dual-stack wake event + raw Ethernet frame for zero-RTO burst replay. */
 struct hib_wake_event_t {
 	__u64 ktime_ns;
-	__u32 client_ip;
-	__u32 server_ip;
+	__u32 client_ip;      /* IPv4 network byte order (0 when addr_family == 6) */
+	__u32 server_ip;      /* IPv4 network byte order (0 when addr_family == 6) */
+	__u32 client_ip6[4];  /* IPv6 network byte order (0 when addr_family == 4) */
+	__u32 server_ip6[4];  /* IPv6 network byte order (0 when addr_family == 4) */
 	__u16 client_port;
 	__u16 server_port;
 	__u32 payload_len;
 	__u32 branch_hash;
 	__u32 ifindex;
 	__u32 pkt_len;        /* captured L2+L3+L4+SQL bytes (0..1514) */
-	__u32 pad_align;
-	__u8  pkt_data[1536]; /* raw frame for zero-RTO post-wake AF_PACKET replay */
+	__u8  addr_family;    /* 4 = IPv4, 6 = IPv6 */
+	__u8  burst_seq;      /* 1..VXPG_MAX_WAKE_BURST frame index within wake burst */
+	__u16 pad_align;
+	__u8  pkt_data[1536]; /* raw L2 frame (0x0800 or 0x86DD) for zero-RTO post-wake AF_PACKET replay */
 };
 
 struct {
@@ -498,21 +508,25 @@ vxpg_hib_intercept_ingress(struct __sk_buff *skb,
 		return bpf_redirect(skb->ifindex, 0);
 	}
 
-	/* Real SQL payload packet (or FIN) on a hibernated connection: capture raw frame into
-	 * BPF_MAP_TYPE_RINGBUF so userspace wakes the VM AND replays the waking packet on wake
-	 * without waiting for client TCP RTO! */
+	/* Real SQL payload packet (or FIN) on a hibernated connection: capture up to
+	 * VXPG_MAX_WAKE_BURST (16) raw frames into BPF_MAP_TYPE_RINGBUF so userspace wakes
+	 * the VM AND replays pipelined multi-packet bursts on wake with 0 TCP RTO! */
 	__sync_fetch_and_add(&val->wake_packets_seen, 1);
-	if (!val->wake_notified) {
+	if (val->wake_notified < VXPG_MAX_WAKE_BURST) {
 		struct hib_wake_event_t *ev = bpf_ringbuf_reserve(&hib_wake_events, sizeof(*ev), 0);
 		if (ev) {
 			ev->ktime_ns = bpf_ktime_get_ns();
 			ev->client_ip = ckey->client_ip;
 			ev->server_ip = ckey->server_ip;
+			__builtin_memset(ev->client_ip6, 0, sizeof(ev->client_ip6));
+			__builtin_memset(ev->server_ip6, 0, sizeof(ev->server_ip6));
 			ev->client_port = ckey->client_port;
 			ev->server_port = ckey->server_port;
 			ev->payload_len = payload_len;
 			ev->branch_hash = branch_hash ? branch_hash : val->branch_hash;
 			ev->ifindex = skb->ifindex;
+			ev->addr_family = VXPG_AF_IPV4;
+			ev->burst_seq = val->wake_notified + 1;
 			ev->pad_align = 0;
 			__u32 copy_len = skb->len;
 			if (copy_len > VXPG_MAX_WAKE_PKT)
@@ -526,15 +540,18 @@ vxpg_hib_intercept_ingress(struct __sk_buff *skb,
 				ev->pkt_len = 0;
 			}
 			bpf_ringbuf_submit(ev, 0);
-			val->wake_notified = 1;
+			val->wake_notified += 1;
 		}
 	}
 	return TCX_DROP;
 }
 
-/* Symmetric IPv6 (fixed 40-byte header) RFC 1122 + RFC 7323 keepalive responder. */
+/* Symmetric IPv6 (fixed 40-byte header) RFC 1122 + RFC 7323 keepalive responder + ringbuf burst wake capture. */
 static __always_inline int
-vxpg_hib_intercept_ingress_v6(struct __sk_buff *skb, struct hib_conn_val_t *val)
+vxpg_hib_intercept_ingress_v6(struct __sk_buff *skb,
+			      const struct hib_conn_key6_t *ckey6,
+			      struct hib_conn_val_t *val,
+			      __u32 branch_hash)
 {
 	if (bpf_skb_pull_data(skb, sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + sizeof(struct tcphdr)) < 0)
 		return TCX_NEXT;
@@ -564,6 +581,37 @@ vxpg_hib_intercept_ingress_v6(struct __sk_buff *skb, struct hib_conn_val_t *val)
 			    (pkt_seq == (val->rcv_nxt - 1U) || (payload_len == 0 && pkt_seq == val->rcv_nxt)));
 	if (!is_keepalive) {
 		__sync_fetch_and_add(&val->wake_packets_seen, 1);
+		if (val->wake_notified < VXPG_MAX_WAKE_BURST) {
+			struct hib_wake_event_t *ev = bpf_ringbuf_reserve(&hib_wake_events, sizeof(*ev), 0);
+			if (ev) {
+				ev->ktime_ns = bpf_ktime_get_ns();
+				ev->client_ip = 0;
+				ev->server_ip = 0;
+				__builtin_memcpy(ev->client_ip6, ckey6->client_ip, 16);
+				__builtin_memcpy(ev->server_ip6, ckey6->server_ip, 16);
+				ev->client_port = ckey6->client_port;
+				ev->server_port = ckey6->server_port;
+				ev->payload_len = payload_len;
+				ev->branch_hash = branch_hash ? branch_hash : val->branch_hash;
+				ev->ifindex = skb->ifindex;
+				ev->addr_family = VXPG_AF_IPV6;
+				ev->burst_seq = val->wake_notified + 1;
+				ev->pad_align = 0;
+				__u32 copy_len = skb->len;
+				if (copy_len > VXPG_MAX_WAKE_PKT)
+					copy_len = VXPG_MAX_WAKE_PKT;
+				if (copy_len >= 74 && copy_len <= VXPG_MAX_WAKE_PKT) {
+					if (bpf_skb_load_bytes(skb, 0, ev->pkt_data, copy_len) == 0)
+						ev->pkt_len = copy_len;
+					else
+						ev->pkt_len = 0;
+				} else {
+					ev->pkt_len = 0;
+				}
+				bpf_ringbuf_submit(ev, 0);
+				val->wake_notified += 1;
+			}
+		}
 		return TCX_DROP;
 	}
 
@@ -872,11 +920,15 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 							ev->ktime_ns = now_ns;
 							ev->client_ip = hkey.client_ip;
 							ev->server_ip = hkey.server_ip;
+							__builtin_memset(ev->client_ip6, 0, sizeof(ev->client_ip6));
+							__builtin_memset(ev->server_ip6, 0, sizeof(ev->server_ip6));
 							ev->client_port = hkey.client_port;
 							ev->server_port = hkey.server_port;
 							ev->payload_len = 0;
 							ev->branch_hash = hs->branch_hash;
 							ev->ifindex = key;
+							ev->addr_family = VXPG_AF_IPV4;
+							ev->burst_seq = 1;
 							ev->pad_align = 0;
 							__u32 copy_len = skb->len;
 							if (copy_len > VXPG_MAX_WAKE_PKT)
@@ -984,7 +1036,12 @@ account_tap_packet(struct __sk_buff *skb, int is_egress)
 		int ok_host_svc = (!is_ipv6 &&
 				   ipv4_daddr_be == bpf_htonl(VXPG_HOST_SVC_IPV4_HOSTORDER) &&
 				   dport == VXPG_HOST_SVC_PORT);
-		if (!ok_host_svc) {
+		int ok_archive_egress = (!is_ipv6 &&
+					 (pol->flags & VXPG_POLICY_FLAG_ALLOW_ARCHIVE_EGRESS) != 0 &&
+					 pol->archive_port != 0 &&
+					 dport == (__u16)pol->archive_port &&
+					 (pol->archive_ipv4 == 0 || ipv4_daddr_be == pol->archive_ipv4));
+		if (!ok_host_svc && !ok_archive_egress) {
 			int ok_outbound_pg = ((pol->flags & VXPG_POLICY_FLAG_ALLOW_OUTBOUND_PG) != 0) &&
 					     (dport == allowed);
 			if (!ok_outbound_pg) {
@@ -1102,7 +1159,7 @@ int vxpg_tcx_hibernate_gate(struct __sk_buff *skb)
 		struct hib_conn_val_t *val6 = bpf_map_lookup_elem(&hibernated_conns6, &ckey6);
 		if (!val6 || !val6->active)
 			return TCX_NEXT;
-		return vxpg_hib_intercept_ingress_v6(skb, val6);
+		return vxpg_hib_intercept_ingress_v6(skb, &ckey6, val6, val6->branch_hash);
 	}
 	if (eth->h_proto != bpf_htons(ETH_P_IP))
 		return TCX_NEXT;

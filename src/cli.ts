@@ -6,6 +6,7 @@ import { runDemo } from "./demo.js";
 import { deployControlPlane } from "./deploy.js";
 import { diffBranches, formatDiffTable } from "./diff.js";
 import { runDoctor } from "./doctor.js";
+import { enableBranchArchive, restoreBranchFromArchive } from "./archive.js";
 import { formatMergeReport, mergeBranch } from "./merge.js";
 import { runShadowGatedMigration, testMigrationOnBranch } from "./migrate.js";
 import { collectProvenance } from "./provenance.js";
@@ -79,6 +80,7 @@ Usage:
   vxpg rollback <name> [pointId] [--no-safety-point]
   vxpg compact <branch> [--idle 120] [--db postgres] [--json]
   vxpg sync-wal <enable|disable> <branch> [--mode hot-standby|wal-disk] [--standby-worker <worker>] [--wal-gib 1]
+  vxpg archive <enable|status|restore> <branch> [--endpoint http://host:9000] [--bucket vxpg] [--prefix <pfx>] [--region auto] [--access-key <ak>] [--secret-key <sk>] [--bearer <tok>] [--allow-egress]
   vxpg policy <branch> <pg-only|observe> [--port 5432] [--allow-outbound-pg]
   vxpg promote <source> [target] [--no-safety-point] [--destroy-old] [--shadow-gate] [--ui-port 7543] [--max-p95-ratio 2.5] [--min-queries 1]
   vxpg move <branch> [--to <worker>] [--held-still-ms 50]
@@ -102,6 +104,8 @@ Usage:
   vxpg prove-density50 [--count 50] [--memory 512] [--rows 200000] [--shared-buffers 128MB] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--out docs/proof-density50.json]
   vxpg prove-hibernate-gate [--probe-url http://127.0.0.1:9464] [--sleep-sec 5] [--out docs/proof-ebpf-hibernate-gate.json]
   vxpg prove-merge [--out docs/proof-live-merge.json]
+  vxpg prove-copy-rescue [--rows 40000] [--out docs/proof-copy-rescue.json]
+  vxpg prove-archive-dr [--probe-url http://127.0.0.1:9464] [--out docs/proof-archive-dr.json]
   vxpg demo [--keep] [--local]
 `);
 }
@@ -647,6 +651,124 @@ async function main(): Promise<void> {
         writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", "utf8");
         console.log(`Saved live branch merge proof JSON (Exp P) to ${out}`);
         if (!res.allPassed) process.exitCode = 1;
+        break;
+      }
+
+      case "prove-copy-rescue": {
+        const out = typeof flags.out === "string" ? flags.out : "docs/proof-copy-rescue.json";
+        const compiled = new URL("../dist-bench/bench/prove-v7.js", import.meta.url).href;
+        const mod = (await import(compiled).catch(() => import(new URL("../bench/prove-v7.ts", import.meta.url).href))) as {
+          runLiveInflightCopyDdlRescueProof: (args: {
+            client: typeof client;
+            store: StateStore;
+            rows?: number;
+          }) => Promise<{ allPassed: boolean }>;
+        };
+        const ver = await client.cluster.version();
+        const provenance = await collectProvenance(client);
+        const res = await mod.runLiveInflightCopyDdlRescueProof({
+          client,
+          store,
+          rows: flags.rows ? Number(flags.rows) : 40_000,
+        });
+        const payload = {
+          timestamp: new Date().toISOString(),
+          commit: provenance.commit,
+          serviceImagesTag: provenance.serviceImagesTag,
+          environment: provenance.environment,
+          clusterBuild: ver.build,
+          clusterRules: ver.rules,
+          inflightCopyRescue: res,
+        };
+        writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", "utf8");
+        console.log(`Saved live in-flight COPY rescue proof JSON (Exp Q) to ${out}`);
+        if (!res.allPassed) process.exitCode = 1;
+        break;
+      }
+
+      case "prove-archive-dr": {
+        const out = typeof flags.out === "string" ? flags.out : "docs/proof-archive-dr.json";
+        const compiled = new URL("../dist-bench/bench/prove-v7.js", import.meta.url).href;
+        const mod = (await import(compiled).catch(() => import(new URL("../bench/prove-v7.ts", import.meta.url).href))) as {
+          runLiveForkFencedArchiveDrProof: (args: {
+            client: typeof client;
+            store: StateStore;
+            ebpfProbeUrl?: string;
+          }) => Promise<{ allPassed: boolean }>;
+        };
+        const ver = await client.cluster.version();
+        const provenance = await collectProvenance(client);
+        const res = await mod.runLiveForkFencedArchiveDrProof({
+          client,
+          store,
+          ebpfProbeUrl: typeof flags["probe-url"] === "string" ? flags["probe-url"] : undefined,
+        });
+        const payload = {
+          timestamp: new Date().toISOString(),
+          commit: provenance.commit,
+          serviceImagesTag: provenance.serviceImagesTag,
+          environment: provenance.environment,
+          clusterBuild: ver.build,
+          clusterRules: ver.rules,
+          forkFencedArchiveDr: res,
+        };
+        writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", "utf8");
+        console.log(`Saved live fork-fenced S3 archival & DR proof JSON (Exp R) to ${out}`);
+        if (!res.allPassed) process.exitCode = 1;
+        break;
+      }
+
+      case "archive": {
+        const sub = positional[1];
+        const name = positional[2];
+        if (!sub || !name || (sub !== "enable" && sub !== "status" && sub !== "restore")) {
+          throw new Error(
+            "Usage: vxpg archive <enable|status|restore> <branch> [--endpoint http://host:9000] [--bucket vxpg] [--prefix <pfx>] [--region auto] [--access-key <ak>] [--secret-key <sk>] [--bearer <tok>]",
+          );
+        }
+        if (sub === "status") {
+          const br = store.requireBranch(name);
+          console.log(JSON.stringify(br.archive ?? { enabled: false, branch: name }, null, 2));
+          break;
+        }
+        const endpoint = typeof flags.endpoint === "string" ? flags.endpoint : (process.env.VXPG_ARCHIVE_ENDPOINT ?? "");
+        const bucket = typeof flags.bucket === "string" ? flags.bucket : (process.env.VXPG_ARCHIVE_BUCKET ?? "");
+        if (!endpoint || !bucket) {
+          throw new Error("vxpg archive enable/restore requires --endpoint and --bucket (or VXPG_ARCHIVE_ENDPOINT / VXPG_ARCHIVE_BUCKET)");
+        }
+        const target = {
+          endpoint,
+          bucket,
+          prefix: typeof flags.prefix === "string" ? flags.prefix : undefined,
+          region: typeof flags.region === "string" ? flags.region : (process.env.VXPG_ARCHIVE_REGION ?? "auto"),
+          accessKey: typeof flags["access-key"] === "string" ? flags["access-key"] : process.env.VXPG_ARCHIVE_ACCESS_KEY,
+          secretKey: typeof flags["secret-key"] === "string" ? flags["secret-key"] : process.env.VXPG_ARCHIVE_SECRET_KEY,
+          bearerToken: typeof flags.bearer === "string" ? flags.bearer : process.env.VXPG_ARCHIVE_BEARER,
+        };
+        if (sub === "enable") {
+          const res = await enableBranchArchive(client, store, name, target);
+          if (flags.json) {
+            console.log(JSON.stringify(res, null, 2));
+          } else {
+            console.log(
+              `Enabled two-layer fork-fenced S3 archival on "${name}" -> ${res.archive.endpoint}/${res.archive.bucket}/${res.archive.prefix} (base=${res.baseBackupBytes} B, sha256=${res.baseBackupSha256.slice(0, 12)}, wal=${res.walSegmentsArchived}, ebpfAllow=${res.ebpfArchiveAllowApplied}, ${res.durationMs} ms)`,
+            );
+          }
+        } else {
+          const res = await restoreBranchFromArchive(client, store, name, target, {
+            allowEgress: Boolean(flags["allow-egress"]),
+            password: typeof flags.password === "string" ? flags.password : undefined,
+            cpus: flags.cpus ? Number(flags.cpus) : undefined,
+            memoryMiB: flags.memory ? Number(flags.memory) : undefined,
+          });
+          if (flags.json) {
+            console.log(JSON.stringify(res, null, 2));
+          } else {
+            console.log(
+              `Restored fresh DR branch "${name}" (${res.branch.machineId}) from S3 archive in ${res.restoreMs} ms (lsn=${res.recoveredLsn}, inRecovery=${res.inRecoveryAfterPromote})`,
+            );
+          }
+        }
         break;
       }
 

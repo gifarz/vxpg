@@ -73,6 +73,7 @@
 #include "catalog/indexing.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_namespace_d.h"
 #include "catalog/pg_tablespace_d.h"
 #include "common/pg_prng.h"
 #include "common/relpath.h"
@@ -110,6 +111,7 @@ PG_FUNCTION_INFO_V1(vxpg_reseed_prng);
 PG_FUNCTION_INFO_V1(vxpg_cow_stats);
 PG_FUNCTION_INFO_V1(vxpg_pagemap_reset);
 PG_FUNCTION_INFO_V1(vxpg_pagemap_breakdown);
+PG_FUNCTION_INFO_V1(vxpg_shared_buffer_vaddrs);
 
 #define VXPG_EPOCH_MMAP_PRIMARY  "/dev/shm/vxpg_fork_epoch"
 #define VXPG_EPOCH_MMAP_FALLBACK "/tmp/vxpg_fork_epoch"
@@ -136,6 +138,7 @@ typedef struct VxpgCowShmem
 	pg_atomic_uint64 last_relallvisible_updates;
 	pg_atomic_uint64 last_index_pages_scanned;
 	pg_atomic_uint64 last_index_tuples_hinted;
+	pg_atomic_uint64 last_posting_lists_hinted;
 	pg_atomic_uint64 last_relations_visited;
 	pg_atomic_uint64 last_elapsed_us;
 } VxpgCowShmem;
@@ -663,6 +666,66 @@ vxpg_heap_page_all_visible(Page page,
 	return true;
 }
 
+/*
+ * Check whether a single heap TID is already resident in shared_buffers and
+ * globally dead (deadlock-free via conditional LW_SHARED, zero disk reads).
+ * Used for both scalar B-tree leaf tuples and PG17 deduplicated posting lists.
+ */
+static bool
+vxpg_heap_tid_is_resident_dead(Relation heapRel,
+							   BlockNumber heapNblocks,
+							   ItemPointer tid,
+							   TransactionId oldestXmin,
+							   uint64 *shared_blks_read)
+{
+	BlockNumber hblk = ItemPointerGetBlockNumber(tid);
+	OffsetNumber hoff = ItemPointerGetOffsetNumber(tid);
+	Buffer		hbuf;
+	bool		is_dead = false;
+
+	if (hblk >= heapNblocks)
+		return false;
+
+	hbuf = vxpg_pin_if_resident(heapRel, MAIN_FORKNUM, hblk, shared_blks_read);
+	if (!BufferIsValid(hbuf))
+		return false;
+
+	if (LWLockConditionalAcquire(BufferDescriptorGetContentLock(GetBufferDescriptor(hbuf - 1)), LW_SHARED))
+	{
+		Page		hpage = BufferGetPage(hbuf);
+
+		if (!PageIsNew(hpage) && PageGetSpecialSize(hpage) == 0 &&
+			hoff >= FirstOffsetNumber && hoff <= PageGetMaxOffsetNumber(hpage))
+		{
+			ItemId		hlp = PageGetItemId(hpage, hoff);
+
+			if (ItemIdIsDead(hlp) || !ItemIdIsUsed(hlp))
+			{
+				is_dead = true;
+			}
+			else if (ItemIdIsNormal(hlp))
+			{
+				HeapTupleData htup;
+
+				htup.t_data = (HeapTupleHeader) PageGetItem(hpage, hlp);
+				htup.t_len = ItemIdGetLength(hlp);
+				htup.t_tableOid = RelationGetRelid(heapRel);
+				ItemPointerSet(&htup.t_self, hblk, hoff);
+
+				if (!HeapTupleIsHotUpdated(&htup) &&
+					HeapTupleSatisfiesVacuum(&htup, oldestXmin, hbuf) == HEAPTUPLE_DEAD)
+				{
+					is_dead = true;
+				}
+			}
+		}
+		LWLockRelease(BufferDescriptorGetContentLock(GetBufferDescriptor(hbuf - 1)));
+	}
+
+	ReleaseBuffer(hbuf);
+	return is_dead;
+}
+
 Datum
 vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 {
@@ -689,6 +752,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	uint64		relallvisible_updates = 0;
 	uint64		index_pages_scanned = 0;
 	uint64		index_tuples_hinted = 0;
+	uint64		posting_lists_hinted = 0;
 	uint64		relations_visited = 0;
 	uint64		shared_blks_read = 0;
 	Snapshot	snap;
@@ -1178,71 +1242,49 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 						{
 							ItemId		iid = PageGetItemId(ipage, off);
 							IndexTuple	itup;
-							ItemPointer tid;
-							BlockNumber hblk;
-							OffsetNumber hoff;
-							Buffer		hbuf;
 
 							if (!ItemIdIsNormal(iid) || ItemIdIsDead(iid))
 								continue;
 
 							itup = (IndexTuple) PageGetItem(ipage, iid);
-							/* Skip posting-list deduplicated tuples for conservative safety. */
 							if (BTreeTupleIsPosting(itup))
-								continue;
-
-							tid = &itup->t_tid;
-							hblk = ItemPointerGetBlockNumber(tid);
-							hoff = ItemPointerGetOffsetNumber(tid);
-							if (hblk >= heapNblocks)
-								continue;
-
-							/* Only inspect already-resident heap pages (zero disk reads, deadlock-free). */
-							hbuf = vxpg_pin_if_resident(heapRel, MAIN_FORKNUM, hblk, &shared_blks_read);
-							if (!BufferIsValid(hbuf))
-								continue;
-
-							if (LWLockConditionalAcquire(BufferDescriptorGetContentLock(GetBufferDescriptor(hbuf - 1)), LW_SHARED))
 							{
-								Page		hpage = BufferGetPage(hbuf);
-								bool		is_dead_entry = false;
+								/*
+								 * PG17 deduplicated B-tree posting list: safe to set LP_DEAD
+								 * on the index ItemId ONLY when EVERY TID in the posting list
+								 * is already resident in shared_buffers and globally dead.
+								 */
+								uint16		nposting = BTreeTupleGetNPosting(itup);
+								bool		all_dead = (nposting > 0);
 
-								if (!PageIsNew(hpage) && PageGetSpecialSize(hpage) == 0 &&
-									hoff >= FirstOffsetNumber && hoff <= PageGetMaxOffsetNumber(hpage))
+								for (uint16 p = 0; p < nposting && all_dead; p++)
 								{
-									ItemId		hlp = PageGetItemId(hpage, hoff);
+									ItemPointer ptid = BTreeTupleGetPostingN(itup, (int) p);
 
-									if (ItemIdIsDead(hlp) || !ItemIdIsUsed(hlp))
-									{
-										is_dead_entry = true;
-									}
-									else if (ItemIdIsNormal(hlp))
-									{
-										HeapTupleData htup;
-
-										htup.t_data = (HeapTupleHeader) PageGetItem(hpage, hlp);
-										htup.t_len = ItemIdGetLength(hlp);
-										htup.t_tableOid = RelationGetRelid(heapRel);
-										ItemPointerSet(&htup.t_self, hblk, hoff);
-
-										if (!HeapTupleIsHotUpdated(&htup) &&
-											HeapTupleSatisfiesVacuum(&htup, oldestXmin, hbuf) == HEAPTUPLE_DEAD)
-										{
-											is_dead_entry = true;
-										}
-									}
+									if (!vxpg_heap_tid_is_resident_dead(heapRel, heapNblocks, ptid,
+																		oldestXmin, &shared_blks_read))
+										all_dead = false;
 								}
-								LWLockRelease(BufferDescriptorGetContentLock(GetBufferDescriptor(hbuf - 1)));
 
-								if (is_dead_entry)
+								if (all_dead)
 								{
 									ItemIdMarkDead(iid);
 									opaque->btpo_flags |= BTP_HAS_GARBAGE;
 									index_tuples_hinted++;
+									posting_lists_hinted++;
 									idx_hinted = true;
 								}
+								continue;
 							}
-							ReleaseBuffer(hbuf);
+
+							if (vxpg_heap_tid_is_resident_dead(heapRel, heapNblocks, &itup->t_tid,
+															   oldestXmin, &shared_blks_read))
+							{
+								ItemIdMarkDead(iid);
+								opaque->btpo_flags |= BTP_HAS_GARBAGE;
+								index_tuples_hinted++;
+								idx_hinted = true;
+							}
 						}
 
 						if (idx_hinted)
@@ -1283,6 +1325,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		pg_atomic_write_u64(&vxpg_shmem->last_relallvisible_updates, relallvisible_updates);
 		pg_atomic_write_u64(&vxpg_shmem->last_index_pages_scanned, index_pages_scanned);
 		pg_atomic_write_u64(&vxpg_shmem->last_index_tuples_hinted, index_tuples_hinted);
+		pg_atomic_write_u64(&vxpg_shmem->last_posting_lists_hinted, posting_lists_hinted);
 		pg_atomic_write_u64(&vxpg_shmem->last_relations_visited, relations_visited);
 		pg_atomic_write_u64(&vxpg_shmem->last_elapsed_us, (uint64) elapsed_us);
 	}
@@ -1302,6 +1345,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					 ",\"relallvisibleUpdates\":" UINT64_FORMAT
 					 ",\"indexPagesScanned\":" UINT64_FORMAT
 					 ",\"indexTuplesHinted\":" UINT64_FORMAT
+					 ",\"postingListsHinted\":" UINT64_FORMAT
 					 ",\"relationsVisited\":" UINT64_FORMAT
 					 ",\"elapsedMs\":%.3f"
 					 ",\"shmemActive\":%s}",
@@ -1318,6 +1362,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					 relallvisible_updates,
 					 index_pages_scanned,
 					 index_tuples_hinted,
+					 posting_lists_hinted,
 					 relations_visited,
 					 (double) elapsed_us / 1000.0,
 					 (vxpg_shmem != NULL) ? "true" : "false");
@@ -1494,6 +1539,240 @@ vxpg_pagemap_breakdown(PG_FUNCTION_ARGS)
 	PG_RETURN_DATUM(DirectFunctionCall1(json_in, CStringGetDatum(out.data)));
 }
 
+typedef struct RelBufEntry
+{
+	RelFileLocator locator;
+	Oid			relid;
+	char		relname[NAMEDATALEN];
+	int		   *buf_indices;
+	int			count;
+	int			cap;
+} RelBufEntry;
+
+static int
+cmp_relbuf_desc(const void *a, const void *b)
+{
+	const RelBufEntry *ra = *(const RelBufEntry *const *) a;
+	const RelBufEntry *rb = *(const RelBufEntry *const *) b;
+
+	if (rb->count != ra->count)
+		return (rb->count > ra->count) ? 1 : -1;
+	return (ra->relid > rb->relid) ? 1 : ((ra->relid < rb->relid) ? -1 : 0);
+}
+
+static void
+vxpg_append_json_escaped(StringInfo out, const char *s)
+{
+	appendStringInfoChar(out, '"');
+	for (const char *p = s; *p != '\0'; p++)
+	{
+		unsigned char c = (unsigned char) *p;
+
+		if (c == '"' || c == '\\')
+		{
+			appendStringInfoChar(out, '\\');
+			appendStringInfoChar(out, (char) c);
+		}
+		else if (c < 0x20)
+		{
+			appendStringInfo(out, "\\u%04x", (unsigned int) c);
+		}
+		else
+		{
+			appendStringInfoChar(out, (char) c);
+		}
+	}
+	appendStringInfoChar(out, '"');
+}
+
+/*
+ * vxpg_shared_buffer_vaddrs():
+ * Exports postmaster PID, BufferBlocks / BufferDescriptors virtual address ranges,
+ * and run-length-encoded resident buffer index ranges per user relation (zero disk
+ * reads). Root vxpg-guest resolves these VAs to guest PFNs (GPAs) via
+ * /proc/<pid>/pagemap and intersects them directly with host /dev/virtax-control
+ * ABI v2 HOLDS dirty page runs — providing hypervisor-verified per-relation CoW
+ * attribution even on stock guest kernels without CONFIG_MEM_SOFT_DIRTY.
+ */
+Datum
+vxpg_shared_buffer_vaddrs(PG_FUNCTION_ARGS)
+{
+	StringInfoData out;
+	long		ps = sysconf(_SC_PAGESIZE);
+	size_t		page_size = (ps > 0) ? (size_t) ps : 4096;
+	size_t		blocks_bytes = (size_t) NBuffers * (size_t) BLCKSZ;
+	size_t		descs_bytes = (size_t) NBuffers * sizeof(BufferDescPadded);
+	HASHCTL		hash_ctl;
+	HTAB	   *rel_htab;
+	Relation	classRel;
+	TableScanDesc scan;
+	HeapTuple	tuple;
+	HASH_SEQ_STATUS hseq;
+	RelBufEntry *entry;
+	RelBufEntry **list = NULL;
+	int			list_len = 0;
+	int			list_cap = 0;
+	int			emit_max = 24;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be superuser to call vxpg_shared_buffer_vaddrs")));
+
+	memset(&hash_ctl, 0, sizeof(hash_ctl));
+	hash_ctl.keysize = sizeof(RelFileLocator);
+	hash_ctl.entrysize = sizeof(RelBufEntry);
+	hash_ctl.hcxt = CurrentMemoryContext;
+	rel_htab = hash_create("vxpg_vaddr_rel_htab", 256, &hash_ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	classRel = table_open(RelationRelationId, AccessShareLock);
+	scan = table_beginscan_catalog(classRel, 0, NULL);
+	while ((tuple = heap_getnext(scan, ForwardScanDirection)) != NULL)
+	{
+		Form_pg_class cf = (Form_pg_class) GETSTRUCT(tuple);
+		RelFileLocator loc;
+		bool		found;
+
+		if (cf->relisshared || cf->relpersistence == RELPERSISTENCE_TEMP)
+			continue;
+		if (cf->relnamespace == PG_CATALOG_NAMESPACE || cf->relnamespace == PG_TOAST_NAMESPACE)
+			continue;
+		if (cf->relkind != RELKIND_RELATION && cf->relkind != RELKIND_MATVIEW && cf->relkind != RELKIND_INDEX)
+			continue;
+		if (!RelFileNumberIsValid(cf->relfilenode))
+			continue;
+
+		loc.spcOid = (cf->reltablespace != InvalidOid) ? cf->reltablespace : MyDatabaseTableSpace;
+		loc.dbOid = MyDatabaseId;
+		loc.relNumber = cf->relfilenode;
+
+		entry = (RelBufEntry *) hash_search(rel_htab, &loc, HASH_ENTER, &found);
+		if (!found)
+		{
+			entry->relid = cf->oid;
+			strlcpy(entry->relname, NameStr(cf->relname), NAMEDATALEN);
+			entry->buf_indices = NULL;
+			entry->count = 0;
+			entry->cap = 0;
+		}
+	}
+	table_endscan(scan);
+	table_close(classRel, AccessShareLock);
+
+	for (int i = 0; i < NBuffers; i++)
+	{
+		BufferDesc *bufHdr = GetBufferDescriptor(i);
+#if PG_VERSION_NUM >= 190000
+		uint64		buf_state;
+#else
+		uint32		buf_state;
+#endif
+		BufferTag	tag;
+		RelFileLocator key_loc;
+
+		CHECK_FOR_INTERRUPTS();
+		buf_state = LockBufHdr(bufHdr);
+		tag = bufHdr->tag;
+		UnlockBufHdr(bufHdr, buf_state);
+
+		if (!(buf_state & BM_VALID) || !(buf_state & BM_TAG_VALID))
+			continue;
+		if (BufTagGetForkNum(&tag) != MAIN_FORKNUM || tag.dbOid != MyDatabaseId)
+			continue;
+
+		key_loc = BufTagGetRelFileLocator(&tag);
+		entry = (RelBufEntry *) hash_search(rel_htab, &key_loc, HASH_FIND, NULL);
+		if (entry == NULL)
+			continue;
+		if (entry->count >= entry->cap)
+		{
+			int new_cap = (entry->cap == 0) ? 64 : (entry->cap * 2);
+			entry->buf_indices = (entry->buf_indices == NULL)
+				? (int *) palloc(sizeof(int) * new_cap)
+				: (int *) repalloc(entry->buf_indices, sizeof(int) * new_cap);
+			entry->cap = new_cap;
+		}
+		entry->buf_indices[entry->count++] = i;
+	}
+
+	hash_seq_init(&hseq, rel_htab);
+	while ((entry = (RelBufEntry *) hash_seq_search(&hseq)) != NULL)
+	{
+		if (entry->count <= 0)
+			continue;
+		if (list_len >= list_cap)
+		{
+			int new_cap = (list_cap == 0) ? 32 : (list_cap * 2);
+			list = (list == NULL)
+				? (RelBufEntry **) palloc(sizeof(RelBufEntry *) * new_cap)
+				: (RelBufEntry **) repalloc(list, sizeof(RelBufEntry *) * new_cap);
+			list_cap = new_cap;
+		}
+		list[list_len++] = entry;
+	}
+	if (list_len > 1)
+		qsort(list, (size_t) list_len, sizeof(RelBufEntry *), cmp_relbuf_desc);
+
+	initStringInfo(&out);
+	appendStringInfo(&out,
+					 "{\"postmasterPid\":%d"
+					 ",\"backendPid\":%d"
+					 ",\"pageBytes\":%zu"
+					 ",\"blockBytes\":%d"
+					 ",\"nBuffers\":%d"
+					 ",\"bufferBlocks\":{\"vaStartHex\":\"0x%llx\",\"bytes\":%zu}"
+					 ",\"bufferDescriptors\":{\"vaStartHex\":\"0x%llx\",\"bytes\":%zu}"
+					 ",\"relations\":[",
+					 (int) PostmasterPid,
+					 (int) getpid(),
+					 page_size,
+					 BLCKSZ,
+					 NBuffers,
+					 (unsigned long long) (uintptr_t) BufferBlocks,
+					 blocks_bytes,
+					 (unsigned long long) (uintptr_t) BufferDescriptors,
+					 descs_bytes);
+
+	for (int r = 0; r < list_len && r < emit_max; r++)
+	{
+		RelBufEntry *re = list[r];
+
+		if (r > 0)
+			appendStringInfoChar(&out, ',');
+		appendStringInfo(&out, "{\"reloid\":%u,\"relname\":", (unsigned int) re->relid);
+		vxpg_append_json_escaped(&out, re->relname);
+		appendStringInfo(&out, ",\"residentBuffers\":%d,\"bufferRuns\":[", re->count);
+
+		int run_start = re->buf_indices[0];
+		int run_len = 1;
+		bool first_run = true;
+
+		for (int k = 1; k < re->count; k++)
+		{
+			if (re->buf_indices[k] == run_start + run_len)
+			{
+				run_len++;
+			}
+			else
+			{
+				if (!first_run)
+					appendStringInfoChar(&out, ',');
+				appendStringInfo(&out, "[%d,%d]", run_start, run_len);
+				first_run = false;
+				run_start = re->buf_indices[k];
+				run_len = 1;
+			}
+		}
+		if (!first_run)
+			appendStringInfoChar(&out, ',');
+		appendStringInfo(&out, "[%d,%d]]}", run_start, run_len);
+	}
+	appendStringInfoString(&out, "]}");
+
+	hash_destroy(rel_htab);
+	PG_RETURN_DATUM(DirectFunctionCall1(json_in, CStringGetDatum(out.data)));
+}
+
 Datum
 vxpg_cow_stats(PG_FUNCTION_ARGS)
 {
@@ -1516,6 +1795,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 	uint64		relallvisible_updates = 0;
 	uint64		idx_scanned = 0;
 	uint64		idx_hinted = 0;
+	uint64		posting_hinted = 0;
 	uint64		rels = 0;
 	uint64		elapsed_us = 0;
 
@@ -1538,6 +1818,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 		relallvisible_updates = pg_atomic_read_u64(&vxpg_shmem->last_relallvisible_updates);
 		idx_scanned = pg_atomic_read_u64(&vxpg_shmem->last_index_pages_scanned);
 		idx_hinted = pg_atomic_read_u64(&vxpg_shmem->last_index_tuples_hinted);
+		posting_hinted = pg_atomic_read_u64(&vxpg_shmem->last_posting_lists_hinted);
 		rels = pg_atomic_read_u64(&vxpg_shmem->last_relations_visited);
 		elapsed_us = pg_atomic_read_u64(&vxpg_shmem->last_elapsed_us);
 	}
@@ -1566,6 +1847,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 ",\"lastRelallvisibleUpdates\":" UINT64_FORMAT
 					 ",\"lastIndexPagesScanned\":" UINT64_FORMAT
 					 ",\"lastIndexTuplesHinted\":" UINT64_FORMAT
+					 ",\"lastPostingListsHinted\":" UINT64_FORMAT
 					 ",\"lastRelationsVisited\":" UINT64_FORMAT
 					 ",\"lastElapsedMs\":%.3f}",
 					 (vxpg_shmem != NULL) ? "true" : "false",
@@ -1590,6 +1872,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 relallvisible_updates,
 					 idx_scanned,
 					 idx_hinted,
+					 posting_hinted,
 					 rels,
 					 (double) elapsed_us / 1000.0);
 

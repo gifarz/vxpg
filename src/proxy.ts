@@ -1,4 +1,4 @@
-import { randomInt, timingSafeEqual } from "node:crypto";
+import { createHash, randomInt, timingSafeEqual } from "node:crypto";
 import { createServer as createTcpServer, type Socket } from "node:net";
 import { createServer as createHttpServer, type ServerResponse } from "node:http";
 import { performance } from "node:perf_hooks";
@@ -27,6 +27,7 @@ import {
   encodeErrorResponse,
   encodeParameterStatus,
   encodeReadyForQuery,
+  encodeSimpleQuery,
   encodeStartupMessage,
   extractPgMessages,
   inspectStartupPacket,
@@ -137,10 +138,14 @@ export interface ForkOffloadRecord {
   at: string;
   branch: string;
   offloadBranch: string;
-  reason: "hint" | "ddl-contention";
+  reason: "hint" | "ddl-contention" | "inflight-copy-rescue";
   forkMs: number;
   queryMs: number;
   sqlPreview: string;
+  rowsDeliveredBeforeRescue?: number;
+  rowsSplicedFromFork?: number;
+  boundaryHashVerified?: boolean;
+  ddlUnblockedMs?: number;
 }
 
 export interface RunningProxy {
@@ -204,6 +209,7 @@ export interface RunningProxy {
     totalAutonomousFailovers: number;
     totalReadRetriesAcrossFailover: number;
     totalForkOffloads: number;
+    totalInflightCopyRescues: number;
     totalCompactsPreservingClients: number;
     totalReaperDeferralsFromEbpf: number;
     totalEbpfRingbufWakes: number;
@@ -309,6 +315,22 @@ export function isAccessExclusiveDdl(sql: string): boolean {
   return /^(?:ALTER\s+TABLE|REINDEX\s+TABLE|CLUSTER\s+|VACUUM\s+FULL|TRUNCATE\s+)/i.test(cleaned);
 }
 
+export function isCopyOutSql(sql: string): boolean {
+  const cleaned = sql.replace(/\/\*[\s\S]*?\*\//g, " ").trim().replace(/;+\s*$/, "");
+  if (!cleaned || cleaned.includes(";")) return false;
+  if (!/^COPY\s+/i.test(cleaned)) return false;
+  if (!/\bTO\s+STDOUT\b/i.test(cleaned)) return false;
+  if (/\bFROM\s+/i.test(cleaned) && !/^COPY\s*\(/i.test(cleaned)) return false;
+  if (
+    /\b(?:random|clock_timestamp|timeofday|txid_current|pg_current_xact_id|nextval|setval|gen_random_uuid)\s*\(/i.test(
+      cleaned,
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function isReadOnlyAnalyticalSql(sql: string): boolean {
   const cleaned = sql.replace(/\/\*[\s\S]*?\*\//g, " ").trim();
   if (!cleaned) return false;
@@ -393,6 +415,36 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   const autonomousFailovers: AutonomousFailoverRecord[] = [];
   const autonomousFailoverWaiters: Array<(rec: AutonomousFailoverRecord) => void> = [];
   const activeDdlCount = new Map<string, number>();
+  interface RescuedCopyForkInfo {
+    offloadName: string;
+    machineId: string;
+    password: string;
+    forkMs: number;
+    ddlUnblockedMs: number;
+    releaseFork: () => Promise<void>;
+  }
+  interface ActiveCopyOutStream {
+    clientId: number;
+    branchName: string;
+    user: string;
+    database: string;
+    clientAppName: string;
+    rawQueryFrame: Buffer;
+    sql: string;
+    conn: PgBackendConnection;
+    copyOutHeaderSeen: boolean;
+    rowsDelivered: number;
+    bytesDelivered: number;
+    lastRowSha256: string;
+    rescueRequested: boolean;
+    pausedAtBoundary: boolean;
+    pauseWaiters: Array<() => void>;
+    rescueSignalResolve: (() => void) | null;
+    rescueSignalPromise: Promise<void>;
+    forkReadyResolve: ((info: RescuedCopyForkInfo | null) => void) | null;
+    forkReadyPromise: Promise<RescuedCopyForkInfo | null>;
+  }
+  const activeCopyStreams = new Map<string, Set<ActiveCopyOutStream>>();
   const forkOffloads: ForkOffloadRecord[] = [];
   const enableForkOffload = opts.enableForkOffload === true;
   const autoFailoverCfg = opts.autoFailover ?? { enabled: false };
@@ -523,6 +575,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
   let totalAutonomousFailovers = 0;
   let totalReadRetriesAcrossFailover = 0;
   let totalForkOffloads = 0;
+  let totalInflightCopyRescues = 0;
   let totalCompactsPreservingClients = 0;
   let totalReaperDeferralsFromEbpf = 0;
   let totalEbpfRingbufWakes = 0;
@@ -1214,6 +1267,104 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     return task;
   };
 
+  const rescueActiveCopyStreamsForDdl = async (
+    branchName: string,
+    victims: ActiveCopyOutStream[],
+  ): Promise<void> => {
+    if (victims.length === 0) return;
+    const tDdl0 = Date.now();
+    for (const v of victims) {
+      v.rescueRequested = true;
+      v.rescueSignalResolve?.();
+    }
+    // Wait briefly for each streaming pump to pause cleanly at its exact delivered row boundary N.
+    await Promise.all(
+      victims.map((v) =>
+        v.pausedAtBoundary
+          ? Promise.resolve()
+          : new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 1500);
+              t.unref?.();
+              v.pauseWaiters.push(() => {
+                clearTimeout(t);
+                resolve();
+              });
+            }),
+      ),
+    );
+
+    const offloadName = `${branchName}-copyrescue-${Date.now().toString(36).slice(-5)}-${randomInt(100, 999)}`;
+    const tFork0 = Date.now();
+    let forked: Awaited<ReturnType<typeof forkBranch>>;
+    try {
+      forked = await forkBranch(client, store, branchName, offloadName, {
+        autoHibernateSec: 60,
+        scrubMode: "none",
+        rotatePassword: false,
+        isolateNetwork: false,
+        allowEgress: false,
+      });
+    } catch {
+      for (const v of victims) {
+        v.forkReadyResolve?.(null);
+      }
+      return;
+    }
+    const forkMs = Date.now() - tFork0;
+
+    // Terminate the primary COPY backends immediately so ALTER TABLE's AccessExclusiveLock
+    // acquires without waiting for the long COPY to drain!
+    await Promise.all(
+      victims.map(async (v) => {
+        const pid = v.conn.backendPid;
+        const secret = v.conn.backendSecret;
+        const mId = v.conn.machineId;
+        if (pid > 0 && secret > 0) {
+          try {
+            const cancelTunnel = await client.machine.tunnel(mId as MachineId, 5432);
+            try {
+              await cancelTunnel.write(encodeCancelRequest(pid, secret));
+              await cancelTunnel.end().catch(() => undefined);
+            } finally {
+              await cancelTunnel.close().catch(() => undefined);
+            }
+          } catch {
+            // best-effort cancel before terminate
+          }
+        }
+        await v.conn.close().catch(() => undefined);
+        if (pid > 0) {
+          await runBranchSQL(client, store, branchName, `SELECT pg_terminate_backend(${pid});`, v.database).catch(
+            () => undefined,
+          );
+        }
+      }),
+    );
+
+    const ddlUnblockedMs = Date.now() - tDdl0;
+    let remaining = victims.length;
+    let destroyPromise: Promise<void> | null = null;
+    const releaseFork = async () => {
+      remaining--;
+      if (remaining <= 0 && !destroyPromise) {
+        destroyPromise = virtaxDestroyBranch(client, store, offloadName).catch(() => undefined);
+      }
+      if (destroyPromise) await destroyPromise;
+    };
+
+    const info: RescuedCopyForkInfo = {
+      offloadName,
+      machineId: forked.branch.machineId,
+      password: forked.branch.password,
+      forkMs,
+      ddlUnblockedMs,
+      releaseFork,
+    };
+    for (const v of victims) {
+      v.forkReadyResolve?.(info);
+    }
+  };
+
   const runOffloadedQueryOnWarmFork = async (
     branchName: string,
     user: string,
@@ -1508,6 +1659,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
     let hasUnsyncedExtended = false;
     let sessionPinnedReason: string | null = null;
     let activeDdlBranch: string | null = null;
+    let activeCopy: ActiveCopyOutStream | null = null;
     let txStatus: "I" | "T" | "E" = "I";
     let backendPumpPromise: Promise<void> | null = null;
 
@@ -1575,6 +1727,14 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       pendingSyncs = 0;
       hasUnsyncedExtended = false;
       setSessionPin(null);
+      if (activeCopy) {
+        const set = activeCopyStreams.get(activeCopy.branchName);
+        set?.delete(activeCopy);
+        if (set && set.size === 0) activeCopyStreams.delete(activeCopy.branchName);
+        activeCopy.pausedAtBoundary = true;
+        for (const w of activeCopy.pauseWaiters.splice(0)) w();
+        activeCopy = null;
+      }
       if (activeDdlBranch) {
         bumpMap(activeDdlCount, activeDdlBranch, -1);
         activeDdlBranch = null;
@@ -1644,19 +1804,170 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
 
     const runBackendPump = async (initialConn: PgBackendConnection, branchName: string): Promise<void> => {
       let conn = initialConn;
+      const performCopyRescueSplice = async (copy: ActiveCopyOutStream): Promise<boolean> => {
+        copy.pausedAtBoundary = true;
+        for (const w of copy.pauseWaiters.splice(0)) w();
+        const forkInfo = await copy.forkReadyPromise;
+        if (!forkInfo) return false;
+
+        const tSplice0 = Date.now();
+        let forkConn: PgBackendConnection | null = null;
+        let rowsSpliced = 0;
+        let boundaryHashVerified = copy.rowsDelivered === 0;
+        try {
+          forkConn = await openBackendConnection(
+            client,
+            forkInfo.machineId,
+            copy.user,
+            copy.database,
+            forkInfo.password,
+            { application_name: `${copy.clientAppName}-copy-rescue` },
+          );
+          // Disable synchronize_seqscans so sequential heap scans on the warm CoW fork start
+          // deterministically at block 0 and match primary's row 1..N byte-for-byte.
+          await forkConn.write(encodeSimpleQuery("SET synchronize_seqscans = off"));
+          while (true) {
+            const sf = await forkConn.readFrame();
+            if (!sf) throw new Error("Copy rescue fork closed during SET synchronize_seqscans");
+            if (sf.type === "Z") break;
+          }
+
+          await forkConn.write(copy.rawQueryFrame);
+          let forkRowsSeen = 0;
+          let boundaryAborted = false;
+          while (!closed) {
+            const ff = await forkConn.readFrame();
+            if (!ff) throw new Error("Copy rescue fork backend closed mid-stream");
+            if (ff.type === "H") {
+              if (!copy.copyOutHeaderSeen) {
+                copy.copyOutHeaderSeen = true;
+                await writeToStream(stream, ff.raw);
+              }
+              continue;
+            }
+            if (ff.type === "d") {
+              forkRowsSeen++;
+              if (forkRowsSeen <= copy.rowsDelivered) {
+                if (forkRowsSeen === copy.rowsDelivered) {
+                  const h = createHash("sha256").update(ff.payload).digest("hex");
+                  if (h !== copy.lastRowSha256) {
+                    boundaryAborted = true;
+                    await writeToStream(
+                      stream,
+                      encodeErrorResponse(
+                        "vxpg in-flight COPY rescue aborted: boundary row SHA-256 mismatch (non-deterministic scan order)",
+                        "40001",
+                        "ERROR",
+                      ),
+                    );
+                    await writeToStream(stream, encodeReadyForQuery("I"));
+                    break;
+                  }
+                  boundaryHashVerified = true;
+                }
+                continue;
+              }
+              await writeToStream(stream, ff.raw);
+              rowsSpliced++;
+              continue;
+            }
+            if (ff.type === "c" && copy.rowsDelivered > 0 && !boundaryHashVerified) {
+              boundaryAborted = true;
+              await writeToStream(
+                stream,
+                encodeErrorResponse(
+                  "vxpg in-flight COPY rescue aborted: fork stream ended before delivered row boundary",
+                  "40001",
+                  "ERROR",
+                ),
+              );
+              await writeToStream(stream, encodeReadyForQuery("I"));
+              break;
+            }
+            await writeToStream(stream, ff.raw);
+            if (ff.type === "Z") {
+              const st = parseReadyForQueryStatus(ff);
+              if (st) txStatus = st;
+              break;
+            }
+          }
+
+          if (!boundaryAborted) {
+            const queryMs = Date.now() - tSplice0;
+            totalForkOffloads++;
+            totalInflightCopyRescues++;
+            forkOffloads.push({
+              at: new Date().toISOString(),
+              branch: branchName,
+              offloadBranch: forkInfo.offloadName,
+              reason: "inflight-copy-rescue",
+              forkMs: forkInfo.forkMs,
+              queryMs,
+              sqlPreview: copy.sql.slice(0, 120),
+              rowsDeliveredBeforeRescue: copy.rowsDelivered,
+              rowsSplicedFromFork: rowsSpliced,
+              boundaryHashVerified,
+              ddlUnblockedMs: forkInfo.ddlUnblockedMs,
+            });
+            emit({
+              type: "fork-offload",
+              branch: branchName,
+              durationMs: forkInfo.forkMs + queryMs,
+              detail: `Rescued in-flight COPY TO STDOUT onto warm CoW fork "${forkInfo.offloadName}" (pre-rescue ${copy.rowsDelivered} rows, spliced ${rowsSpliced} rows, SHA-256 boundary=${boundaryHashVerified}, DDL unblocked in ${forkInfo.ddlUnblockedMs} ms)`,
+            });
+          }
+          return true;
+        } finally {
+          await forkConn?.close().catch(() => undefined);
+          await forkInfo.releaseFork().catch(() => undefined);
+          releasePinned(false);
+        }
+      };
+
       try {
         while (!closed && pinned === conn) {
+          if (activeCopy && activeCopy.rescueRequested) {
+            const spliced = await performCopyRescueSplice(activeCopy);
+            if (spliced) return;
+          }
+
           let frame: PgFrame | null = null;
           let readErr: unknown = null;
+          let wokeForRescue = false;
           try {
-            frame = await conn.readFrame();
+            if (activeCopy && !activeCopy.rescueRequested) {
+              const raced = await Promise.race([
+                conn
+                  .readFrame()
+                  .then((f) => ({ kind: "frame" as const, frame: f }))
+                  .catch(() => ({ kind: "frame" as const, frame: null })),
+                activeCopy.rescueSignalPromise.then(() => ({ kind: "rescue" as const })),
+              ]);
+              if (raced.kind === "rescue") {
+                wokeForRescue = true;
+              } else {
+                frame = raced.frame;
+              }
+            } else {
+              frame = await conn.readFrame();
+            }
           } catch (err) {
             readErr = err;
           }
 
           if (closed) return;
 
+          if (wokeForRescue && activeCopy) {
+            const spliced = await performCopyRescueSplice(activeCopy);
+            if (spliced) return;
+            continue;
+          }
+
           if (!frame || readErr) {
+            if (activeCopy && activeCopy.rescueRequested) {
+              const spliced = await performCopyRescueSplice(activeCopy);
+              if (spliced) return;
+            }
             // If autonomous failover is enabled on a sync-WAL branch, detect primary VMM death
             // immediately and transparently replay ONLY safe single-statement read-only turns
             // (txStatus === 'I', zero bytes forwarded). Mid-flight writes receive clean PG 08006
@@ -1751,6 +2062,31 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
               curPrimaryHasher = new DataRowHasher();
               curPrimarySqlState = null;
               curPrimaryErrorMessage = null;
+            }
+          }
+
+          if (activeCopy) {
+            if (frame.type === "H") {
+              activeCopy.copyOutHeaderSeen = true;
+            } else if (frame.type === "d") {
+              if (activeCopy.rescueRequested) {
+                const spliced = await performCopyRescueSplice(activeCopy);
+                if (spliced) return;
+              }
+              await writeToStream(stream, frame.raw);
+              activeCopy.rowsDelivered++;
+              activeCopy.bytesDelivered += frame.payload.length;
+              activeCopy.lastRowSha256 = createHash("sha256").update(frame.payload).digest("hex");
+              if (activeCopy.rescueRequested) {
+                const spliced = await performCopyRescueSplice(activeCopy);
+                if (spliced) return;
+              }
+              continue;
+            } else if (frame.type === "c" || frame.type === "C" || frame.type === "E" || frame.type === "Z") {
+              const set = activeCopyStreams.get(activeCopy.branchName);
+              set?.delete(activeCopy);
+              if (set && set.size === 0) activeCopyStreams.delete(activeCopy.branchName);
+              activeCopy = null;
             }
           }
 
@@ -1955,6 +2291,22 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
             }
           }
 
+          // If AccessExclusiveLock DDL (ALTER TABLE, etc.) arrives while one or more clients are
+          // mid-flight in COPY ... TO STDOUT holding AccessShareLock, rescue those active streams
+          // onto a warm CoW fork BEFORE forwarding DDL so ALTER TABLE commits immediately with
+          // zero dropped client bytes!
+          if (enableForkOffload && f.type === "Q") {
+            const incomingSql = extractSqlFromFrame(f) ?? "";
+            if (isAccessExclusiveDdl(incomingSql)) {
+              const victims = Array.from(activeCopyStreams.get(branchName) ?? []).filter(
+                (s) => !s.rescueRequested && s.conn.isAlive(),
+              );
+              if (victims.length > 0) {
+                await rescueActiveCopyStreamsForDdl(branchName, victims);
+              }
+            }
+          }
+
           let conn: PgBackendConnection;
           try {
             conn = await ensurePinnedBackend(branchName);
@@ -1971,6 +2323,43 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
             totalQueriesRouted++;
             if (f.type === "Q") {
               const sql = extractSqlFromFrame(f) ?? "";
+              if (enableForkOffload && txStatus === "I" && isCopyOutSql(sql) && !activeCopy) {
+                let rescueSignalResolve: (() => void) | null = null;
+                const rescueSignalPromise = new Promise<void>((res) => {
+                  rescueSignalResolve = res;
+                });
+                let forkReadyResolve: ((info: RescuedCopyForkInfo | null) => void) | null = null;
+                const forkReadyPromise = new Promise<RescuedCopyForkInfo | null>((res) => {
+                  forkReadyResolve = res;
+                });
+                activeCopy = {
+                  clientId,
+                  branchName,
+                  user,
+                  database: targetDb,
+                  clientAppName,
+                  rawQueryFrame: Buffer.from(f.raw),
+                  sql,
+                  conn,
+                  copyOutHeaderSeen: false,
+                  rowsDelivered: 0,
+                  bytesDelivered: 0,
+                  lastRowSha256: "",
+                  rescueRequested: false,
+                  pausedAtBoundary: false,
+                  pauseWaiters: [],
+                  rescueSignalResolve,
+                  rescueSignalPromise,
+                  forkReadyResolve,
+                  forkReadyPromise,
+                };
+                let set = activeCopyStreams.get(branchName);
+                if (!set) {
+                  set = new Set();
+                  activeCopyStreams.set(branchName, set);
+                }
+                set.add(activeCopy);
+              }
               if (enableForkOffload && isAccessExclusiveDdl(sql) && !activeDdlBranch) {
                 activeDdlBranch = branchName;
                 bumpMap(activeDdlCount, branchName, 1);
@@ -2364,7 +2753,18 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
                 .find((l) => l.startsWith("data:"));
               if (!dataLine) continue;
               try {
-                const ev = JSON.parse(dataLine.slice(5).trim()) as { branch?: string; serverIp?: string; payloadLen?: number };
+                const ev = JSON.parse(dataLine.slice(5).trim()) as {
+                  branch?: string;
+                  serverIp?: string;
+                  payloadLen?: number;
+                  addrFamily?: number;
+                  burstSeq?: number;
+                };
+                if (typeof ev.burstSeq === "number" && ev.burstSeq > 1) {
+                  // Frames 2..16 of a pipelined burst are already queued by vxpg-tap-probe for
+                  // ordered zero-RTO AF_PACKET replay; wake was triggered on burstSeq == 1.
+                  continue;
+                }
                 store.reload();
                 let targetBranch = ev.branch;
                 if (!targetBranch && ev.serverIp) {
@@ -2376,7 +2776,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
                   emit({
                     type: "wake-start",
                     branch: targetBranch,
-                    detail: `eBPF BPF_MAP_TYPE_RINGBUF wake trigger (${ev.payloadLen ?? 0}B payload) -> waking hibernated virtax VM`,
+                    detail: `eBPF BPF_MAP_TYPE_RINGBUF ipv${ev.addrFamily ?? 4} wake trigger (${ev.payloadLen ?? 0}B payload) -> waking hibernated virtax VM`,
                   });
                   void ensureAwake(targetBranch).catch(() => undefined);
                 }
@@ -2831,6 +3231,7 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
         totalAutonomousFailovers,
         totalReadRetriesAcrossFailover,
         totalForkOffloads,
+        totalInflightCopyRescues,
         totalCompactsPreservingClients,
         totalReaperDeferralsFromEbpf,
         totalEbpfRingbufWakes,

@@ -33,6 +33,18 @@ export interface BranchSyncWal {
   enabledAt: string;
 }
 
+export interface BranchArchiveConfig {
+  endpoint: string;
+  bucket: string;
+  prefix: string;
+  region?: string;
+  archiveIp?: string;
+  archivePort?: number;
+  baseBackupSha256?: string;
+  baseBackupBytes?: number;
+  enabledAt: string;
+}
+
 export interface BranchRecord {
   name: string;
   machineId: string;
@@ -65,6 +77,7 @@ export interface BranchRecord {
   previousMachineId?: string;
   tapPolicy?: BranchTapPolicy;
   syncWal?: BranchSyncWal;
+  archive?: BranchArchiveConfig;
   forkSnapshotXmax?: string;
   forkLsn?: string;
   forkedAt?: string;
@@ -180,12 +193,41 @@ export interface TableMetric {
   relAllVisible?: number;
 }
 
+export interface GpaPageRun {
+  fromPage: number;
+  pages: number;
+}
+
+export interface RelationGpaSummary {
+  reloid: number;
+  relname: string;
+  residentBuffers: number;
+  gpaPages: number;
+  gpaRuns: GpaPageRun[];
+}
+
+export interface SharedBufferGpaReport {
+  supported: boolean;
+  error?: string;
+  postmasterPid?: number;
+  resolvedPid?: number;
+  pageBytes?: number;
+  blockBytes?: number;
+  nBuffers?: number;
+  bufferBlocksPages?: number;
+  bufferBlocksRuns?: GpaPageRun[];
+  bufferDescPages?: number;
+  bufferDescRuns?: GpaPageRun[];
+  relations?: RelationGpaSummary[];
+}
+
 export interface GuestMetricsResponse {
   machineId: string;
   dbSizeBytes: number;
   activeBackends: number;
   lsn: string;
   tables: TableMetric[];
+  sharedBufferGpa?: SharedBufferGpaReport;
   error?: string;
 }
 

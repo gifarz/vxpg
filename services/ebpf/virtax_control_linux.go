@@ -29,12 +29,12 @@ func readVirtaxKernelABI() uint32 {
 	return uint32(v)
 }
 
-func queryLayerHolds(fd uintptr, layerName string) (runsCount uint64, pagesCount uint64) {
+func queryLayerHoldsRuns(fd uintptr, layerName string) (runs []VirtaxPageRun, totalPages uint64) {
 	if layerName == "" {
-		return 0, 0
+		return nil, 0
 	}
 	capRuns := uint64(256)
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 4; attempt++ {
 		buf := make([]virtaxPagesABI, capRuns)
 		var arg virtaxHoldsABI
 		arg.Layer = encodeFixedCString(layerName)
@@ -47,19 +47,151 @@ func queryLayerHolds(fd uintptr, layerName string) (runsCount uint64, pagesCount
 			continue
 		}
 		if errno != 0 || arg.Failure != 0 {
-			return 0, 0
+			return nil, 0
 		}
 		n := arg.Count
 		if n > capRuns {
 			n = capRuns
 		}
-		var totalPages uint64
+		out := make([]VirtaxPageRun, 0, n)
 		for i := uint64(0); i < n; i++ {
-			totalPages += buf[i].Size
+			// virtax_host.ko HOLDS returns byte-aligned (from, size) runs (worker/kernel/src/pages.rs: Pages::decode).
+			pages := buf[i].Size / VirtaxPageBytes
+			if pages == 0 && buf[i].Size > 0 {
+				pages = 1
+			}
+			if pages > 0 {
+				out = append(out, VirtaxPageRun{
+					FromPage: buf[i].From / VirtaxPageBytes,
+					Pages:    pages,
+				})
+				totalPages += pages
+			}
 		}
-		return n, totalPages
+		return out, totalPages
 	}
-	return 0, 0
+	return nil, 0
+}
+
+func queryLayerHolds(fd uintptr, layerName string) (runsCount uint64, pagesCount uint64) {
+	runs, pages := queryLayerHoldsRuns(fd, layerName)
+	return uint64(len(runs)), pages
+}
+
+// AttributeMachineGpaDirtyPages queries /dev/virtax-control ABI v2 REGIONS + HOLDS
+// for the specified virtax machine's own writable top memory layer and intersects its
+// exact dirty 4 KiB GPA runs with guest-exported PostgreSQL BufferBlocks, BufferDescriptors,
+// and per-relation GPA runs.
+func AttributeMachineGpaDirtyPages(devPath string, req GpaAttributionRequest) GpaAttributionResult {
+	res := GpaAttributionResult{
+		OK:        false,
+		MachineID: req.MachineID,
+	}
+	if devPath == "" {
+		devPath = VirtaxControlDevice
+	}
+	if strings.TrimSpace(req.MachineID) == "" {
+		res.Error = "machineId is required"
+		return res
+	}
+	f, err := os.OpenFile(devPath, os.O_RDWR, 0)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	defer f.Close()
+	fd := f.Fd()
+
+	const pageSize = 512
+	entriesBuf := make([]virtaxListedABI, pageSize)
+	var matched *VirtaxKernelRegion
+	var seenCount uint64
+	for {
+		var regArg virtaxRegionsABI
+		regArg.Entries = uint64(uintptr(unsafe.Pointer(&entriesBuf[0])))
+		regArg.Capacity = pageSize
+		regArg.From = seenCount
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, ioctlVirtaxRegions, uintptr(unsafe.Pointer(&regArg)))
+		if errno != 0 {
+			res.Error = fmt.Sprintf("ioctl REGIONS failed: %v", errno)
+			return res
+		}
+		cnt := int(regArg.Count)
+		if cnt > pageSize {
+			cnt = pageSize
+		}
+		for i := 0; i < cnt; i++ {
+			e := entriesBuf[i]
+			r := VirtaxKernelRegion{
+				Region:    decodeFixedCString(e.Region[:]),
+				OwnLayer:  decodeFixedCString(e.Own[:]),
+				Memory:    decodeFixedCString(e.Memory[:]),
+				SizeBytes: e.Size,
+				HeldBytes: e.Held * VirtaxPageBytes,
+				AwayBytes: e.Away * VirtaxPageBytes,
+				Taken:     e.Taken != 0,
+				Mapped:    e.Mapped != 0,
+			}
+			if strings.Contains(r.Memory, req.MachineID) || strings.Contains(r.OwnLayer, req.MachineID) || strings.Contains(r.Region, req.MachineID) {
+				cp := r
+				matched = &cp
+				break
+			}
+		}
+		seenCount += uint64(cnt)
+		if matched != nil || cnt == 0 || seenCount >= regArg.Total {
+			break
+		}
+	}
+	if matched == nil {
+		res.Error = fmt.Sprintf("no /dev/virtax-control region matched machineId %q", req.MachineID)
+		return res
+	}
+
+	rawRuns, totalDirtyPages := queryLayerHoldsRuns(fd, matched.OwnLayer)
+	holdsRuns, normTotal := normalizePageRuns(rawRuns)
+	if normTotal > 0 {
+		totalDirtyPages = normTotal
+	}
+	_, blkTotal := normalizePageRuns(req.BufferBlocksRuns)
+	_, descTotal := normalizePageRuns(req.BufferDescRuns)
+	blkDirty := IntersectPageRuns(holdsRuns, req.BufferBlocksRuns)
+	descDirty := IntersectPageRuns(holdsRuns, req.BufferDescRuns)
+
+	toMiB := func(pages uint64) float64 {
+		return math.Round((float64(pages*VirtaxPageBytes)/(1024.0*1024.0))*1000) / 1000
+	}
+
+	res.OK = true
+	res.Region = matched.Region
+	res.OwnLayer = matched.OwnLayer
+	res.OwnLayerHoldsRuns = len(holdsRuns)
+	res.OwnLayerDirtyPagesTotal = totalDirtyPages
+	res.OwnLayerDirtyMiBTotal = toMiB(totalDirtyPages)
+	res.BufferBlocksTotalPages = blkTotal
+	res.BufferBlocksDirtyPages = blkDirty
+	res.BufferBlocksDirtyMiB = toMiB(blkDirty)
+	res.BufferDescTotalPages = descTotal
+	res.BufferDescDirtyPages = descDirty
+	res.BufferDescDirtyMiB = toMiB(descDirty)
+
+	if len(req.Relations) > 0 {
+		relOut := make([]GpaRelationDirtyAttribution, 0, len(req.Relations))
+		for _, r := range req.Relations {
+			_, rTotal := normalizePageRuns(r.GpaRuns)
+			rDirty := IntersectPageRuns(holdsRuns, r.GpaRuns)
+			relOut = append(relOut, GpaRelationDirtyAttribution{
+				RelOID:          r.RelOID,
+				RelName:         r.RelName,
+				ResidentBuffers: r.ResidentBuffers,
+				TotalGpaPages:   rTotal,
+				DirtyPages:      rDirty,
+				DirtyMiB:        toMiB(rDirty),
+			})
+		}
+		res.Relations = relOut
+	}
+	return res
 }
 
 // CollectVirtaxControlSnapshot queries /dev/virtax-control directly via Linux ioctl

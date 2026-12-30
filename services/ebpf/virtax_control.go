@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"unsafe"
 )
 
@@ -115,6 +116,127 @@ type VirtaxControlSnapshot struct {
 	DedupRatio        float64              `json:"dedupRatio,omitempty"`
 	Regions           []VirtaxKernelRegion `json:"regions,omitempty"`
 	Error             string               `json:"error,omitempty"`
+}
+
+type VirtaxPageRun struct {
+	FromPage uint64 `json:"fromPage"`
+	Pages    uint64 `json:"pages"`
+}
+
+type GpaRelationInput struct {
+	RelOID          uint32          `json:"reloid,omitempty"`
+	RelName         string          `json:"relname"`
+	ResidentBuffers int             `json:"residentBuffers,omitempty"`
+	GpaPages        uint64          `json:"gpaPages,omitempty"`
+	GpaRuns         []VirtaxPageRun `json:"gpaRuns"`
+}
+
+type GpaAttributionRequest struct {
+	MachineID        string             `json:"machineId"`
+	BufferBlocksRuns []VirtaxPageRun    `json:"bufferBlocksRuns"`
+	BufferDescRuns   []VirtaxPageRun    `json:"bufferDescRuns"`
+	Relations        []GpaRelationInput `json:"relations,omitempty"`
+}
+
+type GpaRelationDirtyAttribution struct {
+	RelOID          uint32  `json:"reloid,omitempty"`
+	RelName         string  `json:"relname"`
+	ResidentBuffers int     `json:"residentBuffers,omitempty"`
+	TotalGpaPages   uint64  `json:"totalGpaPages"`
+	DirtyPages      uint64  `json:"dirtyPages"`
+	DirtyMiB        float64 `json:"dirtyMiB"`
+}
+
+type GpaAttributionResult struct {
+	OK                       bool                          `json:"ok"`
+	Error                    string                        `json:"error,omitempty"`
+	MachineID                string                        `json:"machineId"`
+	Region                   string                        `json:"region,omitempty"`
+	OwnLayer                 string                        `json:"ownLayer,omitempty"`
+	OwnLayerHoldsRuns        int                           `json:"ownLayerHoldsRuns"`
+	OwnLayerDirtyPagesTotal  uint64                        `json:"ownLayerDirtyPagesTotal"`
+	OwnLayerDirtyMiBTotal    float64                       `json:"ownLayerDirtyMiBTotal"`
+	BufferBlocksTotalPages   uint64                        `json:"bufferBlocksTotalPages"`
+	BufferBlocksDirtyPages   uint64                        `json:"bufferBlocksDirtyPages"`
+	BufferBlocksDirtyMiB     float64                       `json:"bufferBlocksDirtyMiB"`
+	BufferDescTotalPages     uint64                        `json:"bufferDescTotalPages"`
+	BufferDescDirtyPages     uint64                        `json:"bufferDescDirtyPages"`
+	BufferDescDirtyMiB       float64                       `json:"bufferDescDirtyMiB"`
+	Relations                []GpaRelationDirtyAttribution `json:"relations,omitempty"`
+}
+
+// normalizePageRuns sorts and merges overlapping or adjacent 4 KiB page runs.
+func normalizePageRuns(in []VirtaxPageRun) ([]VirtaxPageRun, uint64) {
+	if len(in) == 0 {
+		return nil, 0
+	}
+	cp := make([]VirtaxPageRun, 0, len(in))
+	for _, r := range in {
+		if r.Pages > 0 {
+			cp = append(cp, r)
+		}
+	}
+	if len(cp) == 0 {
+		return nil, 0
+	}
+	sort.Slice(cp, func(i, j int) bool {
+		if cp[i].FromPage != cp[j].FromPage {
+			return cp[i].FromPage < cp[j].FromPage
+		}
+		return cp[i].Pages < cp[j].Pages
+	})
+	out := make([]VirtaxPageRun, 0, len(cp))
+	cur := cp[0]
+	for i := 1; i < len(cp); i++ {
+		nxt := cp[i]
+		curEnd := cur.FromPage + cur.Pages
+		if nxt.FromPage <= curEnd {
+			nxtEnd := nxt.FromPage + nxt.Pages
+			if nxtEnd > curEnd {
+				cur.Pages = nxtEnd - cur.FromPage
+			}
+		} else {
+			out = append(out, cur)
+			cur = nxt
+		}
+	}
+	out = append(out, cur)
+	var total uint64
+	for _, r := range out {
+		total += r.Pages
+	}
+	return out, total
+}
+
+// IntersectPageRuns computes the exact number of overlapping 4 KiB pages between
+// two sets of half-open page intervals [FromPage, FromPage+Pages). Used to intersect
+// guest PostgreSQL BufferBlocks/relation GPAs with virtax_host.ko HOLDS dirty runs.
+func IntersectPageRuns(a, b []VirtaxPageRun) uint64 {
+	na, _ := normalizePageRuns(a)
+	nb, _ := normalizePageRuns(b)
+	i, j := 0, 0
+	var overlap uint64
+	for i < len(na) && j < len(nb) {
+		aStart, aEnd := na[i].FromPage, na[i].FromPage+na[i].Pages
+		bStart, bEnd := nb[j].FromPage, nb[j].FromPage+nb[j].Pages
+		lo := aStart
+		if bStart > lo {
+			lo = bStart
+		}
+		hi := aEnd
+		if bEnd < hi {
+			hi = bEnd
+		}
+		if hi > lo {
+			overlap += hi - lo
+		}
+		if aEnd <= bEnd {
+			i++
+		} else {
+			j++
+		}
+	}
+	return overlap
 }
 
 func decodeFixedCString(b []byte) string {

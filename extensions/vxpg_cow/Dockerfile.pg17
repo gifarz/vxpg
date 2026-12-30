@@ -10,7 +10,7 @@ RUN make USE_PGXS=1 with_llvm=no && \
 
 FROM postgres:17-alpine
 
-# Include e2fsprogs (mkfs.ext4/blkid) + util-linux (mount/umount) for standalone VirtaX
+# Include e2fsprogs (mkfs.ext4/blkid) + util-linux (mount/umount) for standalone virtax
 # RPO=0 synchronous WAL Disks, plus iproute2/python3 for in-guest firewall verification.
 RUN apk add --no-cache e2fsprogs util-linux iproute2 python3
 

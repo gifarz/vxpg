@@ -49,7 +49,7 @@ concurrency:
 
 jobs:
   live-kvm-proof:
-    name: Live virtax L1 KVM Proof (Exp A-K, M v4, RFC7323+Replay O, Live Merge P)
+    name: Live virtax L1 KVM Proof (Exp A-K, M v5, Burst O, Merge P, COPY Rescue Q, DR R)
     if: (github.event_name == 'workflow_dispatch' && inputs.run_l1_proof == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -147,6 +147,16 @@ jobs:
           node dist/cli.js prove-merge \
             --out /tmp/ci-live-merge.json | tee /tmp/ci-live-merge.log
 
+          echo "=== Running LIVE In-Flight COPY ... TO STDOUT Warm-Fork Rescue During ALTER TABLE proof (Exp Q) ==="
+          node dist/cli.js prove-copy-rescue \
+            --rows 40000 \
+            --out /tmp/ci-copy-rescue.json | tee /tmp/ci-copy-rescue.log
+
+          echo "=== Running LIVE Two-Layer Fork-Fenced S3 WAL Archival + Fresh-Cluster DR proof (Exp R) ==="
+          node dist/cli.js prove-archive-dr \
+            --probe-url http://127.0.0.1:9464 \
+            --out /tmp/ci-archive-dr.json | tee /tmp/ci-archive-dr.log
+
           echo "=== Live /dev/virtax-control ABI v2 snapshot ==="
           curl -fsS http://127.0.0.1:9464/virtax-control | jq .
           echo "=== Live eBPF TCX tap stats after full proof ==="
@@ -171,7 +181,11 @@ jobs:
             .cowExtensionAndPrng.pressureAndMultiDb.indexOnlyScanWithoutAnalyze == true and
             .cowExtensionAndPrng.pressureAndMultiDb.indexOnlyScanHeapFetches == 0 and
             .cowExtensionAndPrng.pressureAndMultiDb.sharedCatalogBuffersScanned > 0 and
+            .cowExtensionAndPrng.pressureAndMultiDb.postingListsHinted >= 1 and
             .cowExtensionAndPrng.pressureAndMultiDb.opensslReseeds > 0 and
+            .cowExtensionAndPrng.extensionScrub.gpaHoldsAttribution.ok == true and
+            .cowExtensionAndPrng.unfrozen.gpaHoldsAttribution.ok == true and
+            .cowExtensionAndPrng.extensionScrub.gpaHoldsAttribution.bufferBlocksDirtyPages < .cowExtensionAndPrng.unfrozen.gpaHoldsAttribution.bufferBlocksDirtyPages and
             .cowExtensionAndPrng.prngEpochCheck.mmapEpochActive == true and
             .cowExtensionAndPrng.prngEpochCheck.atforkAuthReseeds > 0 and
             .cowExtensionAndPrng.prngEpochCheck.scramNoncesTested >= 10 and
@@ -208,10 +222,11 @@ jobs:
             .vmPhaseAfterWake == "running" and
             .kernelKeepalivesAnswered >= 3 and
             (if .tcpTimestampsEnabled then .rfc7323TimestampsEchoed == true else true end) and
-            .ringbufCapturedBytes >= 54 and
+            .ringbufCapturedBytes >= 2400 and
             .replayedOnWake == true and
-            .wakePacketsReplayed >= 1 and
-            .wakeEventsTotal >= 1 and
+            .multiFrameBurstReplayed == true and
+            .wakePacketsReplayed >= 2 and
+            .wakeEventsTotal >= 2 and
             .proxyRingbufWakes >= 1 and
             .queryDeliveredOnRetransmitAfterWake == true
           ' /tmp/ci-ebpf-hibernate-gate.json >/dev/null
@@ -235,6 +250,36 @@ jobs:
             .xminCasRacePreservedMainValue == true and
             .leakedRehearsalMachines == 0
           ' /tmp/ci-live-merge.json >/dev/null
+          jq -e '
+            .inflightCopyRescue |
+            .allPassed == true and
+            .rowsReceivedByClient == 40000 and
+            .sequentialExactMatch == true and
+            .payloadMd5AllMatched == true and
+            .boundaryHashVerified == true and
+            .rowsDeliveredBeforeRescue >= 1000 and
+            .rowsSplicedFromFork > 0 and
+            .ddlColumnVisibleOnPrimary == true and
+            .sameSocketPostRescueQueryOk == true and
+            .leakedForkBranches == 0
+          ' /tmp/ci-copy-rescue.json >/dev/null
+          jq -e '
+            .forkFencedArchiveDr |
+            .allPassed == true and
+            .walSegmentsArchived >= 2 and
+            .layer1FenceFilePresent == true and
+            .layer1ArchiveCommandDisabled == true and
+            .layer1UploadRefused == true and
+            .layer2RogueUploadBlocked == true and
+            .layer2EbpfDropDelta >= 1 and
+            .forkPoisonObjectsCount == 0 and
+            .restoredInRecovery == false and
+            .restoredRowCount == 150 and
+            .restoredBalanceSum == 200500 and
+            .postBackupUpdateSurvived == true and
+            .amcheckHeapCorruptions == 0 and
+            .amcheckIndexOk == true
+          ' /tmp/ci-archive-dr.json >/dev/null
 
           echo "## Live virtax L1 KVM Proof & Benchmark Summary" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -259,6 +304,10 @@ jobs:
             /tmp/ci-ebpf-hibernate-gate.log
             /tmp/ci-live-merge.json
             /tmp/ci-live-merge.log
+            /tmp/ci-copy-rescue.json
+            /tmp/ci-copy-rescue.log
+            /tmp/ci-archive-dr.json
+            /tmp/ci-archive-dr.log
             /tmp/vxpg-tap-probe.log
           if-no-files-found: ignore
 

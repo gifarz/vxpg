@@ -17,7 +17,10 @@ const (
 	PolicyModeObserve      uint32 = 0
 	PolicyModePgOnlyEgress uint32 = 1
 
-	PolicyFlagAllowOutboundPg uint32 = 1 << 0
+	PolicyFlagAllowOutboundPg    uint32 = 1 << 0
+	PolicyFlagAllowArchiveEgress uint32 = 1 << 1
+
+	MaxWakeBurstFrames = 16
 )
 
 // TapStats matches struct tap_stats_t in vxpg_tap.bpf.c (152 bytes, 8-byte aligned).
@@ -43,7 +46,7 @@ type TapStats struct {
 	LastGuestIPv6          [4]uint32
 }
 
-// TapPolicy matches struct tap_policy_t in vxpg_tap.bpf.c (36 bytes, 4-byte aligned).
+// TapPolicy matches struct tap_policy_t in vxpg_tap.bpf.c (44 bytes, 4-byte aligned).
 type TapPolicy struct {
 	Mode              uint32
 	AllowedPort       uint32
@@ -51,12 +54,23 @@ type TapPolicy struct {
 	Flags             uint32
 	ExpectedGuestIPv6 [4]uint32
 	HasExpectedIPv6   uint32
+	ArchiveIPv4       uint32
+	ArchivePort       uint32
 }
 
 // HibConnKey matches struct hib_conn_key_t in vxpg_tap.bpf.c (16 bytes).
 type HibConnKey struct {
 	ClientIP   uint32
 	ServerIP   uint32
+	ClientPort uint16
+	ServerPort uint16
+	Pad        uint32
+}
+
+// HibConnKey6 matches struct hib_conn_key6_t in vxpg_tap.bpf.c (40 bytes).
+type HibConnKey6 struct {
+	ClientIP   [4]uint32
+	ServerIP   [4]uint32
 	ClientPort uint16
 	ServerPort uint16
 	Pad        uint32
@@ -89,18 +103,22 @@ type HibServerVal struct {
 	BranchHash uint32
 }
 
-// HibWakeEvent matches struct hib_wake_event_t in vxpg_tap.bpf.c (1576 bytes).
+// HibWakeEvent matches struct hib_wake_event_t in vxpg_tap.bpf.c (1608 bytes).
 type HibWakeEvent struct {
 	KtimeNs    uint64
 	ClientIP   uint32
 	ServerIP   uint32
+	ClientIP6  [4]uint32
+	ServerIP6  [4]uint32
 	ClientPort uint16
 	ServerPort uint16
 	PayloadLen uint32
 	BranchHash uint32
 	IfIndex    uint32
 	PktLen     uint32
-	PadAlign   uint32
+	AddrFamily uint8
+	BurstSeq   uint8
+	PadAlign   uint16
 	PktData    [1536]byte
 }
 
@@ -108,6 +126,8 @@ type HibWakeEventRecord struct {
 	At            string `json:"at"`
 	KtimeNs       uint64 `json:"ktimeNs"`
 	Branch        string `json:"branch,omitempty"`
+	AddrFamily    uint8  `json:"addrFamily,omitempty"`
+	BurstSeq      uint8  `json:"burstSeq,omitempty"`
 	ClientIP      string `json:"clientIp"`
 	ServerIP      string `json:"serverIp"`
 	ClientPort    uint16 `json:"clientPort"`
@@ -118,10 +138,19 @@ type HibWakeEventRecord struct {
 	CapturedBytes uint32 `json:"capturedBytes,omitempty"`
 }
 
-// RewriteFrameForServerTap converts an L2+IPv4+TCP frame captured on a client TAP
+// FrameEtherType extracts the big-endian Ethernet EtherType (e.g. 0x0800 IPv4, 0x86DD IPv6).
+func FrameEtherType(frame []byte) uint16 {
+	if len(frame) < 14 {
+		return 0
+	}
+	return binary.BigEndian.Uint16(frame[12:14])
+}
+
+// RewriteFrameForServerTap converts an L2+IPv4/IPv6+TCP frame captured on a client TAP
 // (src=clientMAC, dst=routerMAC) into an egress frame injectable onto the woken
-// PostgreSQL server's TAP (src=routerMAC, dst=serverMAC), decrementing IPv4 TTL
-// by 1 and recomputing the 20-byte RFC 793 IPv4 header checksum.
+// PostgreSQL server's TAP (src=routerMAC, dst=serverMAC):
+//   - IPv4 (0x0800): decrements TTL by 1 and recomputes the 20-byte RFC 793 header checksum.
+//   - IPv6 (0x86DD): decrements Hop Limit by 1 (IPv6 has no L3 header checksum).
 func RewriteFrameForServerTap(orig []byte, serverMAC [6]byte) ([]byte, bool) {
 	if len(orig) < 54 {
 		return nil, false
@@ -129,33 +158,47 @@ func RewriteFrameForServerTap(orig []byte, serverMAC [6]byte) ([]byte, bool) {
 	if (serverMAC[0] | serverMAC[1] | serverMAC[2] | serverMAC[3] | serverMAC[4] | serverMAC[5]) == 0 {
 		return nil, false
 	}
-	if binary.BigEndian.Uint16(orig[12:14]) != 0x0800 {
-		return nil, false
+	ethType := binary.BigEndian.Uint16(orig[12:14])
+	if ethType == 0x0800 {
+		ihl := int(orig[14]&0x0f) * 4
+		if ihl != 20 || len(orig) < 14+ihl+20 {
+			return nil, false
+		}
+		out := make([]byte, len(orig))
+		copy(out, orig)
+		// dst MAC = woken PG VM's eth0 MAC; src MAC = virtax virtual router MAC (was orig dst MAC).
+		copy(out[0:6], serverMAC[:])
+		copy(out[6:12], orig[0:6])
+		if out[22] > 1 {
+			out[22]--
+		}
+		// Recompute RFC 793 IPv4 header checksum over bytes 14..34.
+		out[24] = 0
+		out[25] = 0
+		var sum uint32
+		for i := 14; i < 34; i += 2 {
+			sum += uint32(binary.BigEndian.Uint16(out[i : i+2]))
+		}
+		for sum > 0xffff {
+			sum = (sum & 0xffff) + (sum >> 16)
+		}
+		binary.BigEndian.PutUint16(out[24:26], ^uint16(sum))
+		return out, true
 	}
-	ihl := int(orig[14]&0x0f) * 4
-	if ihl != 20 || len(orig) < 14+ihl+20 {
-		return nil, false
+	if ethType == 0x86DD {
+		if len(orig) < 14+40+20 || (orig[14]>>4) != 6 {
+			return nil, false
+		}
+		out := make([]byte, len(orig))
+		copy(out, orig)
+		copy(out[0:6], serverMAC[:])
+		copy(out[6:12], orig[0:6])
+		if out[21] > 1 {
+			out[21]--
+		}
+		return out, true
 	}
-	out := make([]byte, len(orig))
-	copy(out, orig)
-	// dst MAC = woken PG VM's eth0 MAC; src MAC = virtax virtual router MAC (was orig dst MAC).
-	copy(out[0:6], serverMAC[:])
-	copy(out[6:12], orig[0:6])
-	if out[22] > 1 {
-		out[22]--
-	}
-	// Recompute RFC 793 IPv4 header checksum over bytes 14..34.
-	out[24] = 0
-	out[25] = 0
-	var sum uint32
-	for i := 14; i < 34; i += 2 {
-		sum += uint32(binary.BigEndian.Uint16(out[i : i+2]))
-	}
-	for sum > 0xffff {
-		sum = (sum & 0xffff) + (sum >> 16)
-	}
-	binary.BigEndian.PutUint16(out[24:26], ^uint16(sum))
-	return out, true
+	return nil, false
 }
 
 type TapAttribution struct {

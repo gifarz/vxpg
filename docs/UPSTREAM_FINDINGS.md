@@ -26,7 +26,7 @@ During the design, implementation, and live multi-environment testing of `vxpg` 
 ## 4. `image.point()` (`FromPoint`) `egress: false` Device Spec (`boxd-sh/virtax#2174`)
 
 - **Observed:** On `virtax 0.1.21`, forking or rolling back a branch created on an isolated `egress: false` network re-enabled outbound egress if the `FromPoint` `machine.create()` call omitted `egress: false` on its network device specification.
-- **Upstream status:** Fixed upstream in `virtax 0.1.22` (rules 11) via [`boxd-sh/virtax#2174`](https://github.com/boxd-sh/virtax/issues/2174).
+- **Upstream status:** Reported by `@shiran-yu` and fixed upstream in `virtax 0.1.22` (rules 11) via [`boxd-sh/virtax#2174`](https://github.com/boxd-sh/virtax/issues/2174); regression-guarded in `vxpg`.
 - **Compatibility safeguard:** `vxpg` continues to pass `egress: false` explicitly on every `create`, `fork`, `rollback`, `failover`, and `compact` call so `0.1.21` clusters remain protected, verified live in Experiment J (with a positive `nc -z 127.0.0.1 5432` control).
 
 ## 5. 5-Second `HOOK_BEFORE_CAPTURE` Deadline vs Heavy PostgreSQL `CHECKPOINT`

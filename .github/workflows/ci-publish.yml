@@ -173,20 +173,37 @@ jobs:
             console.log("ZERO_ANALYZE_VM_IOS_AND_PAGEMAP_OK", { vmPagesSet: appScrub.visibilityMapPagesSet, relallvisibleUpdates: appScrub.relallvisibleUpdates, relAllVisible, sharedCat: appScrub.sharedCatalogBuffersScanned, heapFetches: hf, pagemap: pm });
           ' "$APP_SCRUB" "$REL_AV" "$IOS" "$PM"
 
-          # Verify B-tree leaf LP_DEAD hint-bit scrubbing after DELETE without VACUUM
+          # Verify B-tree leaf + PG17 deduplicated posting-list LP_DEAD hint-bit scrubbing after DELETE without VACUUM
           docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c \
-            "DELETE FROM app_items WHERE id <= 500;"
+            "DELETE FROM app_items WHERE id <= 500;
+             CREATE TABLE app_dups (id SERIAL PRIMARY KEY, bucket INT NOT NULL, pad TEXT NOT NULL);
+             CREATE INDEX app_dups_bucket_idx ON app_dups (bucket);
+             INSERT INTO app_dups (bucket, pad) SELECT ((g - 1) % 20) + 1, repeat('d', 40) FROM generate_series(1, 1600) g;
+             DELETE FROM app_dups WHERE bucket <= 10;"
           IDX_SCRUB=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc "SELECT vxpg_scrub_shared_buffers()::text;")
-          echo "B-tree LP_DEAD scrub: $IDX_SCRUB"
+          VADDRS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc "SELECT vxpg_shared_buffer_vaddrs()::text;")
+          echo "B-tree LP_DEAD + posting-list scrub: $IDX_SCRUB"
           node -e '
             const s = JSON.parse(process.argv[1]);
+            const va = JSON.parse(process.argv[2]);
             if (s.sharedBlksRead !== 0) throw new Error("expected 0 disk reads during B-tree scrub");
             if ((s.indexPagesScanned ?? 0) <= 0) throw new Error("expected indexPagesScanned > 0");
             if ((s.indexTuplesHinted ?? 0) < 500) throw new Error("expected >=500 B-tree LP_DEAD indexTuplesHinted, got " + s.indexTuplesHinted);
-            console.log("BTREE_INDEX_SCRUB_OK", { idxPages: s.indexPagesScanned, idxHinted: s.indexTuplesHinted });
-          ' "$IDX_SCRUB"
+            if ((s.postingListsHinted ?? 0) < 1) throw new Error("expected >=1 PG17 B-tree postingListsHinted, got " + s.postingListsHinted);
+            if (!va.postmasterPid || !va.bufferBlocks?.vaStartHex?.startsWith("0x") || !Array.isArray(va.relations) || va.relations.length === 0) {
+              throw new Error("unexpected vxpg_shared_buffer_vaddrs output: " + process.argv[2]);
+            }
+            console.log("BTREE_POSTING_LIST_AND_VADDRS_OK", {
+              idxPages: s.indexPagesScanned,
+              idxHinted: s.indexTuplesHinted,
+              postingListsHinted: s.postingListsHinted,
+              postmasterPid: va.postmasterPid,
+              bufferBlocksVa: va.bufferBlocks.vaStartHex,
+              relationsCount: va.relations.length,
+            });
+          ' "$IDX_SCRUB" "$VADDRS"
 
-          # Verify 0 heap & btree index corruptions via amcheck under data_checksums=on
+          # Verify 0 heap & btree index corruptions via amcheck under data_checksums=on (including posting-list index!)
           CORRUPT_PG=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc \
             "SELECT count(*)::text FROM verify_heapam('ci_rows', true, false);")
           docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -v ON_ERROR_STOP=1 -c \
@@ -194,7 +211,7 @@ jobs:
           CORRUPT_APP=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
             "SELECT count(*)::text FROM verify_heapam('app_items', true, false);")
           docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c \
-            "SELECT bt_index_check('app_items_pkey', true);"
+            "SELECT bt_index_check('app_items_pkey', true); SELECT bt_index_check('app_dups_bucket_idx', true);"
           echo "verify_heapam corruptions: postgres=$CORRUPT_PG appdb=$CORRUPT_APP"
           test "$CORRUPT_PG" = "0"
           test "$CORRUPT_APP" = "0"

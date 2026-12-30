@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"unsafe"
 
 	"github.com/cilium/ebpf"
 )
@@ -204,7 +205,7 @@ func TestCompiledBpfObjectSpecWhenPresent(t *testing.T) {
 		t.Fatalf("unexpected tap_stats map spec: %+v", m)
 	}
 	pm := spec.Maps["tap_policy"]
-	if pm == nil || pm.Type != ebpf.Hash || pm.KeySize != 4 || pm.ValueSize != 36 {
+	if pm == nil || pm.Type != ebpf.Hash || pm.KeySize != 4 || pm.ValueSize != 44 {
 		t.Fatalf("unexpected tap_policy map spec: %+v", pm)
 	}
 	cm := spec.Maps["pg_conntrack"]
@@ -270,5 +271,62 @@ func TestRewriteFrameForServerTap(t *testing.T) {
 	}
 	if uint16(sum) != 0xffff {
 		t.Fatalf("invalid IPv4 header checksum after rewrite: sum=%#x", sum)
+	}
+	if FrameEtherType(rewritten) != 0x0800 {
+		t.Fatalf("expected IPv4 EtherType 0x0800, got 0x%04x", FrameEtherType(rewritten))
+	}
+
+	// Verify dual-stack IPv6 (0x86DD) L2 rewrite + Hop Limit decrement.
+	orig6 := make([]byte, 86)
+	copy(orig6[0:6], []byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01})
+	copy(orig6[6:12], []byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x03})
+	binary.BigEndian.PutUint16(orig6[12:14], 0x86DD)
+	orig6[14] = 0x60 // IPv6 version 6
+	orig6[20] = 6    // Next Header: TCP
+	orig6[21] = 64   // Hop Limit
+	rewritten6, ok6 := RewriteFrameForServerTap(orig6, srvMAC)
+	if !ok6 {
+		t.Fatalf("expected IPv6 RewriteFrameForServerTap to succeed")
+	}
+	if FrameEtherType(rewritten6) != 0x86DD {
+		t.Fatalf("expected IPv6 EtherType 0x86DD, got 0x%04x", FrameEtherType(rewritten6))
+	}
+	if FormatMACFromBPF([6]byte(rewritten6[0:6])) != "02:aa:bb:cc:dd:02" || FormatMACFromBPF([6]byte(rewritten6[6:12])) != "02:00:00:00:00:01" {
+		t.Fatalf("IPv6 MAC rewrite mismatch: dst=%x src=%x", rewritten6[0:6], rewritten6[6:12])
+	}
+	if rewritten6[21] != 63 {
+		t.Fatalf("expected IPv6 HopLimit decremented to 63, got %d", rewritten6[21])
+	}
+	if unsafe.Sizeof(HibWakeEvent{}) != 1608 {
+		t.Fatalf("HibWakeEvent size = %d, want 1608 (must match struct hib_wake_event_t)", unsafe.Sizeof(HibWakeEvent{}))
+	}
+	if unsafe.Sizeof(HibConnKey6{}) != 40 {
+		t.Fatalf("HibConnKey6 size = %d, want 40 (must match struct hib_conn_key6_t)", unsafe.Sizeof(HibConnKey6{}))
+	}
+	if unsafe.Sizeof(TapPolicy{}) != 44 {
+		t.Fatalf("TapPolicy size = %d, want 44 (must match struct tap_policy_t)", unsafe.Sizeof(TapPolicy{}))
+	}
+}
+
+func TestIntersectPageRunsForGpaHoldsAttribution(t *testing.T) {
+	// Unsorted/adjacent HOLDS dirty runs from virtax_host.ko vs guest BufferBlocks GPAs.
+	holds := []VirtaxPageRun{
+		{FromPage: 1000, Pages: 10}, // 1000..1010
+		{FromPage: 1010, Pages: 5},  // merges -> 1000..1015
+		{FromPage: 2000, Pages: 4},  // 2000..2004
+		{FromPage: 500, Pages: 20},  // 500..520
+	}
+	guestRel := []VirtaxPageRun{
+		{FromPage: 515, Pages: 10},  // overlaps 515..520 -> 5 pages
+		{FromPage: 1005, Pages: 20}, // overlaps 1005..1015 -> 10 pages
+		{FromPage: 2002, Pages: 2},  // overlaps 2002..2004 -> 2 pages
+		{FromPage: 3000, Pages: 50}, // no overlap
+	}
+	got := IntersectPageRuns(holds, guestRel)
+	if got != 17 {
+		t.Fatalf("IntersectPageRuns = %d, want 17", got)
+	}
+	if empty := IntersectPageRuns(nil, guestRel); empty != 0 {
+		t.Fatalf("expected 0 overlap on empty holds, got %d", empty)
 	}
 }

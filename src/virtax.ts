@@ -352,6 +352,10 @@ export async function ensureBaseTemplate(
         "shared_buffers=64MB",
         "-c",
         "max_connections=64",
+        "-c",
+        "archive_mode=on",
+        "-c",
+        "archive_command=/bin/true",
         ...(options.logical
           ? [
               "-c",
@@ -1601,6 +1605,9 @@ export async function setHostTapPolicy(
     mode: "pg-only" | "observe";
     allowedPort?: number;
     allowOutboundPg?: boolean;
+    allowArchiveEgress?: boolean;
+    archiveIp?: string;
+    archivePort?: number;
   },
   workerNode?: string,
 ): Promise<unknown> {
@@ -1681,6 +1688,54 @@ export async function disarmHostHibernateGate(
     },
     workerNode,
     timeoutMs: 2500,
+  });
+}
+
+export interface GpaHoldsAttributionResult {
+  ok: boolean;
+  error?: string;
+  machineId: string;
+  region?: string;
+  ownLayer?: string;
+  ownLayerHoldsRuns?: number;
+  ownLayerDirtyPagesTotal?: number;
+  ownLayerDirtyMiBTotal?: number;
+  bufferBlocksTotalPages?: number;
+  bufferBlocksDirtyPages?: number;
+  bufferBlocksDirtyMiB?: number;
+  bufferDescTotalPages?: number;
+  bufferDescDirtyPages?: number;
+  bufferDescDirtyMiB?: number;
+  relations?: Array<{
+    reloid?: number;
+    relname: string;
+    residentBuffers?: number;
+    totalGpaPages: number;
+    dirtyPages: number;
+    dirtyMiB: number;
+  }>;
+}
+
+export async function attributeMachineGpaDirtyPages(
+  req: {
+    machineId: string;
+    bufferBlocksRuns: Array<{ fromPage: number; pages: number }>;
+    bufferDescRuns: Array<{ fromPage: number; pages: number }>;
+    relations?: Array<{
+      reloid?: number;
+      relname: string;
+      residentBuffers?: number;
+      gpaPages?: number;
+      gpaRuns: Array<{ fromPage: number; pages: number }>;
+    }>;
+  },
+  workerNode?: string,
+): Promise<GpaHoldsAttributionResult> {
+  return tapProbeFetchJson<GpaHoldsAttributionResult>("/virtax-control/attribute-gpa", {
+    method: "POST",
+    body: req,
+    workerNode,
+    timeoutMs: 5000,
   });
 }
 

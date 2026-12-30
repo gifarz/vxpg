@@ -1,11 +1,5 @@
-* text=auto
-*.sh text eol=lf
-*.c text eol=lf
-*.h text eol=lf
-*.sql text eol=lf
-*.yml text eol=lf
-*.yaml text eol=lf
-*.toml text eol=lf
-Makefile text eol=lf
-Dockerfile* text eol=lf
-try text eol=lf
+# Mark proof harnesses and static docs site so GitHub Linguist reflects vxpg's
+# C (PG17 extension + CO-RE eBPF), Go (host/guest/netlink), and TS control plane core.
+bench/** linguist-vendored
+site/** linguist-documentation
+docs/** linguist-documentation

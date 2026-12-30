@@ -88,10 +88,15 @@ export async function guestQuery(
 export async function guestMetrics(
   client: Client,
   machineId: string,
+  options: { includeGpa?: boolean; database?: string } = {},
 ): Promise<GuestMetricsResponse> {
+  const payload =
+    options.includeGpa || options.database
+      ? encodeField1String(JSON.stringify(options))
+      : new Uint8Array(0);
   const answer = await client.machine
     .service(machineId as MachineId, GUEST_SERVICE_NAME)
-    .unary("/vxpg.Guest/Metrics", new Uint8Array(0));
+    .unary("/vxpg.Guest/Metrics", payload);
   const json = decodeField1String(answer);
   const parsed = JSON.parse(json) as GuestMetricsResponse;
   if (!parsed.tables) parsed.tables = [];
@@ -113,6 +118,7 @@ export interface CowScrubResult {
   visibilityMapPagesSet?: number;
   indexPagesScanned?: number;
   indexTuplesHinted?: number;
+  postingListsHinted?: number;
   relationsVisited?: number;
   elapsedMs?: number;
   shmemActive?: boolean;

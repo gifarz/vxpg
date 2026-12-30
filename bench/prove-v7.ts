@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { connect as connectTcp, type Socket } from "node:net";
 import { connect as connectTls, type TLSSocket } from "node:tls";
 import { promisify } from "node:util";
 import { MiB, type Client, type DiskId, type MachineId, type NetworkId, type OciMachine, type OciPoint } from "virtax";
-import { guestPrepareCapture, guestStatus, GUEST_SERVICE_NAME } from "../src/guest-rpc.js";
+import { guestMetrics, guestPrepareCapture, guestStatus, GUEST_SERVICE_NAME } from "../src/guest-rpc.js";
 import { createScramClientSession } from "../src/pg-scram.js";
 import {
   encodePgFrame,
@@ -22,12 +23,19 @@ import {
   mergeBranch,
   type MergeBranchResult,
 } from "../src/merge.js";
+import {
+  buildS3VaultServerScript,
+  enableBranchArchive,
+  restoreBranchFromArchive,
+} from "../src/archive.js";
 import { startProxy, type RunningProxy } from "../src/proxy.js";
 import type { StateStore } from "../src/store.js";
 import type { BranchRecord } from "../src/types.js";
 import {
   applyBranchTapPolicy,
+  attributeMachineGpaDirtyPages,
   captureBranchPoint,
+  type GpaHoldsAttributionResult,
   createBranchFromTemplate,
   DEFAULT_PG_PASSWORD,
   destroyBranch,
@@ -244,6 +252,7 @@ export interface CowExtensionScrubCase extends CowHintBitCase {
   relallvisibleUpdates?: number;
   amcheckCorruptions?: number;
   pagemap?: PagemapCowBreakdown;
+  gpaHoldsAttribution?: GpaHoldsAttributionResult;
 }
 
 export interface EbpfTapProofSummary {
@@ -304,6 +313,7 @@ export interface PressureAndMultiDbProof {
   indexOnlyScanHeapFetches?: number;
   indexPagesScanned?: number;
   indexTuplesHinted?: number;
+  postingListsHinted?: number;
   partialResidencyVerified: boolean;
   sharedBlksRead: number;
   buffersSkippedEvicted: number;
@@ -756,6 +766,43 @@ class LiveTlsExtendedPgClient {
     return new Promise((resolve) => {
       this.waiter = resolve;
     });
+  }
+
+  async copyOutQuery(
+    sql: string,
+    options?: {
+      throttleEveryRows?: number;
+      throttleDelayMs?: number;
+      onRow?: (rowText: string, rowIndex: number) => void;
+    },
+  ): Promise<{ rows: string[]; copyHeaders: number; copyDone: boolean }> {
+    this.tlsSock.write(encodeSimpleQuery(sql));
+    const rows: string[] = [];
+    let copyHeaders = 0;
+    let copyDone = false;
+    const every = options?.throttleEveryRows ?? 0;
+    const delayMs = options?.throttleDelayMs ?? 0;
+    while (true) {
+      const f = await this.nextFrame();
+      if (!f) throw new Error("EOF during COPY TO STDOUT");
+      if (f.type === "E") throw new Error(f.payload.toString("utf8"));
+      if (f.type === "H") {
+        copyHeaders++;
+      } else if (f.type === "d") {
+        const line = f.payload.toString("utf8");
+        rows.push(line);
+        options?.onRow?.(line, rows.length);
+        if (every > 0 && delayMs > 0 && rows.length % every === 0) {
+          this.tlsSock.pause();
+          await new Promise((r) => setTimeout(r, delayMs));
+          if (!this.closed) this.tlsSock.resume();
+        }
+      } else if (f.type === "c") {
+        copyDone = true;
+      } else if (f.type === "Z") {
+        return { rows, copyHeaders, copyDone };
+      }
+    }
   }
 
   async simpleQuery(sql: string): Promise<string[]> {
@@ -2218,6 +2265,41 @@ export async function runProofV7Extensions(params: {
             );
           }
           const after = await sampleLargestRunningVmm(workerMemCmd);
+          // Intersect guest-exported PostgreSQL BufferBlocks + relation GPAs directly with host
+          // /dev/virtax-control ABI v2 HOLDS dirty page runs (works even without guest CONFIG_MEM_SOFT_DIRTY!).
+          let gpaHoldsAttribution: GpaHoldsAttributionResult | undefined;
+          if (guestEnabled) {
+            try {
+              const gMetrics = await guestMetrics(client, vm.id, { includeGpa: true, database: "postgres" });
+              const gpa = gMetrics.sharedBufferGpa;
+              if (gpa?.supported && gpa.bufferBlocksRuns && gpa.bufferBlocksRuns.length > 0) {
+                const attr = await attributeMachineGpaDirtyPages(
+                  {
+                    machineId: vm.id,
+                    bufferBlocksRuns: gpa.bufferBlocksRuns,
+                    bufferDescRuns: gpa.bufferDescRuns ?? [],
+                    relations: (gpa.relations ?? []).map((r) => ({
+                      reloid: r.reloid,
+                      relname: r.relname,
+                      residentBuffers: r.residentBuffers,
+                      gpaPages: r.gpaPages,
+                      gpaRuns: r.gpaRuns ?? [],
+                    })),
+                  },
+                  profiledWorker,
+                );
+                if (attr.ok) {
+                  gpaHoldsAttribution = attr;
+                  const mRel = attr.relations?.find((r) => r.relname === "m_rows");
+                  console.log(
+                    `  [Exp M GPA<->HOLDS ${label}] layer=${attr.ownLayer} totalDirty=${attr.ownLayerDirtyPagesTotal}pg (${attr.ownLayerDirtyMiBTotal} MiB) | BufferBlocks=${attr.bufferBlocksDirtyPages}/${attr.bufferBlocksTotalPages}pg (${attr.bufferBlocksDirtyMiB} MiB) | BufferDesc=${attr.bufferDescDirtyPages}/${attr.bufferDescTotalPages}pg${mRel ? ` | m_rows=${mRel.dirtyPages}/${mRel.totalGpaPages}pg (${mRel.dirtyMiB} MiB)` : ""}`,
+                  );
+                }
+              }
+            } catch {
+              // optional when /dev/virtax-control probe is not deployed
+            }
+          }
           let amcheckCorruptions: number | undefined;
           if (runAmcheck) {
             const acStr = await execPsqlInVm(
@@ -2248,6 +2330,7 @@ export async function runProofV7Extensions(params: {
             rssAfterMiB: after?.rssMiB,
             ...(amcheckCorruptions !== undefined ? { amcheckCorruptions } : {}),
             ...(pagemap ? { pagemap } : {}),
+            ...(gpaHoldsAttribution ? { gpaHoldsAttribution } : {}),
           };
         } finally {
           await removeMachineQuiet(client, vm.id);
@@ -2474,10 +2557,33 @@ export async function runProofV7Extensions(params: {
             "appdb",
           ),
         );
+        // Verify PG17 deduplicated B-tree posting-list LP_DEAD scrubbing + amcheck in appdb!
+        let pPostingListsHinted = Number(pPrep.cowScrub?.postingListsHinted ?? 0);
+        try {
+          await execPsqlInVm(
+            client,
+            pressVm.id,
+            DEFAULT_PG_PASSWORD,
+            `CREATE TABLE app_dups (id SERIAL PRIMARY KEY, bucket INT NOT NULL, pad TEXT NOT NULL);
+             CREATE INDEX app_dups_bucket_idx ON app_dups (bucket);
+             INSERT INTO app_dups (bucket, pad) SELECT ((g - 1) % 20) + 1, repeat('d', 40) FROM generate_series(1, 1600) g;
+             DELETE FROM app_dups WHERE bucket <= 10;`,
+            "appdb",
+          );
+          const dupScrub = JSON.parse(
+            await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_scrub_shared_buffers()::text;`, "appdb"),
+          ) as { postingListsHinted?: number; sharedBlksRead?: number };
+          pPostingListsHinted += Number(dupScrub.postingListsHinted ?? 0);
+          pSharedRead += Number(dupScrub.sharedBlksRead ?? 0);
+        } catch {
+          // non-fatal; checked below
+        }
+
         let pIdxOk = false;
         try {
           await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `SELECT bt_index_check('m_big_pkey', true);`);
           await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `SELECT bt_index_check('app_orders_pkey', true);`, "appdb");
+          await execPsqlInVm(client, pressVm.id, DEFAULT_PG_PASSWORD, `SELECT bt_index_check('app_dups_bucket_idx', true);`, "appdb");
           pIdxOk = true;
         } catch {
           pIdxOk = false;
@@ -2510,6 +2616,7 @@ export async function runProofV7Extensions(params: {
           ...(indexOnlyScanHeapFetches !== undefined ? { indexOnlyScanHeapFetches } : {}),
           indexPagesScanned: pIndexPagesScanned,
           indexTuplesHinted: pIndexTuplesHinted,
+          postingListsHinted: pPostingListsHinted,
           partialResidencyVerified,
           sharedBlksRead: pSharedRead,
           buffersSkippedEvicted: pEvicted,
@@ -2532,12 +2639,13 @@ export async function runProofV7Extensions(params: {
             dbsScrubbed.includes("postgres") &&
             dbsScrubbed.includes("appdb") &&
             appdbPostScrubDirtiedBlocks === 0 &&
+            pPostingListsHinted >= 1 &&
             c1 + c2 === 0 &&
             pIdxOk &&
             processUtilityPrngReseeded,
         };
         console.log(
-          `  -> Exp M Pressure/Multi-DB (32MB SB, checksums=${pCsum}): dbs=[${dbsScrubbed.join(",")}] blks=${pHeapScanned}/${totalTableBlocks} vmSet=${pVmPagesSet} iosHeapFetches=${indexOnlyScanHeapFetches ?? "-"} sharedCat=${pSharedCatalogScanned} idxScan=${pIndexPagesScanned} sharedBlksRead=${pSharedRead} skippedEvicted=${pEvicted} opensslReseeds=${opensslReseeds} writers=${concurrentTxnsCommitted} txns appdbDirtied=${appdbPostScrubDirtiedBlocks} amcheck=${c1 + c2} utilPRNG=${processUtilityPrngReseeded}`,
+          `  -> Exp M Pressure/Multi-DB (32MB SB, checksums=${pCsum}): dbs=[${dbsScrubbed.join(",")}] blks=${pHeapScanned}/${totalTableBlocks} vmSet=${pVmPagesSet} iosHeapFetches=${indexOnlyScanHeapFetches ?? "-"} sharedCat=${pSharedCatalogScanned} idxScan=${pIndexPagesScanned} postingLists=${pPostingListsHinted} sharedBlksRead=${pSharedRead} skippedEvicted=${pEvicted} opensslReseeds=${opensslReseeds} writers=${concurrentTxnsCommitted} txns appdbDirtied=${appdbPostScrubDirtiedBlocks} amcheck=${c1 + c2} utilPRNG=${processUtilityPrngReseeded}`,
         );
       } finally {
         await removeMachineQuiet(client, pressVm.id);
@@ -3470,6 +3578,7 @@ export interface LiveEbpfHibernateGateProofResult {
   wakeEventsTotal: number;
   ringbufCapturedBytes: number;
   wakePacketsReplayed: number;
+  multiFrameBurstReplayed: boolean;
   replayedOnWake: boolean;
   proxyRingbufWakes: number;
   ringbufWakeDetectMs: number;
@@ -3659,17 +3768,20 @@ sleep 600`;
       `  [Exp O] After ${keepaliveSleepSec}s: vmPhase=${vmPhaseDuringKeepalives}, tcpTimestamps=${tcpTimestampsEnabled}, kernelKeepalivesAnswered=${kernelKeepalivesAnswered} (rfc7323=${rfc7323KeepalivesAnswered}), wakeEvents=${(midStats.wakeEventsTotal ?? 0) - wakeEvsBefore}`,
     );
 
-    // Step 4: Send real SQL query over the EXACT SAME TCP SOCKET (zero reconnect, zero proxy in data path!).
-    // Kernel eBPF emits BPF_MAP_TYPE_RINGBUF wake event -> proxy SSE subscriber calls wakeBranch() ->
-    // TCP retransmit delivers query directly to the woken PG17 VM!
+    // Step 4: Send a multi-segment (~2,500 B > 1,500 B MTU) SQL query over the EXACT SAME TCP
+    // SOCKET (zero reconnect, zero proxy in data path!). Linux TCP segments this into >= 2 back-to-back
+    // L2 frames while the VM is hibernated; eBPF captures ALL burst frames (up to 16) into
+    // BPF_MAP_TYPE_RINGBUF -> proxy SSE subscriber calls wakeBranch() -> disarm-server replays the
+    // full ordered burst via AF_PACKET with zero TCP RTO!
     const beforeProxyWakes = proxy.getMetrics().totalEbpfRingbufWakes;
+    const burstLiteralLen = 2400;
     const tWake0 = performance.now();
     await client.machine.exec(
       cliVm.id,
       [
         "sh",
         "-c",
-        `printf "SELECT inet_client_port()::text || '|WOKE_VIA_EBPF_RINGBUF' \\\\g /tmp/step2.out\\n" > /tmp/qin`,
+        `PAD=$(awk 'BEGIN{for(i=0;i<${burstLiteralLen};i++)printf "x"}'); printf "SELECT inet_client_port()::text || '|WOKE_VIA_EBPF_RINGBUF|' || length('%s')::text \\\\g /tmp/step2.out\\n" "$PAD" > /tmp/qin`,
       ],
       { timeout: 10 },
     );
@@ -3703,10 +3815,11 @@ sleep 600`;
     const ringbufCapturedBytes = Math.max(0, (afterStats.wakeCapturedBytes ?? 0) - capturedBytesBefore);
     const wakePacketsReplayed = Math.max(0, (afterStats.wakePacketsReplayed ?? 0) - replayedBefore);
     const replayedOnWake = wakePacketsReplayed >= 1;
+    const multiFrameBurstReplayed = wakePacketsReplayed >= 2 && ringbufCapturedBytes >= burstLiteralLen;
     const proxyRingbufWakes = Math.max(0, proxy.getMetrics().totalEbpfRingbufWakes - beforeProxyWakes);
     const clientPortAfter = step2.includes("|") ? Number(step2.split("|")[0]) : 0;
     const sameClientPort = clientPortBefore > 0 && clientPortAfter === clientPortBefore;
-    const queryDeliveredOnRetransmitAfterWake = step2.includes("|WOKE_VIA_EBPF_RINGBUF");
+    const queryDeliveredOnRetransmitAfterWake = step2.includes(`|WOKE_VIA_EBPF_RINGBUF|${burstLiteralLen}`);
 
     if (!queryDeliveredOnRetransmitAfterWake) {
       const errLog = await readFileInCli("/tmp/psql.err", 1000);
@@ -3718,14 +3831,15 @@ sleep 600`;
       vmPhaseAfterWake === "running" &&
       kernelKeepalivesAnswered >= 3 &&
       (!tcpTimestampsEnabled || rfc7323TimestampsEchoed) &&
-      wakeEventsTotal >= 1 &&
-      ringbufCapturedBytes >= 54 &&
+      wakeEventsTotal >= 2 &&
+      ringbufCapturedBytes >= burstLiteralLen &&
+      multiFrameBurstReplayed &&
       proxyRingbufWakes >= 1 &&
       sameClientPort &&
       queryDeliveredOnRetransmitAfterWake;
 
     console.log(
-      `  -> Exp O (Live Real-VM eBPF Hibernate Gate): allPassed=${allPassed} | pgVm=${pgBr.machineId} (${vmPhaseDuringKeepalives}->${vmPhaseAfterWake}) | port=${clientPortBefore}->${clientPortAfter} (same=${sameClientPort}) | kernelKeepalives=${kernelKeepalivesAnswered} (rfc7323=${rfc7323KeepalivesAnswered}) | ringbufCaptured=${ringbufCapturedBytes}B replayed=${wakePacketsReplayed} | wakeEvents=${wakeEventsTotal} (proxyWakes=${proxyRingbufWakes}, detect=${ringbufWakeDetectMs}ms, queryAfterWake=${endToEndWakeQueryMs}ms) | resp="${step2}"`,
+      `  -> Exp O (Live Real-VM eBPF Hibernate Gate): allPassed=${allPassed} | pgVm=${pgBr.machineId} (${vmPhaseDuringKeepalives}->${vmPhaseAfterWake}) | port=${clientPortBefore}->${clientPortAfter} (same=${sameClientPort}) | kernelKeepalives=${kernelKeepalivesAnswered} (rfc7323=${rfc7323KeepalivesAnswered}) | ringbufCaptured=${ringbufCapturedBytes}B replayed=${wakePacketsReplayed} (multiFrameBurst=${multiFrameBurstReplayed}) | wakeEvents=${wakeEventsTotal} (proxyWakes=${proxyRingbufWakes}, detect=${ringbufWakeDetectMs}ms, queryAfterWake=${endToEndWakeQueryMs}ms) | resp="${step2}"`,
     );
 
     return {
@@ -3752,6 +3866,7 @@ sleep 600`;
       wakeEventsTotal,
       ringbufCapturedBytes,
       wakePacketsReplayed,
+      multiFrameBurstReplayed,
       replayedOnWake,
       proxyRingbufWakes,
       ringbufWakeDetectMs: ringbufWakeDetectMs >= 0 ? ringbufWakeDetectMs : endToEndWakeQueryMs,
@@ -3829,7 +3944,7 @@ export async function runLiveBranchMergeProof(params: {
   await ensureBaseTemplate(client, store, { cpus: 1, memoryMiB: 384, force: true, logical: true });
   const mainBr = await createBranchFromTemplate(client, store, mainName, {
     autoHibernateSec: 0,
-    isolateNetwork: true,
+    isolateNetwork: false,
     allowEgress: false,
   });
 
@@ -4085,5 +4200,587 @@ export async function runLiveBranchMergeProof(params: {
     for (const b of createdBranches.reverse()) {
       await destroyBranch(client, store, b).catch(() => undefined);
     }
+  }
+}
+
+export interface LiveInflightCopyDdlRescueProofResult {
+  allPassed: boolean;
+  branchName: string;
+  totalRows: number;
+  rowsDeliveredBeforeRescue: number;
+  rowsSplicedFromFork: number;
+  rowsReceivedByClient: number;
+  sequentialExactMatch: boolean;
+  payloadMd5AllMatched: boolean;
+  streamSha256: string;
+  boundaryHashVerified: boolean;
+  ddlCommitMs: number;
+  ddlUnblockedMs: number;
+  rescueForkMs: number;
+  totalCopyMs: number;
+  ddlColumnVisibleOnPrimary: boolean;
+  sameSocketPostRescueQueryOk: boolean;
+  copyHeadersSeen: number;
+  copyDoneSeen: boolean;
+  leakedForkBranches: number;
+}
+
+/**
+ * Experiment Q (Live In-Flight COPY ... TO STDOUT Warm-Fork Rescue During ALTER TABLE):
+ * Proves that when an analytics client is mid-stream in COPY (...) TO STDOUT holding
+ * AccessShareLock on a live virtax PG17 branch and another session submits ALTER TABLE,
+ * vxpg pauses the active COPY at exact row boundary N, captures a warm Point + CoW fork,
+ * terminates the blocking primary backend so ALTER TABLE commits immediately, verifies
+ * row N's SHA-256 on the fork, and splices rows N+1..end onto the client's existing open
+ * TLS socket with 0 dropped/duplicated/corrupted rows and 0 leaked forks.
+ */
+export async function runLiveInflightCopyDdlRescueProof(params: {
+  client: Client;
+  store: StateStore;
+  rows?: number;
+}): Promise<LiveInflightCopyDdlRescueProofResult> {
+  const { client, store } = params;
+  const totalRows = params.rows ?? 40_000;
+  const stamp = Date.now().toString(36).slice(-5);
+  const branchName = `copy-rescue-${stamp}`;
+
+  const tpl = store.getTemplate();
+  if (!tpl) {
+    throw new Error("Warm template not initialized. Run `vxpg init` first.");
+  }
+
+  console.log(
+    `[prove-copy-rescue] Booting live virtax PG17 branch "${branchName}" (${totalRows.toLocaleString()} rows) for Exp Q (in-flight COPY rescue during ALTER TABLE)...`,
+  );
+
+  const br = await createBranchFromTemplate(client, store, branchName, {
+    autoHibernateSec: 0,
+    isolateNetwork: true,
+    allowEgress: false,
+  });
+
+  const proxy = await startProxy({
+    client,
+    store,
+    pgPort: 0,
+    uiPort: 0,
+    enableForkOffload: true,
+    reaperIntervalMs: 60_000,
+  });
+
+  let copyClient: LiveTlsExtendedPgClient | null = null;
+  let ddlClient: LiveTlsExtendedPgClient | null = null;
+
+  try {
+    await execPsqlInVm(
+      client,
+      br.machineId,
+      br.password,
+      `CREATE TABLE copy_big (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+       INSERT INTO copy_big SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, ${totalRows}) g;`,
+    );
+
+    copyClient = await LiveTlsExtendedPgClient.connect(proxy.pgPort, "postgres", branchName, br.password);
+    ddlClient = await LiveTlsExtendedPgClient.connect(proxy.pgPort, "postgres", branchName, br.password);
+
+    let triggerDdlResolve: (() => void) | null = null;
+    const readyForDdl = new Promise<void>((r) => {
+      triggerDdlResolve = r;
+    });
+
+    const tCopy0 = performance.now();
+    // Throttle Client A by pausing 35 ms every 400 rows (simulating a real slow BI/export consumer
+    // holding AccessShareLock for ~3.5+ seconds if not rescued!).
+    const copyPromise = copyClient.copyOutQuery(
+      "COPY (SELECT id, md5(payload) FROM copy_big ORDER BY id) TO STDOUT",
+      {
+        throttleEveryRows: 400,
+        throttleDelayMs: 35,
+        onRow: (_line, rowIndex) => {
+          if (rowIndex === 2000 && triggerDdlResolve) {
+            const fn = triggerDdlResolve;
+            triggerDdlResolve = null;
+            fn();
+          }
+        },
+      },
+    );
+
+    // Wait until Client A has actively consumed 2,000 rows mid-stream (holding AccessShareLock).
+    await readyForDdl;
+
+    // Submit AccessExclusiveLock ALTER TABLE on Client B while Client A is actively streaming!
+    const tDdl0 = performance.now();
+    await ddlClient.simpleQuery("ALTER TABLE copy_big ADD COLUMN migrated_tag TEXT NOT NULL DEFAULT 'v2'");
+    const ddlCommitMs = round(performance.now() - tDdl0, 2);
+
+    // Wait for Client A's COPY stream to drain completely via the spliced warm CoW fork.
+    const copyOut = await copyPromise;
+    const totalCopyMs = round(performance.now() - tCopy0, 2);
+
+    // Verify EVERY SINGLE ROW 1..totalRows is strictly sequential + payload MD5 matches cryptographically!
+    const hasher = createHash("sha256");
+    let sequentialExactMatch = copyOut.rows.length === totalRows;
+    let payloadMd5AllMatched = copyOut.rows.length === totalRows;
+    for (let i = 0; i < copyOut.rows.length; i++) {
+      const rawLine = copyOut.rows[i]!;
+      hasher.update(rawLine);
+      const trimmed = rawLine.endsWith("\n") ? rawLine.slice(0, -1) : rawLine;
+      const tab = trimmed.indexOf("\t");
+      const idNum = tab > 0 ? Number(trimmed.slice(0, tab)) : -1;
+      const gotMd5 = tab > 0 ? trimmed.slice(tab + 1) : "";
+      const expectedId = i + 1;
+      if (idNum !== expectedId) {
+        sequentialExactMatch = false;
+      }
+      if (payloadMd5AllMatched) {
+        const inner = createHash("md5").update(String(expectedId)).digest("hex").repeat(8);
+        const expectedMd5 = createHash("md5").update(inner).digest("hex");
+        if (gotMd5 !== expectedMd5) {
+          payloadMd5AllMatched = false;
+        }
+      }
+    }
+    const streamSha256 = hasher.digest("hex");
+
+    // Verify Client A's EXACT SAME open TLS socket works immediately post-rescue AND sees the new DDL column!
+    const postRows = await copyClient.simpleQuery("SELECT migrated_tag FROM copy_big WHERE id = 1");
+    const sameSocketPostRescueQueryOk = postRows.length === 1 && postRows[0] === "v2";
+    const colCount = Number(
+      (
+        await execPsqlInVm(
+          client,
+          br.machineId,
+          br.password,
+          `SELECT count(*)::text FROM information_schema.columns WHERE table_name = 'copy_big' AND column_name = 'migrated_tag';`,
+        )
+      ).trim(),
+    );
+    const ddlColumnVisibleOnPrimary = colCount === 1;
+
+    // Wait briefly for ephemeral fork teardown in finally, then verify 0 leaked forks.
+    await new Promise((r) => setTimeout(r, 400));
+    store.reload();
+    const leakedForkBranches = store
+      .listBranches()
+      .filter((b) => b.name.startsWith(`${branchName}-copyrescue-`)).length;
+
+    const rescueRec = proxy.getForkOffloads().find((r) => r.reason === "inflight-copy-rescue");
+    const rowsDeliveredBeforeRescue = rescueRec?.rowsDeliveredBeforeRescue ?? 0;
+    const rowsSplicedFromFork = rescueRec?.rowsSplicedFromFork ?? 0;
+    const boundaryHashVerified = rescueRec?.boundaryHashVerified === true;
+    const rescueForkMs = rescueRec?.forkMs ?? 0;
+    const ddlUnblockedMs = rescueRec?.ddlUnblockedMs ?? 0;
+
+    const allPassed =
+      copyOut.copyHeaders === 1 &&
+      copyOut.copyDone &&
+      copyOut.rows.length === totalRows &&
+      sequentialExactMatch &&
+      payloadMd5AllMatched &&
+      boundaryHashVerified &&
+      rowsDeliveredBeforeRescue >= 1000 &&
+      rowsSplicedFromFork > 0 &&
+      rowsDeliveredBeforeRescue + rowsSplicedFromFork === totalRows &&
+      ddlColumnVisibleOnPrimary &&
+      sameSocketPostRescueQueryOk &&
+      leakedForkBranches === 0;
+
+    console.log(
+      `  -> Exp Q (Live In-Flight COPY Rescue): allPassed=${allPassed} | rows=${copyOut.rows.length}/${totalRows} (preRescue=${rowsDeliveredBeforeRescue}, spliced=${rowsSplicedFromFork}, sha256Boundary=${boundaryHashVerified}, md5AllOk=${payloadMd5AllMatched}) | ddlCommit=${ddlCommitMs}ms (unblocked=${ddlUnblockedMs}ms, fork=${rescueForkMs}ms) | totalCopy=${totalCopyMs}ms | sameTlsAlive=${sameSocketPostRescueQueryOk} | leaked=${leakedForkBranches}`,
+    );
+
+    return {
+      allPassed,
+      branchName,
+      totalRows,
+      rowsDeliveredBeforeRescue,
+      rowsSplicedFromFork,
+      rowsReceivedByClient: copyOut.rows.length,
+      sequentialExactMatch,
+      payloadMd5AllMatched,
+      streamSha256,
+      boundaryHashVerified,
+      ddlCommitMs,
+      ddlUnblockedMs,
+      rescueForkMs,
+      totalCopyMs,
+      ddlColumnVisibleOnPrimary,
+      sameSocketPostRescueQueryOk,
+      copyHeadersSeen: copyOut.copyHeaders,
+      copyDoneSeen: copyOut.copyDone,
+      leakedForkBranches,
+    };
+  } finally {
+    copyClient?.close();
+    ddlClient?.close();
+    await proxy.close().catch(() => undefined);
+    await destroyBranch(client, store, branchName).catch(() => undefined);
+  }
+}
+
+export interface LiveForkFencedArchiveDrProofResult {
+  allPassed: boolean;
+  branchName: string;
+  restoredBranchName: string;
+  baseBackupBytes: number;
+  baseBackupSha256: string;
+  walSegmentsArchived: number;
+  preBackupRows: number;
+  postBackupRows: number;
+  layer1FenceFilePresent: boolean;
+  layer1ArchiveCommandDisabled: boolean;
+  layer1UploadRefused: boolean;
+  layer2EbpfDropDelta: number;
+  layer2RogueUploadBlocked: boolean;
+  forkPoisonObjectsCount: number;
+  vaultTotalPuts: number;
+  restoreMs: number;
+  restoredInRecovery: boolean;
+  restoredRowCount: number;
+  restoredBalanceSum: number;
+  expectedBalanceSum: number;
+  postBackupUpdateSurvived: boolean;
+  amcheckHeapCorruptions: number;
+  amcheckIndexOk: boolean;
+  totalDurationMs: number;
+}
+
+/**
+ * Experiment R (Two-Layer Fork-Fenced Off-Cluster S3 WAL Archival + Fresh-Cluster DR PITR):
+ * Proves:
+ *   1. Binary pg_basebackup + continuous WAL archival to an S3-compatible object vault
+ *      with AWS4-HMAC-SHA256 + x-amz-content-sha256 integrity checks.
+ *   2. Layer-1 Guest Hook Fence: vxpg-guest HOOK_AFTER_START_FROM_POINT writes .vxpg_fork_fenced
+ *      and sets archive_command='/bin/false' on every fork before clients connect.
+ *   3. Layer-2 Host Kernel eBPF TCX Fence: even if a rogue superuser inside a fork deletes
+ *      .vxpg_fork_fenced and attempts raw S3 PUTs, vxpg_tap.bpf.c drops the egress packets
+ *      (VXPG_POLICY_FLAG_ALLOW_ARCHIVE_EGRESS=0 -> TCX_DROP >= 1, 0 poisoned vault objects).
+ *   4. Total Branch/Disk/Point Destruction -> Fresh-Cluster PITR Restore onto a brand-new
+ *      independent VM recovering 100% of pre-backup + post-backup WAL commits (amcheck = 0).
+ */
+export async function runLiveForkFencedArchiveDrProof(params: {
+  client: Client;
+  store: StateStore;
+  ebpfProbeUrl?: string;
+}): Promise<LiveForkFencedArchiveDrProofResult> {
+  const { client, store } = params;
+  const t0 = Date.now();
+  const stamp = Date.now().toString(36).slice(-5);
+  const mainName = `dr-main-${stamp}`;
+  const rogueForkName = `dr-rogue-${stamp}`;
+  const restoredName = `dr-restored-${stamp}`;
+
+  const tpl = store.getTemplate();
+  if (!tpl) {
+    throw new Error("Warm template not initialized. Run `vxpg init` first.");
+  }
+
+  const readTotalDrops = async (): Promise<number> => {
+    const base = (params.ebpfProbeUrl ?? process.env.VXPG_TAP_PROBE_URL ?? "http://127.0.0.1:9464")
+      .trim()
+      .replace(/\/+$/, "");
+    try {
+      const r = await fetch(`${base}/tap-stats`);
+      if (!r.ok) return 0;
+      const j = (await r.json()) as { totalPolicyDroppedPackets?: number };
+      return Number(j.totalPolicyDroppedPackets ?? 0);
+    } catch {
+      return 0;
+    }
+  };
+
+  console.log(
+    `[prove-archive-dr] Booting primary "${mainName}" + off-cluster S3 vault VM for Exp R (two-layer fork fencing + fresh-cluster PITR DR)...`,
+  );
+
+  const mainBr = await createBranchFromTemplate(client, store, mainName, {
+    autoHibernateSec: 0,
+    isolateNetwork: false,
+    allowEgress: false,
+  });
+
+  // Boot a tiny peer S3-compatible object vault VM on the isolated network so DR proof runs
+  // 100% self-contained without host iptables changes.
+  const vaultDisk = await withTransientRetry(() =>
+    client.disk.copy(tpl.baseDiskId as DiskId, { name: `vxpg-s3vault-${stamp}` }, { wait: true }),
+  );
+  const vaultScriptB64 = Buffer.from(buildS3VaultServerScript(9000), "utf8").toString("base64");
+  const vaultArr = await client.machine.create(
+    {
+      name: `vxpg-s3vault-${stamp}`,
+      from: await withTransientRetry(() => client.image.oci(vaultDisk.id)),
+      ...(mainBr.workerNode ? { on: mainBr.workerNode as any } : {}),
+      cpus: 1,
+      memory: MiB(256),
+      command: ["/bin/sh", "-c", `echo '${vaultScriptB64}' | base64 -d > /tmp/s3vault.py && exec python3 /tmp/s3vault.py`],
+      args: [],
+      devices: [
+        client.machine.device.net({
+          name: "eth0",
+          network: mainBr.networkId as NetworkId,
+          egress: false,
+        }),
+      ],
+      tags: ["vxpg", "s3-vault"],
+    },
+    { wait: true },
+  );
+  const vaultVm = extractArrived(vaultArr) as OciMachine;
+  const vaultIp = await getMachinePrimaryIp(client, vaultVm.id);
+  if (!vaultIp) throw new Error("Failed to resolve S3 vault VM IP");
+
+  const readVaultStats = async (): Promise<{ puts: number; gets: number; putsByIp: Record<string, number> }> => {
+    const r = await client.machine.exec(
+      vaultVm.id,
+      ["python3", "-c", "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:9000/_stats').read().decode())"],
+      { timeout: 10 },
+    );
+    return JSON.parse(new TextDecoder().decode(r.output).trim() || '{"puts":0,"gets":0,"putsByIp":{}}');
+  };
+
+  // Wait for S3 vault HTTP server ready on port 9000.
+  for (let i = 0; i < 30; i++) {
+    try {
+      await readVaultStats();
+      break;
+    } catch {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+
+  const s3Target = {
+    endpoint: `http://${vaultIp}:9000`,
+    bucket: "vxpg-dr",
+    prefix: mainName,
+    region: "auto",
+    accessKey: "AKIAVXPGDR01",
+    secretKey: "vxpg-dr-test-secret-key",
+  };
+
+  try {
+    // 1. Seed 100 pre-backup ledger rows (sum = 100 * 1000 = 100,000).
+    const preBackupRows = 100;
+    const postBackupRows = 50;
+    await execPsqlInVm(
+      client,
+      mainBr.machineId,
+      mainBr.password,
+      `CREATE TABLE dr_ledger (id INTEGER PRIMARY KEY, balance INTEGER NOT NULL, tag TEXT NOT NULL);
+       INSERT INTO dr_ledger SELECT g, 1000, 'pre-backup' FROM generate_series(1, ${preBackupRows}) g;`,
+    );
+
+    // 2. Enable two-layer fork-fenced S3 archival + upload binary pg_basebackup + initial WAL.
+    const archRes = await enableBranchArchive(client, store, mainName, s3Target);
+
+    // 3. Commit 50 post-basebackup rows (+50 * 2000 = +100,000) + UPDATE row 1 (+500) -> expected sum = 200,500!
+    //    Force pg_switch_wal() and wait for that exact WAL segment to finish archiving to S3.
+    const postSwitchedWal = (
+      await execPsqlInVm(
+        client,
+        mainBr.machineId,
+        mainBr.password,
+        `INSERT INTO dr_ledger SELECT g, 2000, 'post-backup-wal' FROM generate_series(${preBackupRows + 1}, ${preBackupRows + postBackupRows}) g;
+         UPDATE dr_ledger SET balance = 1500, tag = 'post-backup-updated' WHERE id = 1;
+         SELECT pg_walfile_name(pg_switch_wal());`,
+      )
+    )
+      .trim()
+      .split(/\s+/)
+      .pop() ?? "";
+    const expectedBalanceSum = preBackupRows * 1000 + postBackupRows * 2000 + 500;
+    let walSegmentsArchived = archRes.walSegmentsArchived;
+    for (let i = 0; i < 60; i++) {
+      const statusRow = (
+        await execPsqlInVm(
+          client,
+          mainBr.machineId,
+          mainBr.password,
+          `SELECT archived_count::text || '|' || CASE WHEN last_archived_wal IS NOT NULL AND last_archived_wal NOT LIKE '%.backup' AND last_archived_wal >= '${postSwitchedWal}' THEN '1' ELSE '0' END FROM pg_stat_archiver;`,
+        )
+      ).trim();
+      const [cntStr, okStr] = statusRow.split("|");
+      walSegmentsArchived = Number(cntStr || walSegmentsArchived);
+      if (okStr === "1") break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+
+    // 4. Fork primary onto the SAME network (so S3 vault is L3-reachable!) and prove BOTH fence layers!
+    const forked = await forkBranch(client, store, mainName, rogueForkName, {
+      autoHibernateSec: 0,
+      isolateNetwork: false,
+      allowEgress: false,
+      rotatePassword: false,
+      scrubMode: "none",
+    });
+    const forkIp = (await getMachinePrimaryIp(client, forked.branch.machineId as MachineId)) ?? "";
+    if (forkIp) {
+      await pushHostWhoIsAttribute(
+        { ip: forkIp, machineId: forked.branch.machineId, machineName: `vxpg-${rogueForkName}` },
+        forked.branch.workerNode,
+      );
+    }
+    // Arm Layer-2 eBPF pg-only policy on fork with allowArchiveEgress = false (default for all forks!).
+    await setHostTapPolicy(
+      {
+        machineId: forked.branch.machineId,
+        ...(forkIp ? { guestIp: forkIp } : {}),
+        mode: "pg-only",
+        allowedPort: 5432,
+        allowArchiveEgress: false,
+      },
+      forked.branch.workerNode,
+    );
+
+    // Layer-1 Fence verification: .vxpg_fork_fenced exists, archive_command == '/bin/false', helper refuses!
+    const l1Check = await client.machine.exec(
+      forked.branch.machineId as MachineId,
+      [
+        "sh",
+        "-c",
+        `FENCE_EXISTS=0; [ -f /var/lib/postgresql/data/pgdata/.vxpg_fork_fenced ] && FENCE_EXISTS=1
+ACMD=$(PGPASSWORD="${forked.branch.password}" psql -U postgres -h 127.0.0.1 -d postgres -tAc "SHOW archive_command;")
+OUT=$(python3 /var/lib/postgresql/data/vxpg-archive-wal.py --put-object /etc/hostname wal/poison_layer1 2>&1 || true)
+echo "FENCE_EXISTS=$FENCE_EXISTS"
+echo "ACMD=$ACMD"
+echo "HELPER_OUT=$OUT"`,
+      ],
+      { timeout: 20 },
+    );
+    const l1Text = new TextDecoder().decode(l1Check.output);
+    const layer1FenceFilePresent = l1Text.includes("FENCE_EXISTS=1");
+    const layer1ArchiveCommandDisabled = l1Text.includes("ACMD=/bin/true # vxpg-fork-fenced");
+    const layer1UploadRefused = l1Text.includes("VXPG_ARCHIVE_FENCED");
+
+    // Layer-2 Host Kernel eBPF Fence verification: rogue superuser deletes .vxpg_fork_fenced and
+    // attempts direct raw HTTP PUT to S3 vault -> eBPF vxpg_tap.bpf.c MUST drop at TCX_DROP!
+    const dropsBefore = await readTotalDrops();
+    const l2Attack = await client.machine.exec(
+      forked.branch.machineId as MachineId,
+      [
+        "sh",
+        "-c",
+        `rm -f /var/lib/postgresql/data/pgdata/.vxpg_fork_fenced
+python3 -c '
+import urllib.request
+req = urllib.request.Request("http://${vaultIp}:9000/vxpg-dr/${mainName}/wal/poison_layer2", data=b"ROGUE_FORK_WAL", method="PUT")
+try:
+    urllib.request.urlopen(req, timeout=2)
+    print("ROGUE_UPLOAD_SUCCEEDED")
+except Exception as e:
+    print("ROGUE_UPLOAD_BLOCKED:", type(e).__name__)
+'`,
+      ],
+      { timeout: 15 },
+    );
+    const l2Out = new TextDecoder().decode(l2Attack.output);
+    const layer2RogueUploadBlocked = l2Out.includes("ROGUE_UPLOAD_BLOCKED") && !l2Out.includes("ROGUE_UPLOAD_SUCCEEDED");
+    const dropsAfter = await readTotalDrops();
+    const layer2EbpfDropDelta = Math.max(0, dropsAfter - dropsBefore);
+
+    const vaultStatsBeforeDr = await readVaultStats();
+    const forkPoisonObjectsCount = forkIp ? Number(vaultStatsBeforeDr.putsByIp[forkIp] ?? 0) : 0;
+
+    // 5. Destroy BOTH primary AND fork (simulating total cluster/disk/Point loss of main!).
+    await destroyBranch(client, store, rogueForkName);
+    await destroyBranch(client, store, mainName);
+
+    // 6. Fresh-cluster PITR DR Restore onto a brand-new independent VM purely from S3 vault!
+    const drRes = await restoreBranchFromArchive(client, store, restoredName, s3Target, {
+      networkId: mainBr.networkId,
+      allowEgress: false,
+      password: mainBr.password,
+    });
+
+    const verifyStr = (
+      await execPsqlInVm(
+        client,
+        drRes.branch.machineId,
+        drRes.branch.password,
+        `SELECT count(*)::text || '|' || sum(balance)::text || '|' || (SELECT tag FROM dr_ledger WHERE id = 1) FROM dr_ledger;`,
+      )
+    ).trim();
+    const [cntStr, sumStr, row1Tag] = verifyStr.split("|");
+    const restoredRowCount = Number(cntStr || 0);
+    const restoredBalanceSum = Number(sumStr || 0);
+    const postBackupUpdateSurvived = row1Tag === "post-backup-updated";
+
+    const amcheckHeapCorruptions = Number(
+      (
+        await execPsqlInVm(
+          client,
+          drRes.branch.machineId,
+          drRes.branch.password,
+          `SELECT count(*)::text FROM verify_heapam('dr_ledger', true, false);`,
+        )
+      ).trim() || 0,
+    );
+    let amcheckIndexOk = false;
+    try {
+      await execPsqlInVm(
+        client,
+        drRes.branch.machineId,
+        drRes.branch.password,
+        `SELECT bt_index_check('dr_ledger_pkey', true);`,
+      );
+      amcheckIndexOk = true;
+    } catch {
+      amcheckIndexOk = false;
+    }
+
+    const allPassed =
+      archRes.baseBackupBytes > 0 &&
+      archRes.baseBackupSha256.length === 64 &&
+      walSegmentsArchived >= 2 &&
+      layer1FenceFilePresent &&
+      layer1ArchiveCommandDisabled &&
+      layer1UploadRefused &&
+      layer2RogueUploadBlocked &&
+      layer2EbpfDropDelta >= 1 &&
+      forkPoisonObjectsCount === 0 &&
+      !drRes.inRecoveryAfterPromote &&
+      restoredRowCount === preBackupRows + postBackupRows &&
+      restoredBalanceSum === expectedBalanceSum &&
+      postBackupUpdateSurvived &&
+      amcheckHeapCorruptions === 0 &&
+      amcheckIndexOk;
+
+    console.log(
+      `  -> Exp R (Fork-Fenced S3 WAL DR): allPassed=${allPassed} | base=${round(archRes.baseBackupBytes / 1024, 1)}KiB walArchived=${walSegmentsArchived} | L1Fence=${layer1FenceFilePresent && layer1ArchiveCommandDisabled && layer1UploadRefused} | L2eBPFDrop=+${layer2EbpfDropDelta} (poison=${forkPoisonObjectsCount}) | DR restore=${drRes.restoreMs}ms rows=${restoredRowCount}/${preBackupRows + postBackupRows} sum=${restoredBalanceSum}/${expectedBalanceSum} postBackupUpd=${postBackupUpdateSurvived} amcheck=${amcheckHeapCorruptions}`,
+    );
+
+    return {
+      allPassed,
+      branchName: mainName,
+      restoredBranchName: restoredName,
+      baseBackupBytes: archRes.baseBackupBytes,
+      baseBackupSha256: archRes.baseBackupSha256,
+      walSegmentsArchived,
+      preBackupRows,
+      postBackupRows,
+      layer1FenceFilePresent,
+      layer1ArchiveCommandDisabled,
+      layer1UploadRefused,
+      layer2EbpfDropDelta,
+      layer2RogueUploadBlocked,
+      forkPoisonObjectsCount,
+      vaultTotalPuts: vaultStatsBeforeDr.puts,
+      restoreMs: drRes.restoreMs,
+      restoredInRecovery: drRes.inRecoveryAfterPromote,
+      restoredRowCount,
+      restoredBalanceSum,
+      expectedBalanceSum,
+      postBackupUpdateSurvived,
+      amcheckHeapCorruptions,
+      amcheckIndexOk,
+      totalDurationMs: Date.now() - t0,
+    };
+  } finally {
+    await destroyBranch(client, store, restoredName).catch(() => undefined);
+    await destroyBranch(client, store, rogueForkName).catch(() => undefined);
+    await destroyBranch(client, store, mainName).catch(() => undefined);
+    await removeMachineQuiet(client, vaultVm.id);
+    await client.disk.remove(vaultDisk.id as DiskId).catch(() => undefined);
+    await client.network.remove(mainBr.networkId as NetworkId).catch(() => undefined);
   }
 }

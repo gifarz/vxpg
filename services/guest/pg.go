@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -45,6 +47,7 @@ type cowScrubResult struct {
 	RelallvisibleUpdates        int64    `json:"relallvisibleUpdates,omitempty"`
 	IndexPagesScanned           int64    `json:"indexPagesScanned,omitempty"`
 	IndexTuplesHinted           int64    `json:"indexTuplesHinted,omitempty"`
+	PostingListsHinted          int64    `json:"postingListsHinted,omitempty"`
 	RelationsVisited            int64    `json:"relationsVisited,omitempty"`
 	ElapsedMs                   float64  `json:"elapsedMs,omitempty"`
 	ShmemActive                 bool     `json:"shmemActive,omitempty"`
@@ -62,6 +65,7 @@ type forkAudit struct {
 	WriteProbeOK          bool     `json:"writeProbeOk"`
 	PrngEpochBumped       bool     `json:"prngEpochBumped,omitempty"`
 	ForkEpoch             int64    `json:"forkEpoch,omitempty"`
+	ArchiveFenced         bool     `json:"archiveFenced,omitempty"`
 	LineageDatabases      []string `json:"lineageDatabases,omitempty"`
 	LSN                   string   `json:"lsn"`
 	AuditErrors           []string `json:"auditErrors,omitempty"`
@@ -187,9 +191,10 @@ func listUserDatabases(ctx context.Context, password string) ([]string, error) {
 }
 
 // runCowExtensionScrub invokes the native vxpg_cow.so PostgreSQL 17 C extension
-// (vxpg_scrub_shared_buffers) across ALL connectable non-template databases to settle
-// committed/aborted tuple visibility hint bits directly in resident shared_buffers
-// with zero extra disk reads.
+// (vxpg_scrub_shared_buffers) concurrently (bounded parallelism = 4) across ALL
+// connectable non-template databases to settle committed/aborted tuple visibility
+// hint bits, Visibility Map bits, and B-tree leaf/posting-list LP_DEAD hints directly
+// in resident shared_buffers with zero extra disk reads.
 // Returns (nil, nil) when the vxpg_cow extension is not available in the PostgreSQL image.
 func runCowExtensionScrub(ctx context.Context, password string) (*cowScrubResult, error) {
 	dbs, err := listUserDatabases(ctx, password)
@@ -197,53 +202,77 @@ func runCowExtensionScrub(ctx context.Context, password string) (*cowScrubResult
 		return nil, err
 	}
 
-	agg := &cowScrubResult{Mode: "extension"}
-	anyScrubbed := false
+	type dbScrubOutcome struct {
+		db        string
+		res       *cowScrubResult
+		installed bool
+		err       error
+	}
 
-	for _, db := range dbs {
-		conn, err := connectPG(ctx, password, db)
-		if err != nil {
-			return nil, fmt.Errorf("connect db %s for vxpg_cow scrub: %w", db, err)
-		}
+	outcomes := make([]dbScrubOutcome, len(dbs))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
 
-		var installed bool
-		checkErr := conn.QueryRow(ctx, "SELECT to_regproc('vxpg_scrub_shared_buffers') IS NOT NULL").Scan(&installed)
-		if checkErr != nil {
-			_ = conn.Close(ctx)
-			return nil, checkErr
-		}
-		if !installed {
-			// If the extension control file exists in this image (e.g. DB created from template0),
-			// install vxpg_cow automatically before scrubbing.
-			var available bool
-			_ = conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vxpg_cow')").Scan(&available)
-			if available {
-				if _, extErr := conn.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vxpg_cow"); extErr == nil {
-					installed = true
+	for i, dbName := range dbs {
+		wg.Add(1)
+		go func(idx int, db string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			conn, err := connectPG(ctx, password, db)
+			if err != nil {
+				outcomes[idx] = dbScrubOutcome{db: db, err: fmt.Errorf("connect db %s for vxpg_cow scrub: %w", db, err)}
+				return
+			}
+			defer conn.Close(ctx)
+
+			var installed bool
+			if checkErr := conn.QueryRow(ctx, "SELECT to_regproc('vxpg_scrub_shared_buffers') IS NOT NULL").Scan(&installed); checkErr != nil {
+				outcomes[idx] = dbScrubOutcome{db: db, err: checkErr}
+				return
+			}
+			if !installed {
+				var available bool
+				_ = conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vxpg_cow')").Scan(&available)
+				if available {
+					if _, extErr := conn.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vxpg_cow"); extErr == nil {
+						installed = true
+					}
 				}
 			}
-		}
-		if !installed {
-			_ = conn.Close(ctx)
-			if db == "postgres" && !anyScrubbed {
-				return nil, nil
+			if !installed {
+				outcomes[idx] = dbScrubOutcome{db: db, installed: false}
+				return
 			}
+
+			var raw string
+			if scrubErr := conn.QueryRow(ctx, "SELECT vxpg_scrub_shared_buffers()::text").Scan(&raw); scrubErr != nil {
+				outcomes[idx] = dbScrubOutcome{db: db, installed: true, err: fmt.Errorf("vxpg_scrub_shared_buffers in db %s: %w", db, scrubErr)}
+				return
+			}
+			var one cowScrubResult
+			if decErr := json.Unmarshal([]byte(raw), &one); decErr != nil {
+				outcomes[idx] = dbScrubOutcome{db: db, installed: true, err: fmt.Errorf("decode vxpg_scrub_shared_buffers json (%s): %w", db, decErr)}
+				return
+			}
+			outcomes[idx] = dbScrubOutcome{db: db, installed: true, res: &one}
+		}(i, dbName)
+	}
+	wg.Wait()
+
+	agg := &cowScrubResult{Mode: "extension"}
+	anyScrubbed := false
+	for _, out := range outcomes {
+		if out.err != nil {
+			return nil, out.err
+		}
+		if !out.installed || out.res == nil {
 			continue
 		}
-
-		var raw string
-		scrubErr := conn.QueryRow(ctx, "SELECT vxpg_scrub_shared_buffers()::text").Scan(&raw)
-		_ = conn.Close(ctx)
-		if scrubErr != nil {
-			return nil, fmt.Errorf("vxpg_scrub_shared_buffers in db %s: %w", db, scrubErr)
-		}
-
-		var one cowScrubResult
-		if err := json.Unmarshal([]byte(raw), &one); err != nil {
-			return nil, fmt.Errorf("decode vxpg_scrub_shared_buffers json (%s): %w", db, err)
-		}
+		one := out.res
 		anyScrubbed = true
-		agg.DatabasesScrubbed = append(agg.DatabasesScrubbed, db)
+		agg.DatabasesScrubbed = append(agg.DatabasesScrubbed, out.db)
 		if one.BuffersScanned > agg.BuffersScanned {
 			agg.BuffersScanned = one.BuffersScanned
 		}
@@ -259,6 +288,7 @@ func runCowExtensionScrub(ctx context.Context, password string) (*cowScrubResult
 		agg.RelallvisibleUpdates += one.RelallvisibleUpdates
 		agg.IndexPagesScanned += one.IndexPagesScanned
 		agg.IndexTuplesHinted += one.IndexTuplesHinted
+		agg.PostingListsHinted += one.PostingListsHinted
 		agg.RelationsVisited += one.RelationsVisited
 		agg.ElapsedMs += one.ElapsedMs
 		if one.ShmemActive {
@@ -269,6 +299,15 @@ func runCowExtensionScrub(ctx context.Context, password string) (*cowScrubResult
 	if !anyScrubbed {
 		return nil, nil
 	}
+	sort.Slice(agg.DatabasesScrubbed, func(i, j int) bool {
+		if agg.DatabasesScrubbed[i] == "postgres" {
+			return true
+		}
+		if agg.DatabasesScrubbed[j] == "postgres" {
+			return false
+		}
+		return agg.DatabasesScrubbed[i] < agg.DatabasesScrubbed[j]
+	})
 	return agg, nil
 }
 
@@ -512,6 +551,27 @@ func handleForkHookPG(ctx context.Context, password, machineID string, whoIsVeri
 				audit.DisabledSubscriptions++
 			}
 		}
+	}
+
+	// Layer-1 Fork Archive Fence: unconditionally fence off-cluster S3/R2 WAL archival on
+	// every forked VM BEFORE clients connect so a fork can NEVER overwrite or poison primary's
+	// production WAL timeline in object storage.
+	var dataDir string
+	if err := conn.QueryRow(ctx, `SHOW data_directory`).Scan(&dataDir); err == nil && dataDir != "" {
+		fencePath := strings.TrimRight(dataDir, "/") + "/.vxpg_fork_fenced"
+		fenceContent := fmt.Sprintf("fenced=1 machine=%s", machineID)
+		copySQL := fmt.Sprintf("COPY (SELECT %s) TO %s", quotePGLiteral(fenceContent), quotePGLiteral(fencePath))
+		if _, fErr := conn.Exec(ctx, copySQL); fErr != nil {
+			audit.AuditErrors = append(audit.AuditErrors, "archive_fence_file: "+fErr.Error())
+		} else {
+			audit.ArchiveFenced = true
+		}
+	}
+	if _, err := conn.Exec(ctx, `ALTER SYSTEM SET archive_command = '/bin/true # vxpg-fork-fenced'`); err != nil {
+		audit.AuditErrors = append(audit.AuditErrors, "archive_fence_cmd: "+err.Error())
+	} else {
+		_, _ = conn.Exec(ctx, `SELECT pg_reload_conf()`)
+		audit.ArchiveFenced = true
 	}
 
 	if err := conn.QueryRow(ctx, `SELECT pg_is_in_recovery(), pg_postmaster_start_time()::text, pg_current_wal_lsn()::text`).Scan(
