@@ -325,7 +325,11 @@ jobs:
           docker cp /tmp/pg17-regress/src/test/regress vxpg-cow-ci:/tmp/pg_regress_suite
 
           # Create regression DB from template1 (inherits vxpg_cow + amcheck + pageinspect + pg_buffercache)
+          # and seed upstream test_setup.sql fixture tables (INT2_TBL, INT4_TBL, INT8_TBL, etc.).
           docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE regression;"
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d regression -q \
+            -v abs_srcdir=/tmp/pg_regress_suite -v regresslib=/tmp/no_regress.so \
+            -f /tmp/pg_regress_suite/sql/test_setup.sql >/dev/null 2>&1 || true
           rm -f /tmp/stop_regress_scrub /tmp/regress_scrub_calls.txt
 
           # Background concurrent scrubber invoking vxpg_scrub_shared_buffers() every 150ms while pg_regress + pgbench run!
