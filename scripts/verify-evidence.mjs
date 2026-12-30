@@ -881,7 +881,91 @@ function verifyMirror(docsPath, sitePath, docsRaw) {
   console.log(`[OK]   mirror ${sitePath} === ${docsPath} (byte-for-byte)`);
 }
 
-// 1. Unified Public GitHub Actions Stock virtax 0.1.27 (rules 15) Run 52767890332 (ALL 3 JOBS GREEN @ c57e763, Exp A-R):
+function percentile(values, p) {
+  const s = [...values].sort((a, b) => a - b);
+  if (s.length === 0) return 0;
+  if (s.length === 1) return s[0];
+  const pos = (s.length - 1) * p;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  return s[lo] + (s[hi] - s[lo]) * (pos - lo);
+}
+
+function verifyStatSummary(label, actual, rawValues, digits = 2) {
+  assert(actual && actual.n === rawValues.length, `${label}: n mismatch (${actual?.n} != ${rawValues.length})`);
+  const s = [...rawValues].sort((a, b) => a - b);
+  const expMin = round(s[0], digits);
+  const expP5 = round(percentile(s, 0.05), digits);
+  const expMed = round(percentile(s, 0.5), digits);
+  const expMean = round(s.reduce((a, b) => a + b, 0) / s.length, digits);
+  const expP95 = round(percentile(s, 0.95), digits);
+  const expMax = round(s[s.length - 1], digits);
+  assert(actual.min === expMin, `${label}: min ${actual.min} != ${expMin}`);
+  assert(actual.p5 === expP5, `${label}: p5 ${actual.p5} != ${expP5}`);
+  assert(actual.median === expMed, `${label}: median ${actual.median} != ${expMed}`);
+  assert(actual.mean === expMean, `${label}: mean ${actual.mean} != ${expMean}`);
+  assert(actual.p95 === expP95, `${label}: p95 ${actual.p95} != ${expP95}`);
+  assert(actual.max === expMax, `${label}: max ${actual.max} != ${expMax}`);
+}
+
+function verifyHeadlineCowProof(path) {
+  assert(existsSync(path), `${path}: required headline n=10 proof artifact is missing`);
+  if (!existsSync(path)) return "";
+  const raw = readFileSync(path, "utf8");
+  const data = JSON.parse(raw);
+  assert(typeof data.commit === "string" && data.commit.length >= 7, `${path}: missing commit provenance`);
+  const h = data.headlineCowProof;
+  assert(Boolean(h) && h.allPassed === true, `${path}: headlineCowProof.allPassed must be true`);
+  assert(h.dataChecksumsOn === true, `${path}: dataChecksumsOn must be true`);
+  assert(h.trialsCompleted === 10 && Array.isArray(h.trials) && h.trials.length === 10, `${path}: expected n=10 completed trials`);
+  assert(h.gpaHoldsAvailable === true, `${path}: expected gpaHoldsAvailable === true`);
+
+  const unf = h.trials.map((t) => t.unfrozen);
+  const vac = h.trials.map((t) => t.vacuumFreeze);
+  const cow = h.trials.map((t) => t.vxpgCow);
+
+  verifyStatSummary(`${path} unfrozen.forkSelectMs`, h.summary.unfrozen.forkSelectMs, unf.map((x) => x.forkSelectMs));
+  verifyStatSummary(`${path} unfrozen.mRowsDirtyGpaPages`, h.summary.unfrozen.mRowsDirtyGpaPages, unf.map((x) => x.mRowsDirtyGpaPages), 0);
+  verifyStatSummary(`${path} unfrozen.privateDirtyDeltaMiB`, h.summary.unfrozen.privateDirtyDeltaMiB, unf.map((x) => x.privateDirtyDeltaMiB));
+  verifyStatSummary(`${path} vacuum.scrubElapsedMs`, h.summary.vacuumFreeze.scrubElapsedMs, vac.map((x) => x.scrubElapsedMs));
+  verifyStatSummary(`${path} vacuum.forkSelectMs`, h.summary.vacuumFreeze.forkSelectMs, vac.map((x) => x.forkSelectMs));
+  verifyStatSummary(`${path} vxpgCow.scrubElapsedMs`, h.summary.vxpgCow.scrubElapsedMs, cow.map((x) => x.scrubElapsedMs));
+  verifyStatSummary(`${path} vxpgCow.forkSelectMs`, h.summary.vxpgCow.forkSelectMs, cow.map((x) => x.forkSelectMs));
+  verifyStatSummary(`${path} vxpgCow.mRowsDirtyGpaPages`, h.summary.vxpgCow.mRowsDirtyGpaPages, cow.map((x) => x.mRowsDirtyGpaPages), 0);
+  verifyStatSummary(`${path} vxpgCow.privateDirtyDeltaMiB`, h.summary.vxpgCow.privateDirtyDeltaMiB, cow.map((x) => x.privateDirtyDeltaMiB));
+
+  assert(h.summary.unfrozen.pageinspectHintedTuples.max === 0, `${path}: expected unfrozen pageinspect hinted === 0`);
+  assert(h.summary.vxpgCow.pageinspectHintedTuples.min === h.rows, `${path}: expected vxpgCow pageinspect hinted === ${h.rows}`);
+  assert(h.summary.unfrozen.buffercacheDirtyAfterRead.min >= 5000, `${path}: expected unfrozen buffercache dirty >= 5000`);
+  assert(h.summary.vxpgCow.buffercacheDirtyAfterRead.max === 0, `${path}: expected vxpgCow buffercache dirty === 0`);
+  assert(h.summary.unfrozen.mRowsDirtyGpaPages.min >= 10000, `${path}: expected unfrozen HOLDS m_rows dirty >= 10000`);
+  assert(h.summary.vxpgCow.mRowsDirtyGpaPages.max === 0, `${path}: expected vxpgCow HOLDS m_rows dirty === 0`);
+  assert(h.summary.vxpgCow.totalSharedBlksReadDuringScrub === 0, `${path}: expected 0 sharedBlksRead across all 10 trials`);
+  assert(h.summary.vxpgCow.totalAmcheckHeapCorruptions === 0 && h.summary.vxpgCow.allAmcheckIndexesOk === true, `${path}: expected amcheck=0 across all 10 forks`);
+
+  const expScrubSpeedup = round(h.summary.vacuumFreeze.scrubElapsedMs.median / h.summary.vxpgCow.scrubElapsedMs.median, 2);
+  const expSelectSpeedup = round(h.summary.unfrozen.forkSelectMs.median / h.summary.vxpgCow.forkSelectMs.median, 2);
+  assert(h.summary.scrubSpeedupVsVacuumMedian === expScrubSpeedup, `${path}: scrubSpeedupVsVacuumMedian mismatch`);
+  assert(h.summary.forkSelectSpeedupVsUnfrozenMedian === expSelectSpeedup, `${path}: forkSelectSpeedupVsUnfrozenMedian mismatch`);
+
+  const reqNc = ["skip_hint_scrub", "skip_vm_update", "skip_posting_lists", "skip_lsn_recheck", "skip_atfork_reseed"];
+  assert(h.allNegativeControlsCaught === true && Array.isArray(h.negativeControls) && h.negativeControls.length === 5, `${path}: expected 5/5 negative controls caught`);
+  for (const id of reqNc) {
+    const nc = h.negativeControls.find((c) => c.id === id);
+    assert(Boolean(nc && nc.caught === true), `${path}: negative control "${id}" missing or not caught`);
+  }
+  console.log(
+    `[OK]   ${path} (n=${h.trialsCompleted}, checksums=on, HOLDS m_rows=${h.summary.unfrozen.mRowsDirtyGpaPages.median}->${h.summary.vxpgCow.mRowsDirtyGpaPages.max}pg, scrub=${h.summary.vxpgCow.scrubElapsedMs.median}ms [p5=${h.summary.vxpgCow.scrubElapsedMs.p5},p95=${h.summary.vxpgCow.scrubElapsedMs.p95}] vs VACUUM ${h.summary.vacuumFreeze.scrubElapsedMs.median}ms [${expScrubSpeedup}x], SELECT=${h.summary.vxpgCow.forkSelectMs.median}ms vs ${h.summary.unfrozen.forkSelectMs.median}ms [${expSelectSpeedup}x], amcheck=0, NC=5/5 caught, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
+  );
+  return raw;
+}
+
+// 0. Pre-registered n=10 Headline Proof + 6 External Oracles + 5 Live Negative Controls (Run 52847739691 @ a1c5052):
+const headlineCi = resolve("docs/proof-headline-0.1.27-ci.json");
+const headlineCiRaw = verifyHeadlineCowProof(headlineCi);
+verifyMirror(headlineCi, resolve("site/proof-headline-ci.json"), headlineCiRaw);
+
+// 1. Unified Public GitHub Actions Stock virtax 0.1.27 (rules 15) Run 52847739691 (ALL 4 JOBS GREEN @ a1c5052, Headline + Exp A-R):
 //    1a. L1 KVM Full Proof & Bench (Exp A-K, M v5) + Multi-Frame Burst Exp O + Live Merge Exp P + COPY Rescue Exp Q + Fork-Fenced S3 DR Exp R
 const benchCi = resolve("docs/bench-results-virtax-0.1.27-ci-l1.json");
 const proofCi = resolve("docs/proof-virtax-0.1.27-ci-l1.json");

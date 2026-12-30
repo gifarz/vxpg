@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Tutorial · vxpg</title>
-  <meta name="description" content="Step by step interactive tutorial to install vxpg native services on stock virtax 0.1.27 (rules 15), fork CoW scrubbed PostgreSQL 17 branches with Netlink stateful eBPF isolation, roll back safely, compact via binary pg_basebackup, and test autonomous failover and TLS Wake-on-Connect." />
+  <meta name="description" content="Step by step tutorial to run ./try --judge on Ubuntu KVM or install vxpg native services on stock virtax 0.1.27 (rules 15), fork CoW scrubbed PostgreSQL 17 branches, roll back safely, compact via binary pg_basebackup, and verify with external oracles." />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -50,7 +50,7 @@
     <header class="page-top">
       <span class="badge badge-accent caption-3">Interactive walkthrough</span>
       <h1 class="heading-2">Step by step tutorial</h1>
-      <p class="body-3 section-sub" style="max-width:680px">Go from a fresh stock <code class="ic">virtax 0.1.27</code> (<code class="ic">rules 15</code>) cluster to zero-ANALYZE CoW-scrubbed PostgreSQL 17 forks on isolated stateful eBPF networks, reversible rollbacks, binary <code class="ic">pg_basebackup</code> compaction, and sub-second autonomous RPO 0 failover.</p>
+      <p class="body-3 section-sub" style="max-width:680px">Go from a fresh stock <code class="ic">virtax 0.1.27</code> (<code class="ic">rules 15</code>) cluster to zero-copy-up PostgreSQL 17 forks verified by external oracles, reversible rollbacks, binary <code class="ic">pg_basebackup</code> compaction, and autonomous RPO 0 failover.</p>
     </header>
 
     <div class="docs-layout">
@@ -61,10 +61,10 @@
         </div>
         <a class="side-link caption-1" href="#step-1"><span>1. Prerequisites</span><span class="caption-5" style="color:var(--accent)" data-nav-tick="s1"></span></a>
         <a class="side-link caption-1" href="#step-2"><span>2. Register services</span><span class="caption-5" style="color:var(--accent)" data-nav-tick="s2"></span></a>
-        <a class="side-link caption-1" href="#step-3"><span>3. Install and doctor</span><span class="caption-5" style="color:var(--accent)" data-nav-tick="s3"></span></a>
+        <a class="side-link caption-1" href="#step-3"><span>3. Install &amp; ./try --judge</span><span class="caption-5" style="color:var(--accent)" data-nav-tick="s3"></span></a>
         <a class="side-link caption-1" href="#step-4"><span>4. Pin warm template</span><span class="caption-5" style="color:var(--accent)" data-nav-tick="s4"></span></a>
         <a class="side-link caption-1" href="#step-5"><span>5. TLS proxy and psql</span><span class="caption-5" style="color:var(--accent)" data-nav-tick="s5"></span></a>
-        <a class="side-link caption-1" href="#step-6"><span>6. Freeze fork &amp; rollback</span><span class="caption-5" style="color:var(--accent)" data-nav-tick="s6"></span></a>
+        <a class="side-link caption-1" href="#step-6"><span>6. Scrub fork &amp; rollback</span><span class="caption-5" style="color:var(--accent)" data-nav-tick="s6"></span></a>
         <a class="side-link caption-1" href="#step-7"><span>7. Hibernate, CoW &amp; deploy</span><span class="caption-5" style="color:var(--accent)" data-nav-tick="s7"></span></a>
       </aside>
 
@@ -73,11 +73,11 @@
           <div class="step-head">
             <div class="step-head-text">
               <span class="step-kicker caption-3">Step 1</span>
-              <h2 class="heading-5">Verify your Virtax cluster</h2>
+              <h2 class="heading-5">Verify your stock virtax cluster</h2>
             </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s1" aria-pressed="false">Mark complete</button>
           </div>
-          <p class="body-3" style="color:var(--ink-3)">You need a running Virtax 0.1.21 or newer cluster (single node is enough), Node.js 22.5 or newer (for built in <code class="ic">node:sqlite</code>), and optionally <code class="ic">psql</code>.</p>
+          <p class="body-3" style="color:var(--ink-3)">You need a running stock <code class="ic">virtax 0.1.21</code> or newer cluster (<code class="ic">0.1.27</code> tested in CI; single node is enough), Node.js 22.5 or newer (for built in <code class="ic">node:sqlite</code>), and optionally <code class="ic">psql</code>. On a blank Ubuntu 24.04/26.04 KVM host, you can skip straight to <code class="ic">./try --judge</code> in Step 3.</p>
           <div class="code-box">
             <div class="code-head caption-4"><span>shell</span><button class="copy-btn caption-5" type="button" data-copy-target="c1">Copy</button></div>
             <pre id="c1">export VIRTAX_API=127.0.0.1
@@ -89,8 +89,8 @@ node -v</pre>
           </div>
           <details class="output-toggle">
             <summary class="caption-1"><span>Expected output</span><span class="toggle-plus" aria-hidden="true">+</span></summary>
-            <pre>The cluster runs build 8c7846ee18fee6db.
-It applies changes by rules 10.
+            <pre>The cluster runs build c4473dc9b62ba4b2.
+It applies changes by rules 15.
 NAME       KIND     ARCHITECTURE  ADDRESS         HEALTH
 ctl-0      control  x86-64        10.255.255.251
 ingress-0  ingress  x86-64        10.255.255.250  alive
@@ -112,12 +112,12 @@ worker-0   worker   x86-64        10.255.255.249  alive</pre>
             <pre id="c2a">[[cluster.host_services]]
 name = "vxpg-host"
 at = "169.254.169.254"
-image = "ghcr.io/gifarz/vxpg/host:c57e763bd4584d0648bb22a1b4577b6905a974ff"
+image = "ghcr.io/gifarz/vxpg/host:a1c5052079f3de88159e83cdd12a83d1ebcaa52b"
 config = { service = "vxpg-host", version = "0.9.0", adminListen = "127.0.0.1:9465" }
 
 [[cluster.guest_services]]
 name = "vxpg-guest"
-image = "ghcr.io/gifarz/vxpg/guest:c57e763bd4584d0648bb22a1b4577b6905a974ff"
+image = "ghcr.io/gifarz/vxpg/guest:a1c5052079f3de88159e83cdd12a83d1ebcaa52b"
 command = ["/vxpg-guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]</pre>
           </div>
@@ -130,9 +130,9 @@ vx guest-service list</pre>
           <details class="output-toggle">
             <summary class="caption-1"><span>Expected output</span><span class="toggle-plus" aria-hidden="true">+</span></summary>
             <pre>NAME       ADDRESS          IMAGE
-vxpg-host  169.254.169.254  ghcr.io/gifarz/vxpg/host:c57e763bd4584d0648bb22a1b4577b6905a974ff
+vxpg-host  169.254.169.254  ghcr.io/gifarz/vxpg/host:a1c5052079f3de88159e83cdd12a83d1ebcaa52b
 NAME        IMAGE                                                              HOOKS
-vxpg-guest  ghcr.io/gifarz/vxpg/guest:c57e763bd4584d0648bb22a1b4577b6905a974ff  before-capture, after-start-from-point, after-wake</pre>
+vxpg-guest  ghcr.io/gifarz/vxpg/guest:a1c5052079f3de88159e83cdd12a83d1ebcaa52b  before-capture, after-start-from-point, after-wake</pre>
           </details>
         </section>
 
@@ -140,19 +140,19 @@ vxpg-guest  ghcr.io/gifarz/vxpg/guest:c57e763bd4584d0648bb22a1b4577b6905a974ff  
           <div class="step-head">
             <div class="step-head-text">
               <span class="step-kicker caption-3">Step 3</span>
-              <h2 class="heading-5">Install, test, and run doctor</h2>
+              <h2 class="heading-5">Install, verify offline, or run ./try --judge</h2>
             </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s3" aria-pressed="false">Mark complete</button>
           </div>
-          <p class="body-3" style="color:var(--ink-3)">Clone the repository, install dependencies cleanly with <code class="ic">npm ci</code>, run the test suite and offline verifier, and confirm cluster readiness using <code class="ic">vxpg doctor</code>.</p>
+          <p class="body-3" style="color:var(--ink-3)">Clone the repository, verify all 71 TypeScript tests and 15 committed receipts offline in 60 seconds, or run <code class="ic">./try --judge</code> on an Ubuntu KVM host to reproduce the <code class="ic">n = 10</code> zero-copy-up study and 5 negative controls end to end.</p>
           <div class="code-box">
             <div class="code-head caption-4"><span>shell</span><button class="copy-btn caption-5" type="button" data-copy-target="c3">Copy</button></div>
             <pre id="c3">git clone https://github.com/gifarz/vxpg.git
 cd vxpg
 npm ci &amp;&amp; npm run build &amp;&amp; npm test &amp;&amp; npm run verify:evidence
-node dist/cli.js doctor   # or run ./try on an Ubuntu KVM host</pre>
+node dist/cli.js doctor   # or ./try --judge on any Ubuntu KVM host</pre>
           </div>
-          <p class="body-6" style="color:var(--ink-3)">Shortcut: run <code class="ic">node dist/cli.js demo</code> to execute all seven showcase stages automatically in roughly 35 seconds.</p>
+          <p class="body-6" style="color:var(--ink-3)">Shortcut: run <code class="ic">node dist/cli.js demo</code> to execute the 7-stage showcase automatically, or <code class="ic">node dist/cli.js prove-headline --trials 10</code> on an existing cluster.</p>
         </section>
 
         <section class="step-card" id="step-4">
@@ -163,10 +163,10 @@ node dist/cli.js doctor   # or run ./try on an Ubuntu KVM host</pre>
             </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s4" aria-pressed="false">Mark complete</button>
           </div>
-          <p class="body-3" style="color:var(--ink-3)">This pulls <code class="ic">postgres:17-alpine</code> once, boots a seed microVM with <code class="ic">vxpg-guest</code> attached, creates the <code class="ic">_vxpg_lineage</code> table, captures a Point, and pins it on workers. Each branch starts on its own isolated <code class="ic">virtax</code> eBPF network (<code class="ic">egress: false</code>).</p>
+          <p class="body-3" style="color:var(--ink-3)">This pulls the PostgreSQL 17 image (with <code class="ic">vxpg_cow.so</code> preloaded), boots a seed microVM with <code class="ic">vxpg-guest</code> attached, creates the <code class="ic">_vxpg_lineage</code> table, captures a Point, and pins it on workers. Each branch starts on its own isolated <code class="ic">virtax</code> eBPF network (<code class="ic">egress: false</code>).</p>
           <div class="code-box">
             <div class="code-head caption-4"><span>shell</span><button class="copy-btn caption-5" type="button" data-copy-target="c4">Copy</button></div>
-            <pre id="c4">node dist/cli.js init --memory 512 --cpus 1
+            <pre id="c4">node dist/cli.js init --memory 512 --cpus 1 --logical
 node dist/cli.js create main --idle 120
 node dist/cli.js status main</pre>
           </div>
@@ -180,7 +180,7 @@ node dist/cli.js status main</pre>
             </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s5" aria-pressed="false">Mark complete</button>
           </div>
-          <p class="body-3" style="color:var(--ink-3)">Start the multiplexed Extended Query TLS + SCRAM SHA 256 proxy on port <code class="ic">5432</code> alongside the Bearer protected Web Lineage UI on port <code class="ic">7543</code>, then connect with standard <code class="ic">psql</code> over TLS.</p>
+          <p class="body-3" style="color:var(--ink-3)">Start the multiplexed Extended Query TLS + SCRAM-SHA-256 proxy on port <code class="ic">5432</code> alongside the Bearer-protected Web Lineage UI on port <code class="ic">7543</code>, then connect with standard <code class="ic">psql</code> over TLS.</p>
           <div class="code-box">
             <div class="code-head caption-4"><span>shell</span><button class="copy-btn caption-5" type="button" data-copy-target="c5">Copy</button></div>
             <pre id="c5">node dist/cli.js proxy --port 5432 --ui-port 7543 --api-token dev-secret &amp;
@@ -196,14 +196,14 @@ psql "postgres://postgres:vxpg@127.0.0.1:5432/main?sslmode=require" \
           <div class="step-head">
             <div class="step-head-text">
               <span class="step-kicker caption-3">Step 6</span>
-              <h2 class="heading-5">CoW freeze fork, diff, and roll back</h2>
+              <h2 class="heading-5">CoW scrub fork, diff, and roll back</h2>
             </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s6" aria-pressed="false">Mark complete</button>
           </div>
-          <p class="body-3" style="color:var(--ink-3)">Passing <code class="ic">--freeze</code> runs <code class="ic">VACUUM (FREEZE, ANALYZE)</code> before checkpointing so forks incur zero hint bit CoW copy ups on read queries, while <code class="ic">WhoIs</code> repairs cloned identity and <code class="ic">forkAudit</code> sanitizes inherited sessions and slots. Rolling back saves a safety Point first by default.</p>
+          <p class="body-3" style="color:var(--ink-3)">Passing <code class="ic">--freeze</code> invokes <code class="ic">vxpg_cow.so</code> (<code class="ic">vxpg_scrub_shared_buffers()</code>, 0 disk reads, with <code class="ic">VACUUM FREEZE</code> fallback) before checkpointing so forks copy 0 resident table pages on their first read, while <code class="ic">WhoIs</code> repairs cloned identity and <code class="ic">forkAudit</code> sanitizes inherited sessions and slots. Rolling back captures a safety Point first by default.</p>
           <div class="code-box">
             <div class="code-head caption-4"><span>shell</span><button class="copy-btn caption-5" type="button" data-copy-target="c6">Copy</button></div>
-            <pre id="c6">node dist/cli.js branch main dev --freeze
+            <pre id="c6">node dist/cli.js branch main dev --freeze --track-delta
 psql "postgres://postgres:vxpg@127.0.0.1:5432/dev?sslmode=require" -c "DROP TABLE users;"
 node dist/cli.js diff main dev
 node dist/cli.js rollback dev
@@ -221,11 +221,11 @@ public.users                          3          -  only-a</pre>
           <div class="step-head">
             <div class="step-head-text">
               <span class="step-kicker caption-3">Step 7</span>
-              <h2 class="heading-5">Hibernate, inspect CoW telemetry, or deploy in cluster</h2>
+              <h2 class="heading-5">Hibernate, inspect CoW telemetry, merge, or deploy</h2>
             </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s7" aria-pressed="false">Mark complete</button>
           </div>
-          <p class="body-3" style="color:var(--ink-3)">Hibernate <code class="ic">main</code> to release worker RAM, reconnect over TLS to wake transparently (even keeping named <code class="ic">Parse</code>/<code class="ic">Bind</code> statements alive), inspect live host CoW telemetry, or deploy the vxpg control plane itself inside <code class="ic">virtax</code>.</p>
+          <p class="body-3" style="color:var(--ink-3)">Hibernate <code class="ic">main</code> to release worker RAM, reconnect over TLS to wake transparently (keeping named <code class="ic">Parse</code>/<code class="ic">Bind</code> statements alive), inspect live host CoW telemetry, merge changes back with <code class="ic">xmin</code>-CAS, or deploy the <code class="ic">vxpg</code> control plane inside <code class="ic">virtax</code>.</p>
           <div class="code-box">
             <div class="code-head caption-4"><span>shell</span><button class="copy-btn caption-5" type="button" data-copy-target="c7">Copy</button></div>
             <pre id="c7">node dist/cli.js hibernate main
@@ -235,7 +235,7 @@ node dist/cli.js host-events main
 node dist/cli.js cow-telemetry main
 node dist/cli.js tree
 
-# Conflict-checked, fork-rehearsed, atomic xmin-CAS branch merge (requires init --logical + branch --track-delta)
+# Conflict-checked, fork-rehearsed, atomic xmin-CAS branch merge
 node dist/cli.js merge dev --into main --verify "SELECT count(*) &gt; 0 FROM users;"
 
 # Compact deep CoW lineage back to depth 1 via binary pg_basebackup without dropping TLS clients
@@ -246,7 +246,7 @@ node dist/cli.js archive enable main --endpoint https://&lt;r2-or-s3&gt; --bucke
 node dist/cli.js archive restore dr-copy --endpoint https://&lt;r2-or-s3&gt; --bucket vxpg-dr --prefix vxpg/main
 
 # Optional: deploy vxpg control plane natively inside virtax with detached WAL Disk &amp; Secret Store
-node dist/cli.js deploy --image ghcr.io/gifarz/vxpg/controlplane:c57e763bd4584d0648bb22a1b4577b6905a974ff --wakes</pre>
+node dist/cli.js deploy --image ghcr.io/gifarz/vxpg/controlplane:a1c5052079f3de88159e83cdd12a83d1ebcaa52b --wakes</pre>
           </div>
         </section>
       </div>

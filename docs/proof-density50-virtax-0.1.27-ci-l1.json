@@ -1,10 +1,10 @@
 {
-  "timestamp": "2026-12-30T14:21:40.588Z",
-  "commit": "c57e763bd4584d0648bb22a1b4577b6905a974ff",
-  "serviceImagesTag": "c57e763bd4584d0648bb22a1b4577b6905a974ff",
+  "timestamp": "2026-12-30T22:00:03.829Z",
+  "commit": "a1c5052079f3de88159e83cdd12a83d1ebcaa52b",
+  "serviceImagesTag": "a1c5052079f3de88159e83cdd12a83d1ebcaa52b",
   "serviceImages": {
-    "guest": "ghcr.io/gifarz/vxpg/guest:c57e763bd4584d0648bb22a1b4577b6905a974ff",
-    "host": "ghcr.io/gifarz/vxpg/host:c57e763bd4584d0648bb22a1b4577b6905a974ff"
+    "guest": "ghcr.io/gifarz/vxpg/guest:a1c5052079f3de88159e83cdd12a83d1ebcaa52b",
+    "host": "ghcr.io/gifarz/vxpg/host:a1c5052079f3de88159e83cdd12a83d1ebcaa52b"
   },
   "environment": "GitHub Actions ubuntu-26.04 L1 KVM (7.0.0-1024-azure, 4 vCPU, 15 GiB RAM)",
   "clusterBuild": "c4473dc9b62ba4b2",
@@ -16,29 +16,29 @@
     "rows": 200000,
     "tableSizeMiB": 115.97,
     "sharedBuffers": "128MB",
-    "bootAllMs": 22641,
-    "scanAllMs": 101245,
+    "bootAllMs": 23956,
+    "scanAllMs": 94915,
     "verifiedBranches": 50,
-    "hostMemBeforeMiB": 2721.7,
-    "hostMemAfterBootMiB": 4503.23,
-    "hostMemAfterScanMiB": 5178.41,
-    "hostDeltaBootMiB": 1781.53,
-    "hostDeltaScanMiB": 2456.71,
-    "perBranchPhysicalMiB": 43.58,
+    "hostMemBeforeMiB": 2649.58,
+    "hostMemAfterBootMiB": 4910.11,
+    "hostMemAfterScanMiB": 5264.12,
+    "hostDeltaBootMiB": 2260.53,
+    "hostDeltaScanMiB": 2614.54,
+    "perBranchPhysicalMiB": 43.63,
     "ramSavingsPctVsVirtual": 91.5,
     "virtaxControlAfterScan": {
       "available": true,
       "device": "/dev/virtax-control",
       "abiVersion": 2,
       "mostLayers": 64,
-      "heldInMemoryMiB": 2179.17,
-      "heldPutAwayMiB": 1490.43,
+      "heldInMemoryMiB": 2181.66,
+      "heldPutAwayMiB": 1547.14,
       "heldLayers": 51,
       "heldRegions": 50,
       "regionCount": 50,
       "totalVirtualMiB": 25600,
-      "totalOwnHeldMiB": 1981.64,
-      "dedupRatio": 11.75
+      "totalOwnHeldMiB": 1914.25,
+      "dedupRatio": 11.73
     },
     "allPassed": true
   }
