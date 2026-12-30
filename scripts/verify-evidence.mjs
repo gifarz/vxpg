@@ -50,7 +50,7 @@ function verifyBench(path) {
 
 function verifyProof(
   path,
-  { requireMultiWorker = true, requireV2Features = false, requireV3Features = false, requireV4Features = false } = {},
+  { requireMultiWorker = true, requireV2Features = false, requireV3Features = false, requireV4Features = false, requireV5Features = false } = {},
 ) {
   assert(existsSync(path), `${path}: required proof artifact is missing`);
   if (!existsSync(path)) return "";
@@ -550,6 +550,26 @@ function verifyProof(
             `${path}: Exp M v4 user GUC preservation + /*+ vxpg_fork */ offload assertion failed`,
           );
         }
+
+        if (requireV5Features) {
+          assert(
+            typeof p.postingListsHinted === "number" && p.postingListsHinted >= 1,
+            `${path}: Exp M v5 PG17 B-tree posting-list LP_DEAD assertion failed (postingListsHinted=${p.postingListsHinted})`,
+          );
+          const gUnf = m.unfrozen.gpaHoldsAttribution;
+          const gExt = m.extensionScrub.gpaHoldsAttribution;
+          const gVac = m.vacuumFreeze.gpaHoldsAttribution;
+          const findRel = (g, name) => g?.relations?.find((r) => r.relname === name);
+          const unfMRows = findRel(gUnf, "m_rows");
+          const extMRows = findRel(gExt, "m_rows");
+          assert(
+            Boolean(gUnf?.ok && gExt?.ok && gVac?.ok) &&
+              gExt.bufferBlocksDirtyPages < gUnf.bufferBlocksDirtyPages &&
+              Boolean(unfMRows && unfMRows.dirtyPages > 0) &&
+              Boolean(extMRows && extMRows.dirtyPages === 0),
+            `${path}: Exp M v5 guest pagemap GPA <-> /dev/virtax-control HOLDS attribution A/B assertion failed`,
+          );
+        }
       }
     }
   }
@@ -557,7 +577,7 @@ function verifyProof(
   const m = data.cowExtensionAndPrng;
   const l = data.multiWorkerMoveAndFailover;
   const v2Tag = requireV2Features
-    ? `, n=${m.trialsCount} checksums=on, 32MB/appdb 0-read + ${m.pressureAndMultiDb.buffersSkippedEvicted} evicted-skipped${requireV3Features ? ` + VM=${m.pressureAndMultiDb.visibilityMapPagesSet} IOS_fetches=0 + ssl=${m.pressureAndMultiDb.opensslReseeds}` : ""}, /dev/virtax-control ABI v${m.virtaxControl.abiVersion} (${m.virtaxControl.dedupRatio}x), per-VM TCX_DROP=+${m.ebpfActivePolicy.policyDroppedPacketsDelta}${requireV3Features ? " (stateful nonTcp+frag+spoof+conntrack + 169.254 403)" : ""} (attr=${m.ebpfTap.attributedIfaces}), compact ${m.liveCompaction.previousCowDepth}->${m.liveCompaction.newCowDepth}${requireV3Features ? `->${m.liveCompaction.postCompactGenerationsReached} (${m.liveCompaction.compactionMethod})` : ""}`
+    ? `, n=${m.trialsCount} checksums=on, 32MB/appdb 0-read + ${m.pressureAndMultiDb.buffersSkippedEvicted} evicted-skipped${requireV3Features ? ` + VM=${m.pressureAndMultiDb.visibilityMapPagesSet} IOS_fetches=0 + ssl=${m.pressureAndMultiDb.opensslReseeds}` : ""}${requireV5Features ? ` + postingLists=${m.pressureAndMultiDb.postingListsHinted} + GPA<->HOLDS m_rows ${m.unfrozen.gpaHoldsAttribution.relations.find((r) => r.relname === "m_rows")?.dirtyPages}->0` : ""}, /dev/virtax-control ABI v${m.virtaxControl.abiVersion} (${m.virtaxControl.dedupRatio}x), per-VM TCX_DROP=+${m.ebpfActivePolicy.policyDroppedPacketsDelta}${requireV3Features ? " (stateful nonTcp+frag+spoof+conntrack + 169.254 403)" : ""} (attr=${m.ebpfTap.attributedIfaces}), compact ${m.liveCompaction.previousCowDepth}->${m.liveCompaction.newCowDepth}${requireV3Features ? `->${m.liveCompaction.postCompactGenerationsReached} (${m.liveCompaction.compactionMethod})` : ""}`
     : "";
   console.log(
     `[OK]   ${path} (${totalPassed}/${totalChecks} inv, ${cwf.medianSpeedupVsDumpRestore}x vs pg_dump, ${wsb.medianFirstQuerySpeedup}x warm, ${data.cowMemoryDensity.memorySavingsPct}% post-scan RAM, PrepareCapture ${data.twoPhaseCaptureAB.medianTwoPhaseHookMs}ms vs ${data.twoPhaseCaptureAB.medianSinglePhaseHookMs}ms, TLS ${data.multiplexedTlsContinuity.clientCount}/${data.multiplexedTlsContinuity.clientCount} + ${data.multiplexedTlsContinuity.cancelLatencyMs}ms cancel, SIGKILL ${data.liveSigkillRecovery.scenarios.length}/${data.liveSigkillRecovery.scenarios.length}, shadow gate OK, bisect #11/16 in 4 forks, Parse/Bind 0 drops, ${l?.liveMove ? `2w move ${l.liveMove.durationMs}ms + fo ${l.workerFailover.failoverMs}ms` : "1w CI"}, vxpg_cow ${m.extensionScrub.scrubElapsedMs}ms vs VACUUM ${m.vacuumFreeze.scrubElapsedMs}ms (${m.prepareSpeedupVsVacuum}x, amcheck=0${v2Tag}), eBPF TCX ${m.ebpfTap.totalIfacesSeen ?? m.ebpfTap.attachedIfaces} TAPs / ${m.ebpfTap.totalPgPackets} pg pkts / ${m.ebpfTap.totalPgTcpRst} RST, sha256=${sha256(raw)})`,
@@ -580,14 +600,95 @@ function verifyEbpfHibernateGate(path) {
     !d.tcpTimestampsEnabled || (d.rfc7323KeepalivesAnswered >= 3 && d.rfc7323TimestampsEchoed === true),
     `${path}: expected RFC 7323 TSval/TSecr keepalives echoed (got ${d.rfc7323KeepalivesAnswered})`,
   );
-  assert(d.ringbufCapturedBytes >= 54, `${path}: expected ringbufCapturedBytes >= 54, got ${d.ringbufCapturedBytes}`);
-  assert(d.replayedOnWake === true && d.wakePacketsReplayed >= 1, `${path}: expected AF_PACKET post-wake replay >= 1, got ${d.wakePacketsReplayed}`);
-  assert(d.wakeEventsTotal >= 1, `${path}: expected wakeEventsTotal >= 1`);
+  assert(d.ringbufCapturedBytes >= 2400, `${path}: expected multi-frame ringbufCapturedBytes >= 2400, got ${d.ringbufCapturedBytes}`);
+  assert(
+    d.replayedOnWake === true && d.multiFrameBurstReplayed === true && d.wakePacketsReplayed >= 2,
+    `${path}: expected multi-frame AF_PACKET burst replay >= 2, got ${d.wakePacketsReplayed}`,
+  );
+  assert(d.wakeEventsTotal >= 2, `${path}: expected wakeEventsTotal >= 2`);
   assert(d.proxyRingbufWakes >= 1, `${path}: expected proxyRingbufWakes >= 1, got ${d.proxyRingbufWakes}`);
   assert(typeof d.ringbufWakeDetectMs === "number" && d.ringbufWakeDetectMs < 50, `${path}: unexpected ringbufWakeDetectMs ${d.ringbufWakeDetectMs}`);
   assert(d.queryDeliveredOnRetransmitAfterWake === true, `${path}: expected queryDeliveredOnRetransmitAfterWake === true`);
   console.log(
-    `[OK]   ${path} (realVirtaxVm=true, port=${d.clientPortBefore}->${d.clientPortAfter}, phase=${d.vmPhaseDuringKeepalives}->${d.vmPhaseAfterWake}, kernelKeepalives=${d.kernelKeepalivesAnswered} (rfc7323=${d.rfc7323KeepalivesAnswered}), ringbufCaptured=${d.ringbufCapturedBytes}B, afPacketReplayed=${d.wakePacketsReplayed}, detect=${d.ringbufWakeDetectMs}ms, wakeQuery=${d.endToEndWakeQueryMs}ms, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (realVirtaxVm=true, port=${d.clientPortBefore}->${d.clientPortAfter}, phase=${d.vmPhaseDuringKeepalives}->${d.vmPhaseAfterWake}, kernelKeepalives=${d.kernelKeepalivesAnswered} (rfc7323=${d.rfc7323KeepalivesAnswered}), ringbufCaptured=${d.ringbufCapturedBytes}B, afPacketReplayed=${d.wakePacketsReplayed} [burst=true], detect=${d.ringbufWakeDetectMs}ms, wakeQuery=${d.endToEndWakeQueryMs}ms, sha256=${sha256(raw)})`,
+  );
+  return raw;
+}
+
+function verifyCopyRescue(path) {
+  assert(existsSync(path), `${path}: required in-flight COPY rescue (Exp Q) artifact is missing`);
+  if (!existsSync(path)) return "";
+  const raw = readFileSync(path, "utf8");
+  const data = JSON.parse(raw);
+  assert(typeof data.commit === "string" && data.commit.length >= 7, `${path}: missing commit provenance`);
+  const q = data.inflightCopyRescue;
+  assert(Boolean(q) && q.allPassed === true, `${path}: inflightCopyRescue.allPassed must be true`);
+  assert(
+    q.totalRows === 40000 &&
+      q.rowsReceivedByClient === 40000 &&
+      q.rowsDeliveredBeforeRescue >= 1000 &&
+      q.rowsSplicedFromFork > 0 &&
+      q.rowsDeliveredBeforeRescue + q.rowsSplicedFromFork === q.totalRows,
+    `${path}: COPY rescue row conservation mismatch`,
+  );
+  assert(
+    q.sequentialExactMatch === true &&
+      q.payloadMd5AllMatched === true &&
+      q.boundaryHashVerified === true &&
+      typeof q.streamSha256 === "string" &&
+      q.streamSha256.length === 64,
+    `${path}: COPY rescue byte/MD5/boundary integrity failed`,
+  );
+  assert(
+    q.ddlColumnVisibleOnPrimary === true &&
+      q.sameSocketPostRescueQueryOk === true &&
+      q.copyHeadersSeen === 1 &&
+      q.copyDoneSeen === true &&
+      q.leakedForkBranches === 0,
+    `${path}: COPY rescue DDL/socket/cleanup invariant failed`,
+  );
+  console.log(
+    `[OK]   ${path} (${q.rowsReceivedByClient}/${q.totalRows} rows [pre=${q.rowsDeliveredBeforeRescue}, spliced=${q.rowsSplicedFromFork}], boundarySHA256=true, md5All=true, ddlCommit=${q.ddlCommitMs}ms, fork=${q.rescueForkMs}ms, sameTls=true, leaked=0, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
+  );
+  return raw;
+}
+
+function verifyArchiveDr(path) {
+  assert(existsSync(path), `${path}: required fork-fenced S3 archival & DR (Exp R) artifact is missing`);
+  if (!existsSync(path)) return "";
+  const raw = readFileSync(path, "utf8");
+  const data = JSON.parse(raw);
+  assert(typeof data.commit === "string" && data.commit.length >= 7, `${path}: missing commit provenance`);
+  const r = data.forkFencedArchiveDr;
+  assert(Boolean(r) && r.allPassed === true, `${path}: forkFencedArchiveDr.allPassed must be true`);
+  assert(
+    r.baseBackupBytes > 0 &&
+      typeof r.baseBackupSha256 === "string" &&
+      r.baseBackupSha256.length === 64 &&
+      r.walSegmentsArchived >= 2 &&
+      r.vaultTotalPuts >= 4,
+    `${path}: S3 basebackup/WAL archival count or SHA-256 check failed`,
+  );
+  assert(
+    r.layer1FenceFilePresent === true &&
+      r.layer1ArchiveCommandDisabled === true &&
+      r.layer1UploadRefused === true &&
+      r.layer2RogueUploadBlocked === true &&
+      r.layer2EbpfDropDelta >= 1 &&
+      r.forkPoisonObjectsCount === 0,
+    `${path}: two-layer fork archive fencing check failed`,
+  );
+  assert(
+    r.restoredInRecovery === false &&
+      r.restoredRowCount === r.preBackupRows + r.postBackupRows &&
+      r.restoredBalanceSum === r.expectedBalanceSum &&
+      r.postBackupUpdateSurvived === true &&
+      r.amcheckHeapCorruptions === 0 &&
+      r.amcheckIndexOk === true,
+    `${path}: fresh-cluster DR PITR restore invariant failed`,
+  );
+  console.log(
+    `[OK]   ${path} (base=${round(r.baseBackupBytes / 1024, 1)}KiB, wal=${r.walSegmentsArchived}, puts=${r.vaultTotalPuts}, L1Fence=true, L2eBPFDrop=+${r.layer2EbpfDropDelta} poison=0, DR=${r.restoreMs}ms rows=${r.restoredRowCount}/${r.preBackupRows + r.postBackupRows} sum=${r.restoredBalanceSum} postBackupUpd=true amcheck=0, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
   );
   return raw;
 }
@@ -780,32 +881,39 @@ function verifyMirror(docsPath, sitePath, docsRaw) {
   console.log(`[OK]   mirror ${sitePath} === ${docsPath} (byte-for-byte)`);
 }
 
-// 1. Unified Public GitHub Actions Stock virtax 0.1.27 (rules 15) Run 52723810954 (ALL 3 JOBS GREEN @ b0203ca):
-//    1a. L1 KVM Full Proof & Bench (Exp A-K + Exp M v4) + Live Real-VM Exp O (RFC 7323 + AF_PACKET Replay) + Live Merge Exp P
+// 1. Unified Public GitHub Actions Stock virtax 0.1.27 (rules 15) Run 52767890332 (ALL 3 JOBS GREEN @ c57e763, Exp A-R):
+//    1a. L1 KVM Full Proof & Bench (Exp A-K, M v5) + Multi-Frame Burst Exp O + Live Merge Exp P + COPY Rescue Exp Q + Fork-Fenced S3 DR Exp R
 const benchCi = resolve("docs/bench-results-virtax-0.1.27-ci-l1.json");
 const proofCi = resolve("docs/proof-virtax-0.1.27-ci-l1.json");
 const ebpfHibCi = resolve("docs/proof-ebpf-hibernate-gate-0.1.27-ci.json");
 const liveMergeCi = resolve("docs/proof-live-merge-0.1.27-ci.json");
+const copyRescueCi = resolve("docs/proof-copy-rescue-0.1.27-ci.json");
+const archiveDrCi = resolve("docs/proof-archive-dr-0.1.27-ci.json");
 const benchCiRaw = verifyBench(benchCi);
 const proofCiRaw = verifyProof(proofCi, {
   requireMultiWorker: false,
   requireV2Features: true,
   requireV3Features: true,
   requireV4Features: true,
+  requireV5Features: true,
 });
 const ebpfHibCiRaw = verifyEbpfHibernateGate(ebpfHibCi);
 const liveMergeCiRaw = verifyLiveMerge(liveMergeCi);
+const copyRescueCiRaw = verifyCopyRescue(copyRescueCi);
+const archiveDrCiRaw = verifyArchiveDr(archiveDrCi);
 verifyMirror(benchCi, resolve("site/bench-results-ci-l1.json"), benchCiRaw);
 verifyMirror(proofCi, resolve("site/proof-results-ci-l1.json"), proofCiRaw);
 verifyMirror(ebpfHibCi, resolve("site/proof-ebpf-hibernate-gate-ci.json"), ebpfHibCiRaw);
 verifyMirror(liveMergeCi, resolve("site/proof-live-merge-ci.json"), liveMergeCiRaw);
+verifyMirror(copyRescueCi, resolve("site/proof-copy-rescue-ci.json"), copyRescueCiRaw);
+verifyMirror(archiveDrCi, resolve("site/proof-archive-dr-ci.json"), archiveDrCiRaw);
 
-//    1b. 50-Branch Warm CoW Density Proof on Stock virtax 0.1.27 (put_away=25GiB + keep=1850MiB + overcommit=2.0, active put_away eviction!)
+//    1b. 50-Branch Warm CoW Density Proof on Stock virtax 0.1.27 (put_away=25GiB + keep=2200MiB + overcommit=2.0, active put_away eviction!)
 const density50v27 = resolve("docs/proof-density50-virtax-0.1.27-ci-l1.json");
 const density50v27Raw = verifyDensity50(density50v27, { minDedup: 10, requireActivePutAway: true });
 verifyMirror(density50v27, resolve("site/proof-density50-ci-l1.json"), density50v27Raw);
 
-//    1c. 2-Worker NVMe-oF TCP Real OS kill -9 virtax-vmm + Autonomous Hot-Standby RPO=0 + Auto-Rearm Proof on Stock virtax 0.1.27
+//    1c. 2-Worker NVMe-oF TCP Real OS kill -9 virtax-vmm + Autonomous Hot-Standby RPO=0 + Auto-Rearm Proof on Stock virtax 0.1.27 (Run 52767890332)
 const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.27.json");
 const proofExpLCiRaw = verifyExpLStress(proofExpLCi, {
   minClients: 4,
@@ -819,7 +927,22 @@ const proofExpLCiRaw = verifyExpLStress(proofExpLCi, {
 });
 verifyMirror(proofExpLCi, resolve("site/proof-exp-l-2worker-ci.json"), proofExpLCiRaw);
 
-// 2. Historical Stock virtax 0.1.24 50-Branch Warm CoW Density Proof (13.07x kernel dedup, 92.4% RAM saved, Run 52197367008)
+// 2. Additional Verified Stock virtax 0.1.27 Receipts (Run 52723810954 @ b0203ca: keep=1850MiB 14.06x density + 680ms uncontended Exp L)
+const density50v27Keep1850 = resolve("docs/proof-density50-virtax-0.1.27-keep1850-ci.json");
+verifyDensity50(density50v27Keep1850, { minDedup: 13, requireActivePutAway: true });
+const proofExpLCiFast = resolve("docs/proof-exp-l-2worker-ci-0.1.27-fast.json");
+verifyExpLStress(proofExpLCiFast, {
+  minClients: 4,
+  minMoves: 5,
+  minFailovers: 3,
+  requireRpo0: true,
+  rpoMode: "hot-standby-sync-rpo0",
+  requireAutoRearm: true,
+  requirePolicyPersisted: true,
+  requireOsSigkillAutonomous: true,
+});
+
+// 3. Historical Stock virtax 0.1.24 50-Branch Warm CoW Density Proof (13.07x kernel dedup, 92.4% RAM saved, Run 52197367008)
 const density50v24 = resolve("docs/proof-density50-virtax-0.1.24-ci-l1.json");
 verifyDensity50(density50v24, { minDedup: 10 });
 
