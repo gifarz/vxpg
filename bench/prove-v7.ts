@@ -4580,15 +4580,21 @@ export async function runLiveForkFencedArchiveDrProof(params: {
     );
 
     // 3. Commit 50 post-basebackup rows (+50 * 2000 = +100,000) + UPDATE row 1 (+500) -> expected sum = 200,500!
-    //    Force pg_switch_wal() and wait for that exact WAL segment to finish archiving to S3.
+    //    Commit FIRST in its own transaction, THEN call pg_switch_wal() in a separate statement so
+    //    the XLOG_XACT_COMMIT record lands inside the switched & archived WAL segment (not the next one!).
+    await execPsqlInVm(
+      client,
+      mainBr.machineId,
+      mainBr.password,
+      `INSERT INTO dr_ledger SELECT g, 2000, 'post-backup-wal' FROM generate_series(${preBackupRows + 1}, ${preBackupRows + postBackupRows}) g;
+       UPDATE dr_ledger SET balance = 1500, tag = 'post-backup-updated' WHERE id = 1;`,
+    );
     const postSwitchedWal = (
       await execPsqlInVm(
         client,
         mainBr.machineId,
         mainBr.password,
-        `INSERT INTO dr_ledger SELECT g, 2000, 'post-backup-wal' FROM generate_series(${preBackupRows + 1}, ${preBackupRows + postBackupRows}) g;
-         UPDATE dr_ledger SET balance = 1500, tag = 'post-backup-updated' WHERE id = 1;
-         SELECT pg_walfile_name(pg_switch_wal());`,
+        `SELECT pg_walfile_name(pg_switch_wal());`,
       )
     )
       .trim()

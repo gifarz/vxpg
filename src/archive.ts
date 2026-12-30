@@ -499,6 +499,7 @@ cat > /tmp/vxpg-bb/manifest.json <<EOF
 EOF
 python3 /var/lib/postgresql/data/vxpg-archive-wal.py --put-object /tmp/vxpg-bb/manifest.json manifest.json >/dev/null
 rm -rf /tmp/vxpg-bb
+PGPASSWORD="${br.password}" psql -U postgres -h 127.0.0.1 -d postgres -tAc "SELECT pg_create_restore_point('vxpg_archive_base');" >/dev/null
 SW_WAL=$(PGPASSWORD="${br.password}" psql -U postgres -h 127.0.0.1 -d postgres -tAc "SELECT pg_walfile_name(pg_switch_wal());")
 for i in $(seq 1 60); do
   READY=$(PGPASSWORD="${br.password}" psql -U postgres -h 127.0.0.1 -d postgres -tAc "SELECT CASE WHEN last_archived_wal IS NOT NULL AND last_archived_wal NOT LIKE '%.backup' AND last_archived_wal >= '$SW_WAL' THEN 1 ELSE 0 END FROM pg_stat_archiver;")
