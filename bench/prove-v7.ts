@@ -5512,7 +5512,16 @@ export async function runHeadlineCowProof(params: {
          INSERT INTO nc_lsn SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, 2000) g;
          CHECKPOINT;`,
       );
-      const nc5Healthy = JSON.parse(
+      const parseJsonLine = (raw: string): Record<string, unknown> => {
+        const line = raw
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l.startsWith("{"))
+          .pop();
+        if (!line) throw new Error(`Expected JSON line in psql output, got: ${raw}`);
+        return JSON.parse(line) as Record<string, unknown>;
+      };
+      const nc5Healthy = parseJsonLine(
         await execPsqlInVm(
           client,
           ncVm.id,
@@ -5520,7 +5529,7 @@ export async function runHeadlineCowProof(params: {
           `SET vxpg_cow.test_inject_lsn_race = on; SELECT vxpg_scrub_shared_buffers()::text;`,
         ),
       ) as { vmSkippedLsnChanged?: number; visibilityMapPagesSet?: number };
-      const nc5Broken = JSON.parse(
+      const nc5Broken = parseJsonLine(
         await execPsqlInVm(
           client,
           ncVm.id,
