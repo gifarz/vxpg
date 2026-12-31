@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -443,7 +445,7 @@ func (s *vxpgGuestServer) Metrics(ctx context.Context, req *vxpgpb.JsonPayload) 
 	}
 	timeout := 5 * time.Second
 	if opts.IncludeGpa {
-		timeout = 15 * time.Second
+		timeout = 45 * time.Second
 	}
 	qctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -460,7 +462,24 @@ func (s *vxpgGuestServer) Metrics(ctx context.Context, req *vxpgpb.JsonPayload) 
 		m["error"] = err.Error()
 	}
 	if opts.IncludeGpa {
-		m["sharedBufferGpa"] = readSharedBufferGPAs(qctx, cfg.Password, opts.Database)
+		gpa := readSharedBufferGPAs(qctx, cfg.Password, opts.Database)
+		gpaJSON, jErr := json.Marshal(gpa)
+		if jErr == nil && len(gpaJSON) > 256*1024 {
+			var gzBuf bytes.Buffer
+			if zw, zErr := gzip.NewWriterLevel(&gzBuf, gzip.DefaultCompression); zErr == nil {
+				_, wErr := zw.Write(gpaJSON)
+				cErr := zw.Close()
+				if wErr == nil && cErr == nil {
+					m["sharedBufferGpaGz"] = base64.StdEncoding.EncodeToString(gzBuf.Bytes())
+				} else {
+					m["sharedBufferGpa"] = gpa
+				}
+			} else {
+				m["sharedBufferGpa"] = gpa
+			}
+		} else {
+			m["sharedBufferGpa"] = gpa
+		}
 	}
 	out, _ := json.Marshal(m)
 	return &vxpgpb.JsonPayload{Json: string(out)}, nil
@@ -612,7 +631,7 @@ func main() {
 	_ = os.Chmod(sockPath, 0o660)
 
 	st := &state{}
-	srv := grpc.NewServer()
+	srv := grpc.NewServer(grpc.MaxSendMsgSize(32<<20), grpc.MaxRecvMsgSize(32<<20))
 	initpb.RegisterGuestServer(srv, &initGuestServer{st: st})
 	vxpgpb.RegisterGuestServer(srv, &vxpgGuestServer{st: st})
 

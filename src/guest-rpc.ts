@@ -1,3 +1,4 @@
+import { gunzipSync } from "node:zlib";
 import type { Client, MachineId } from "virtax";
 import type { GuestMetricsResponse, GuestQueryResponse, GuestStatusResponse } from "./types.js";
 
@@ -98,7 +99,12 @@ export async function guestMetrics(
     .service(machineId as MachineId, GUEST_SERVICE_NAME)
     .unary("/vxpg.Guest/Metrics", payload);
   const json = decodeField1String(answer);
-  const parsed = JSON.parse(json) as GuestMetricsResponse;
+  const parsed = JSON.parse(json) as GuestMetricsResponse & { sharedBufferGpaGz?: string };
+  if (!parsed.sharedBufferGpa && typeof parsed.sharedBufferGpaGz === "string" && parsed.sharedBufferGpaGz.length > 0) {
+    const raw = gunzipSync(Buffer.from(parsed.sharedBufferGpaGz, "base64")).toString("utf8");
+    parsed.sharedBufferGpa = JSON.parse(raw) as GuestMetricsResponse["sharedBufferGpa"];
+    delete parsed.sharedBufferGpaGz;
+  }
   if (!parsed.tables) parsed.tables = [];
   return parsed;
 }

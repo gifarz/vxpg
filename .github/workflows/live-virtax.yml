@@ -541,13 +541,13 @@ jobs:
           sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
           make -C services/ebpf all
 
-      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.27 put_away + keep=1850MiB + overcommit=2.0)
+      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.27 put_away + keep=2200MiB + overcommit=2.0)
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
           VXPG_ENABLE_PUT_AWAY: "1"
           VXPG_OVERCOMMIT: "2.0"
           VXPG_PUT_AWAY_SIZE: "25GiB"
-          VXPG_PUT_AWAY_KEEP: "1850MiB"
+          VXPG_PUT_AWAY_KEEP: "2200MiB"
         run: |
           chmod +x scripts/ci-bootstrap-virtax.sh
           ./scripts/ci-bootstrap-virtax.sh "$IMAGE_TAG" "$HOME/virtax-ci"
@@ -597,7 +597,7 @@ jobs:
             .ramSavingsPctVsVirtual >= 70 and
             .virtaxControlAfterScan.available == true and
             .virtaxControlAfterScan.dedupRatio > 2 and
-            (.virtaxControlAfterScan.heldPutAwayMiB > 0 or .virtaxControlAfterScan.heldInMemoryMiB <= 1900)
+            (.virtaxControlAfterScan.heldPutAwayMiB > 0 or .virtaxControlAfterScan.heldInMemoryMiB <= 2250)
           ' /tmp/ci-density50.json >/dev/null
 
           echo "## Live 50-Branch Warm CoW Density Proof" >> "$GITHUB_STEP_SUMMARY"

@@ -5342,10 +5342,18 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
                 mRowsDirtyGpaPages = mRel.dirtyPages;
                 mRowsDirtyMiB = mRel.dirtyMiB;
               }
+            } else {
+              console.warn(`  [prove-headline] GPA HOLDS attribute failed (${tag}): ${attr.error ?? "unknown"}`);
             }
+          } else {
+            console.warn(
+              `  [prove-headline] guestMetrics GPA unsupported (${tag}): supported=${gpa?.supported} runs=${gpa?.bufferBlocksRuns?.length ?? 0} err=${gpa?.error ?? "-"}`,
+            );
           }
-        } catch {
-          // optional when probe is absent
+        } catch (gpaErr) {
+          console.warn(
+            `  [prove-headline] GPA attribution error (${tag}): ${gpaErr instanceof Error ? gpaErr.message : String(gpaErr)}`,
+          );
         }
       }
 
