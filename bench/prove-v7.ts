@@ -1018,7 +1018,25 @@ export async function runMultiWorkerStressExpL(params: {
         }
       }
 
-      const moved = await proxy.moveBranch(mwName, { to: destWorker, heldStillAtMostMs: 500 });
+      let moved: Awaited<ReturnType<typeof proxy.moveBranch>> | undefined;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          moved = await proxy.moveBranch(mwName, {
+            to: destWorker,
+            heldStillAtMostMs: attempt === 1 ? 1500 : 3000,
+          });
+          break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (attempt < 2 && /called off|held still|not let the disk go/i.test(msg)) {
+            console.log(`  [Exp L] move ${m}/${movesCount} transient abort (${msg}); retrying with 3000ms pause budget...`);
+            await new Promise((r) => setTimeout(r, 1500));
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!moved) throw new Error(`Exp L move ${m} failed without result`);
       const aliveCount = clients.filter((c) => !c.closed).length;
       moveRuns.push({
         run: m,

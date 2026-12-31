@@ -514,7 +514,7 @@ jobs:
           if-no-files-found: ignore
 
   live-density50:
-    name: "Live 50-Branch Warm CoW Density Proof (25.6 GiB Virtual on 16 GiB L1 KVM · 0.1.27 put_away)"
+    name: "Live 50-Branch Warm CoW Density Proof (25.6 GiB Virtual on 16 GiB L1 KVM · 0.1.29 put_away)"
     if: (github.event_name == 'workflow_dispatch' && inputs.run_density50 == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 35
@@ -542,7 +542,7 @@ jobs:
           sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
           make -C services/ebpf all
 
-      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.27 put_away + keep=2200MiB + overcommit=2.0)
+      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.29 put_away + keep=2200MiB + overcommit=2.0)
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
           VXPG_ENABLE_PUT_AWAY: "1"
