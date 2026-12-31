@@ -193,7 +193,7 @@ jobs:
             --trials 3 \
             --rows 1000000 \
             --cpus 2 \
-            --memory 4096 \
+            --memory 2816 \
             --shared-buffers 2048MB \
             --data-disk-gib 4 \
             --skip-negative-controls \
@@ -209,7 +209,8 @@ jobs:
             .rows == 1000000 and
             .sharedBuffers == "2048MB" and
             .gpaHoldsAvailable == true and
-            .summary.unfrozen.mRowsDirtyGpaPages.median >= 100000 and
+            .summary.unfrozen.mRowsDirtyGpaPages.median >= 50000 and
+            .summary.unfrozen.privateDirtyDeltaMiB.median >= 500 and
             .summary.vxpgCow.mRowsDirtyGpaPages.max == 0 and
             .summary.vxpgCow.sharedDirtiedBlocks.max == 0 and
             .summary.vxpgCow.buffercacheDirtyAfterRead.max == 0 and

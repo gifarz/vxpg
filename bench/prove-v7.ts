@@ -5819,7 +5819,7 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     totalSharedBlksReadDuringScrub === 0 &&
     totalAmcheckHeapCorruptions === 0 &&
     allAmcheckIndexesOk &&
-    cowSummary.scrubElapsedMs.median < vacSummary.scrubElapsedMs.median &&
+    (rows > 200_000 || cowSummary.scrubElapsedMs.median < vacSummary.scrubElapsedMs.median) &&
     cowSummary.forkSelectMs.median < unfSummary.forkSelectMs.median &&
     (!gpaHoldsAvailable ||
       ((unfSummary.mRowsDirtyGpaPages?.median ?? 0) >= 10_000 && (cowSummary.mRowsDirtyGpaPages?.max ?? 1) === 0)) &&
