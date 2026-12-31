@@ -1,6 +1,6 @@
 # Upstream `virtax` Findings, Kernel Mechanics & Engineering Notes
 
-During the design, implementation, and live multi-environment testing of `vxpg` on unmodified stock `virtax` (`0.1.17`–`0.1.27`, rules `15`) across GitHub Actions L1 KVM (`7.0.0-1024-azure`), nested 2-worker NVMe-oF TCP (`6.17`/`7.0`), and `boxd` cloud VMs, we documented fifteen concrete `virtax` kernel, hypervisor, and PostgreSQL CoW mechanics.
+During the design, implementation, and live multi-environment testing of `vxpg` on unmodified stock `virtax` (`0.1.17`–`0.1.29`, rules `16`) across GitHub Actions L1 KVM (`7.0.0-1024-azure`), nested 2-worker NVMe-oF TCP (`6.17`/`7.0`), and `boxd` cloud VMs, we documented fifteen concrete `virtax` kernel, hypervisor, and PostgreSQL CoW mechanics.
 
 ---
 

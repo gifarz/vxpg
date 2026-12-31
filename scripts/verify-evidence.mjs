@@ -965,13 +965,13 @@ function verifyHeadlineCowProof(path, { expectedTrials = 10, requireNegativeCont
   return raw;
 }
 
-// 0. Pre-registered n=10 Headline Proof + 6 External Oracles + 5 Live Negative Controls (Run 52847739691 @ a1c5052):
-const headlineCi = resolve("docs/proof-headline-0.1.27-ci.json");
+// 0. Pre-registered n=10 Headline Proof + 6 External Oracles + 5 Live Negative Controls (Stock virtax 0.1.29 rules 16, Run 53026303868 @ ce7dd9d):
+const headlineCi = resolve("docs/proof-headline-0.1.29-ci.json");
 const headlineCiRaw = verifyHeadlineCowProof(headlineCi);
 verifyMirror(headlineCi, resolve("site/proof-headline-ci.json"), headlineCiRaw);
 
-// 0b. Large-Scale Verification (2 GiB shared_buffers, 1,000,000 rows / 558 MiB table, 2 vCPU, 4 GiB pgdata Disk, n=3, Run 52872487708 @ 496b8cf):
-const headlineScale2gCi = resolve("docs/proof-headline-scale2g-0.1.27-ci.json");
+// 0b. Large-Scale Verification (2 GiB shared_buffers, 1,000,000 rows / 558 MiB table, 2 vCPU, 4 GiB pgdata Disk, n=3, Run 53026303868 @ ce7dd9d):
+const headlineScale2gCi = resolve("docs/proof-headline-scale2g-0.1.29-ci.json");
 const headlineScale2gCiRaw = verifyHeadlineCowProof(headlineScale2gCi, {
   expectedTrials: 3,
   requireNegativeControls: false,
@@ -979,14 +979,14 @@ const headlineScale2gCiRaw = verifyHeadlineCowProof(headlineScale2gCi, {
 });
 verifyMirror(headlineScale2gCi, resolve("site/proof-headline-scale2g-ci.json"), headlineScale2gCiRaw);
 
-// 1. Unified Public GitHub Actions Stock virtax 0.1.27 (rules 15) Run 52847739691 (ALL 4 JOBS GREEN @ a1c5052, Headline + Exp A-R):
+// 1. Unified Public GitHub Actions Stock virtax 0.1.29 (rules 16) Run 53026303868 (ALL 4 JOBS GREEN @ ce7dd9d, Headline + Scale 2G + Exp A-R):
 //    1a. L1 KVM Full Proof & Bench (Exp A-K, M v5) + Multi-Frame Burst Exp O + Live Merge Exp P + COPY Rescue Exp Q + Fork-Fenced S3 DR Exp R
-const benchCi = resolve("docs/bench-results-virtax-0.1.27-ci-l1.json");
-const proofCi = resolve("docs/proof-virtax-0.1.27-ci-l1.json");
-const ebpfHibCi = resolve("docs/proof-ebpf-hibernate-gate-0.1.27-ci.json");
-const liveMergeCi = resolve("docs/proof-live-merge-0.1.27-ci.json");
-const copyRescueCi = resolve("docs/proof-copy-rescue-0.1.27-ci.json");
-const archiveDrCi = resolve("docs/proof-archive-dr-0.1.27-ci.json");
+const benchCi = resolve("docs/bench-results-virtax-0.1.29-ci-l1.json");
+const proofCi = resolve("docs/proof-virtax-0.1.29-ci-l1.json");
+const ebpfHibCi = resolve("docs/proof-ebpf-hibernate-gate-0.1.29-ci.json");
+const liveMergeCi = resolve("docs/proof-live-merge-0.1.29-ci.json");
+const copyRescueCi = resolve("docs/proof-copy-rescue-0.1.29-ci.json");
+const archiveDrCi = resolve("docs/proof-archive-dr-0.1.29-ci.json");
 const benchCiRaw = verifyBench(benchCi);
 const proofCiRaw = verifyProof(proofCi, {
   requireMultiWorker: false,
@@ -1006,13 +1006,13 @@ verifyMirror(liveMergeCi, resolve("site/proof-live-merge-ci.json"), liveMergeCiR
 verifyMirror(copyRescueCi, resolve("site/proof-copy-rescue-ci.json"), copyRescueCiRaw);
 verifyMirror(archiveDrCi, resolve("site/proof-archive-dr-ci.json"), archiveDrCiRaw);
 
-//    1b. 50-Branch Warm CoW Density Proof on Stock virtax 0.1.27 (put_away=25GiB + keep=2200MiB + overcommit=2.0, active put_away eviction!)
-const density50v27 = resolve("docs/proof-density50-virtax-0.1.27-ci-l1.json");
-const density50v27Raw = verifyDensity50(density50v27, { minDedup: 10, requireActivePutAway: true });
-verifyMirror(density50v27, resolve("site/proof-density50-ci-l1.json"), density50v27Raw);
+//    1b. 50-Branch Warm CoW Density Proof on Stock virtax 0.1.29 (put_away=25GiB + keep=2200MiB + overcommit=2.0, active put_away eviction!)
+const density50v29 = resolve("docs/proof-density50-virtax-0.1.29-ci-l1.json");
+const density50v29Raw = verifyDensity50(density50v29, { minDedup: 10, requireActivePutAway: true });
+verifyMirror(density50v29, resolve("site/proof-density50-ci-l1.json"), density50v29Raw);
 
-//    1c. 2-Worker NVMe-oF TCP Real OS kill -9 virtax-vmm + Autonomous Hot-Standby RPO=0 + Auto-Rearm Proof on Stock virtax 0.1.27 (Run 52767890332)
-const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.27.json");
+//    1c. 2-Worker NVMe-oF TCP Real OS kill -9 virtax-vmm + Autonomous Hot-Standby RPO=0 + Auto-Rearm Proof on Stock virtax 0.1.29 (Run 53026303868)
+const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.29.json");
 const proofExpLCiRaw = verifyExpLStress(proofExpLCi, {
   minClients: 4,
   minMoves: 5,
@@ -1025,7 +1025,9 @@ const proofExpLCiRaw = verifyExpLStress(proofExpLCi, {
 });
 verifyMirror(proofExpLCi, resolve("site/proof-exp-l-2worker-ci.json"), proofExpLCiRaw);
 
-// 2. Additional Verified Stock virtax 0.1.27 Receipts (Run 52723810954 @ b0203ca: keep=1850MiB 14.06x density + 680ms uncontended Exp L)
+// 2. Archived Stock virtax 0.1.27 Receipts (v1.7.0 video provenance n=10 Run 52847739691 + keep=1850MiB 14.06x density + 680ms uncontended Exp L)
+const headlineV27 = resolve("docs/proof-headline-0.1.27-ci.json");
+verifyHeadlineCowProof(headlineV27);
 const density50v27Keep1850 = resolve("docs/proof-density50-virtax-0.1.27-keep1850-ci.json");
 verifyDensity50(density50v27Keep1850, { minDedup: 13, requireActivePutAway: true });
 const proofExpLCiFast = resolve("docs/proof-exp-l-2worker-ci-0.1.27-fast.json");

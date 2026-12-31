@@ -1,16 +1,16 @@
 {
-  "timestamp": "2026-12-30T22:03:11.425Z",
-  "commit": "a1c5052079f3de88159e83cdd12a83d1ebcaa52b",
-  "serviceImagesTag": "a1c5052079f3de88159e83cdd12a83d1ebcaa52b",
+  "timestamp": "2026-12-31T19:45:04.697Z",
+  "commit": "ce7dd9d6f822a9754f2a6966f645e422a496579d",
+  "serviceImagesTag": "ce7dd9d6f822a9754f2a6966f645e422a496579d",
   "environment": "GitHub Actions ubuntu-26.04 L1 KVM (7.0.0-1024-azure, 4 vCPU, 15 GiB RAM)",
-  "clusterBuild": "c4473dc9b62ba4b2",
-  "clusterRules": 15,
+  "clusterBuild": "d1c2a2fb533ba4f0",
+  "clusterRules": 16,
   "forkFencedArchiveDr": {
     "allPassed": true,
-    "branchName": "dr-main-ol5nr",
-    "restoredBranchName": "dr-restored-ol5nr",
-    "baseBackupBytes": 3108453,
-    "baseBackupSha256": "aadfbca0a6d192c924dc8334efa9312dac5373ced5620de6e126bdb2c2a0de7f",
+    "branchName": "dr-main-z3e7a",
+    "restoredBranchName": "dr-restored-z3e7a",
+    "baseBackupBytes": 3117191,
+    "baseBackupSha256": "ce5c8aa955b689c70fa48d9a90e06e5378b2fe4b77da9f64fb1a06369a11c258",
     "walSegmentsArchived": 5,
     "preBackupRows": 100,
     "postBackupRows": 50,
@@ -21,7 +21,7 @@
     "layer2RogueUploadBlocked": true,
     "forkPoisonObjectsCount": 0,
     "vaultTotalPuts": 7,
-    "restoreMs": 3117,
+    "restoreMs": 3605,
     "restoredInRecovery": false,
     "restoredRowCount": 150,
     "restoredBalanceSum": 200500,
@@ -29,6 +29,6 @@
     "postBackupUpdateSurvived": true,
     "amcheckHeapCorruptions": 0,
     "amcheckIndexOk": true,
-    "totalDurationMs": 21985
+    "totalDurationMs": 21997
   }
 }

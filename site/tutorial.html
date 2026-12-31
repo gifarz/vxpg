@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Tutorial · vxpg</title>
-  <meta name="description" content="Step by step tutorial to run ./try --judge on Ubuntu KVM or install vxpg native services on stock virtax 0.1.27 (rules 15), fork CoW scrubbed PostgreSQL 17 branches, roll back safely, compact via binary pg_basebackup, and verify with external oracles." />
+  <meta name="description" content="Step by step tutorial to run ./try --judge on Ubuntu KVM or install vxpg native services on stock virtax 0.1.29 (rules 16), fork CoW scrubbed PostgreSQL 17 branches, roll back safely, compact via binary pg_basebackup, and verify with external oracles." />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -50,7 +50,7 @@
     <header class="page-top">
       <span class="badge badge-accent caption-3">Interactive walkthrough</span>
       <h1 class="heading-2">Step by step tutorial</h1>
-      <p class="body-3 section-sub" style="max-width:680px">Go from a fresh stock <code class="ic">virtax 0.1.27</code> (<code class="ic">rules 15</code>) cluster to zero-copy-up PostgreSQL 17 forks verified by external oracles, reversible rollbacks, binary <code class="ic">pg_basebackup</code> compaction, and autonomous RPO 0 failover.</p>
+      <p class="body-3 section-sub" style="max-width:680px">Go from a fresh stock <code class="ic">virtax 0.1.29</code> (<code class="ic">rules 16</code>) cluster to zero-copy-up PostgreSQL 17 forks verified by external oracles, reversible rollbacks, binary <code class="ic">pg_basebackup</code> compaction, and autonomous RPO 0 failover.</p>
     </header>
 
     <div class="docs-layout">
@@ -77,7 +77,7 @@
             </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s1" aria-pressed="false">Mark complete</button>
           </div>
-          <p class="body-3" style="color:var(--ink-3)">You need a running stock <code class="ic">virtax 0.1.21</code> or newer cluster (<code class="ic">0.1.27</code> tested in CI; single node is enough), Node.js 22.5 or newer (for built in <code class="ic">node:sqlite</code>), and optionally <code class="ic">psql</code>. On a blank Ubuntu 24.04/26.04 KVM host, you can skip straight to <code class="ic">./try --judge</code> in Step 3.</p>
+          <p class="body-3" style="color:var(--ink-3)">You need a running stock <code class="ic">virtax 0.1.21</code> or newer cluster (<code class="ic">0.1.29</code> tested in CI; single node is enough), Node.js 22.5 or newer (for built in <code class="ic">node:sqlite</code>), and optionally <code class="ic">psql</code>. On a blank Ubuntu 24.04/26.04 KVM host, you can skip straight to <code class="ic">./try --judge</code> in Step 3.</p>
           <div class="code-box">
             <div class="code-head caption-4"><span>shell</span><button class="copy-btn caption-5" type="button" data-copy-target="c1">Copy</button></div>
             <pre id="c1">export VIRTAX_API=127.0.0.1
@@ -89,8 +89,8 @@ node -v</pre>
           </div>
           <details class="output-toggle">
             <summary class="caption-1"><span>Expected output</span><span class="toggle-plus" aria-hidden="true">+</span></summary>
-            <pre>The cluster runs build c4473dc9b62ba4b2.
-It applies changes by rules 15.
+            <pre>The cluster runs build d1c2a2fb533ba4f0.
+It applies changes by rules 16.
 NAME       KIND     ARCHITECTURE  ADDRESS         HEALTH
 ctl-0      control  x86-64        10.255.255.251
 ingress-0  ingress  x86-64        10.255.255.250  alive
@@ -112,12 +112,12 @@ worker-0   worker   x86-64        10.255.255.249  alive</pre>
             <pre id="c2a">[[cluster.host_services]]
 name = "vxpg-host"
 at = "169.254.169.254"
-image = "ghcr.io/gifarz/vxpg/host:496b8cfc9598ebcc1c18bc4344d3781b7d948d63"
+image = "ghcr.io/gifarz/vxpg/host:ce7dd9d6f822a9754f2a6966f645e422a496579d"
 config = { service = "vxpg-host", version = "0.9.0", adminListen = "127.0.0.1:9465" }
 
 [[cluster.guest_services]]
 name = "vxpg-guest"
-image = "ghcr.io/gifarz/vxpg/guest:496b8cfc9598ebcc1c18bc4344d3781b7d948d63"
+image = "ghcr.io/gifarz/vxpg/guest:ce7dd9d6f822a9754f2a6966f645e422a496579d"
 command = ["/vxpg-guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]</pre>
           </div>
@@ -130,9 +130,9 @@ vx guest-service list</pre>
           <details class="output-toggle">
             <summary class="caption-1"><span>Expected output</span><span class="toggle-plus" aria-hidden="true">+</span></summary>
             <pre>NAME       ADDRESS          IMAGE
-vxpg-host  169.254.169.254  ghcr.io/gifarz/vxpg/host:496b8cfc9598ebcc1c18bc4344d3781b7d948d63
+vxpg-host  169.254.169.254  ghcr.io/gifarz/vxpg/host:ce7dd9d6f822a9754f2a6966f645e422a496579d
 NAME        IMAGE                                                              HOOKS
-vxpg-guest  ghcr.io/gifarz/vxpg/guest:496b8cfc9598ebcc1c18bc4344d3781b7d948d63  before-capture, after-start-from-point, after-wake</pre>
+vxpg-guest  ghcr.io/gifarz/vxpg/guest:ce7dd9d6f822a9754f2a6966f645e422a496579d  before-capture, after-start-from-point, after-wake</pre>
           </details>
         </section>
 
@@ -144,7 +144,7 @@ vxpg-guest  ghcr.io/gifarz/vxpg/guest:496b8cfc9598ebcc1c18bc4344d3781b7d948d63  
             </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s3" aria-pressed="false">Mark complete</button>
           </div>
-          <p class="body-3" style="color:var(--ink-3)">Clone the repository, verify all 71 TypeScript tests and 16 committed receipts offline in 60 seconds, or run <code class="ic">./try --judge</code> on an Ubuntu KVM host to reproduce the <code class="ic">n = 10</code> zero-copy-up study and 5 negative controls end to end.</p>
+          <p class="body-3" style="color:var(--ink-3)">Clone the repository, verify all 71 TypeScript tests and 17 committed receipts offline in 60 seconds, or run <code class="ic">./try --judge</code> on an Ubuntu KVM host to reproduce the <code class="ic">n = 10</code> zero-copy-up study and 5 negative controls end to end.</p>
           <div class="code-box">
             <div class="code-head caption-4"><span>shell</span><button class="copy-btn caption-5" type="button" data-copy-target="c3">Copy</button></div>
             <pre id="c3">git clone https://github.com/gifarz/vxpg.git
@@ -246,7 +246,7 @@ node dist/cli.js archive enable main --endpoint https://&lt;r2-or-s3&gt; --bucke
 node dist/cli.js archive restore dr-copy --endpoint https://&lt;r2-or-s3&gt; --bucket vxpg-dr --prefix vxpg/main
 
 # Optional: deploy vxpg control plane natively inside virtax with detached WAL Disk &amp; Secret Store
-node dist/cli.js deploy --image ghcr.io/gifarz/vxpg/controlplane:496b8cfc9598ebcc1c18bc4344d3781b7d948d63 --wakes</pre>
+node dist/cli.js deploy --image ghcr.io/gifarz/vxpg/controlplane:ce7dd9d6f822a9754f2a6966f645e422a496579d --wakes</pre>
           </div>
         </section>
       </div>
