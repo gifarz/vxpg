@@ -908,8 +908,8 @@ function verifyStatSummary(label, actual, rawValues, digits = 2) {
   assert(actual.max === expMax, `${label}: max ${actual.max} != ${expMax}`);
 }
 
-function verifyHeadlineCowProof(path) {
-  assert(existsSync(path), `${path}: required headline n=10 proof artifact is missing`);
+function verifyHeadlineCowProof(path, { expectedTrials = 10, requireNegativeControls = true, minHoldsGpa = 10000 } = {}) {
+  assert(existsSync(path), `${path}: required headline proof artifact is missing`);
   if (!existsSync(path)) return "";
   const raw = readFileSync(path, "utf8");
   const data = JSON.parse(raw);
@@ -917,7 +917,10 @@ function verifyHeadlineCowProof(path) {
   const h = data.headlineCowProof;
   assert(Boolean(h) && h.allPassed === true, `${path}: headlineCowProof.allPassed must be true`);
   assert(h.dataChecksumsOn === true, `${path}: dataChecksumsOn must be true`);
-  assert(h.trialsCompleted === 10 && Array.isArray(h.trials) && h.trials.length === 10, `${path}: expected n=10 completed trials`);
+  assert(
+    h.trialsCompleted === expectedTrials && Array.isArray(h.trials) && h.trials.length === expectedTrials,
+    `${path}: expected n=${expectedTrials} completed trials`,
+  );
   assert(h.gpaHoldsAvailable === true, `${path}: expected gpaHoldsAvailable === true`);
 
   const unf = h.trials.map((t) => t.unfrozen);
@@ -938,24 +941,26 @@ function verifyHeadlineCowProof(path) {
   assert(h.summary.vxpgCow.pageinspectHintedTuples.min === h.rows, `${path}: expected vxpgCow pageinspect hinted === ${h.rows}`);
   assert(h.summary.unfrozen.buffercacheDirtyAfterRead.min >= 5000, `${path}: expected unfrozen buffercache dirty >= 5000`);
   assert(h.summary.vxpgCow.buffercacheDirtyAfterRead.max === 0, `${path}: expected vxpgCow buffercache dirty === 0`);
-  assert(h.summary.unfrozen.mRowsDirtyGpaPages.min >= 10000, `${path}: expected unfrozen HOLDS m_rows dirty >= 10000`);
+  assert(h.summary.unfrozen.mRowsDirtyGpaPages.min >= minHoldsGpa, `${path}: expected unfrozen HOLDS m_rows dirty >= ${minHoldsGpa}`);
   assert(h.summary.vxpgCow.mRowsDirtyGpaPages.max === 0, `${path}: expected vxpgCow HOLDS m_rows dirty === 0`);
-  assert(h.summary.vxpgCow.totalSharedBlksReadDuringScrub === 0, `${path}: expected 0 sharedBlksRead across all 10 trials`);
-  assert(h.summary.vxpgCow.totalAmcheckHeapCorruptions === 0 && h.summary.vxpgCow.allAmcheckIndexesOk === true, `${path}: expected amcheck=0 across all 10 forks`);
+  assert(h.summary.vxpgCow.totalSharedBlksReadDuringScrub === 0, `${path}: expected 0 sharedBlksRead across all trials`);
+  assert(h.summary.vxpgCow.totalAmcheckHeapCorruptions === 0 && h.summary.vxpgCow.allAmcheckIndexesOk === true, `${path}: expected amcheck=0 across all forks`);
 
   const expScrubSpeedup = round(h.summary.vacuumFreeze.scrubElapsedMs.median / h.summary.vxpgCow.scrubElapsedMs.median, 2);
   const expSelectSpeedup = round(h.summary.unfrozen.forkSelectMs.median / h.summary.vxpgCow.forkSelectMs.median, 2);
   assert(h.summary.scrubSpeedupVsVacuumMedian === expScrubSpeedup, `${path}: scrubSpeedupVsVacuumMedian mismatch`);
   assert(h.summary.forkSelectSpeedupVsUnfrozenMedian === expSelectSpeedup, `${path}: forkSelectSpeedupVsUnfrozenMedian mismatch`);
 
-  const reqNc = ["skip_hint_scrub", "skip_vm_update", "skip_posting_lists", "skip_lsn_recheck", "skip_atfork_reseed"];
-  assert(h.allNegativeControlsCaught === true && Array.isArray(h.negativeControls) && h.negativeControls.length === 5, `${path}: expected 5/5 negative controls caught`);
-  for (const id of reqNc) {
-    const nc = h.negativeControls.find((c) => c.id === id);
-    assert(Boolean(nc && nc.caught === true), `${path}: negative control "${id}" missing or not caught`);
+  if (requireNegativeControls) {
+    const reqNc = ["skip_hint_scrub", "skip_vm_update", "skip_posting_lists", "skip_lsn_recheck", "skip_atfork_reseed"];
+    assert(h.allNegativeControlsCaught === true && Array.isArray(h.negativeControls) && h.negativeControls.length === 5, `${path}: expected 5/5 negative controls caught`);
+    for (const id of reqNc) {
+      const nc = h.negativeControls.find((c) => c.id === id);
+      assert(Boolean(nc && nc.caught === true), `${path}: negative control "${id}" missing or not caught`);
+    }
   }
   console.log(
-    `[OK]   ${path} (n=${h.trialsCompleted}, checksums=on, HOLDS m_rows=${h.summary.unfrozen.mRowsDirtyGpaPages.median}->${h.summary.vxpgCow.mRowsDirtyGpaPages.max}pg, scrub=${h.summary.vxpgCow.scrubElapsedMs.median}ms [p5=${h.summary.vxpgCow.scrubElapsedMs.p5},p95=${h.summary.vxpgCow.scrubElapsedMs.p95}] vs VACUUM ${h.summary.vacuumFreeze.scrubElapsedMs.median}ms [${expScrubSpeedup}x], SELECT=${h.summary.vxpgCow.forkSelectMs.median}ms vs ${h.summary.unfrozen.forkSelectMs.median}ms [${expSelectSpeedup}x], amcheck=0, NC=5/5 caught, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (n=${h.trialsCompleted}, rows=${h.rows}, sb=${h.sharedBuffers}, checksums=on, HOLDS m_rows=${h.summary.unfrozen.mRowsDirtyGpaPages.median}->${h.summary.vxpgCow.mRowsDirtyGpaPages.max}pg, scrub=${h.summary.vxpgCow.scrubElapsedMs.median}ms [p5=${h.summary.vxpgCow.scrubElapsedMs.p5},p95=${h.summary.vxpgCow.scrubElapsedMs.p95}] vs VACUUM ${h.summary.vacuumFreeze.scrubElapsedMs.median}ms [${expScrubSpeedup}x], SELECT=${h.summary.vxpgCow.forkSelectMs.median}ms vs ${h.summary.unfrozen.forkSelectMs.median}ms [${expSelectSpeedup}x], amcheck=0${requireNegativeControls ? ", NC=5/5 caught" : ""}, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
   );
   return raw;
 }
@@ -964,6 +969,15 @@ function verifyHeadlineCowProof(path) {
 const headlineCi = resolve("docs/proof-headline-0.1.27-ci.json");
 const headlineCiRaw = verifyHeadlineCowProof(headlineCi);
 verifyMirror(headlineCi, resolve("site/proof-headline-ci.json"), headlineCiRaw);
+
+// 0b. Large-Scale Verification (2 GiB shared_buffers, 1,000,000 rows / 558 MiB table, 2 vCPU, 4 GiB pgdata Disk, n=3, Run 52872487708 @ 496b8cf):
+const headlineScale2gCi = resolve("docs/proof-headline-scale2g-0.1.27-ci.json");
+const headlineScale2gCiRaw = verifyHeadlineCowProof(headlineScale2gCi, {
+  expectedTrials: 3,
+  requireNegativeControls: false,
+  minHoldsGpa: 140000,
+});
+verifyMirror(headlineScale2gCi, resolve("site/proof-headline-scale2g-ci.json"), headlineScale2gCiRaw);
 
 // 1. Unified Public GitHub Actions Stock virtax 0.1.27 (rules 15) Run 52847739691 (ALL 4 JOBS GREEN @ a1c5052, Headline + Exp A-R):
 //    1a. L1 KVM Full Proof & Bench (Exp A-K, M v5) + Multi-Frame Burst Exp O + Live Merge Exp P + COPY Rescue Exp Q + Fork-Fenced S3 DR Exp R

@@ -1,6 +1,6 @@
 # `vxpg` Evidence Ledger (`Headline n = 10` + `Exp A–R`)
 
-Every measurement below comes verbatim from runtime-recorded JSON receipts generated on unmodified stock `virtax 0.1.27` (`rules 15`, zero VMM or kernel patches) in public GitHub Actions KVM CI and checked offline by `npm run verify:evidence` (`15` JSON receipts, `12` byte-for-byte `docs/` ↔ `site/` mirrors).
+Every measurement below comes verbatim from runtime-recorded JSON receipts generated on unmodified stock `virtax 0.1.27` (`rules 15`, zero VMM or kernel patches) in public GitHub Actions KVM CI and checked offline by `npm run verify:evidence` (`16` JSON receipts, `13` byte-for-byte `docs/` ↔ `site/` mirrors).
 
 ## Primary Unified 4/4 Green Public CI Run ([`52847739691`](https://github.com/gifarz/vxpg/actions/runs/52847739691) @ `a1c5052`)
 
@@ -57,6 +57,18 @@ node dist/cli.js prove-headline --trials 10 --rows 80000 --memory 384 --shared-b
 | `skip_posting_lists` | `vxpg_cow.fault_skip_posting_lists=on` | `pageinspect` `bt_page_items()` | Broken: `0` dead multi-TID posting tuples; Healthy: `5` dead multi-TID posting tuples | **true** |
 | `skip_lsn_recheck` | `vxpg_cow.fault_skip_lsn_recheck=on` + `test_inject_lsn_race=on` | `PageGetLSN` lock-upgrade mismatch guard | Healthy: `vmSkippedLsnChanged=77, vmPagesSet=0`; Broken: `vmSkippedLsnChanged=0, vmPagesSet=77` | **true** |
 | `skip_atfork_reseed` | `vxpg_cow.fault_skip_atfork_reseed=on` | Seeded `random()` collision + live fork `localCryptoEpoch` | Broken collided (`0.742944875302392 == 0.742944875302392`), fork `localCryptoEpoch=0 < forkEpoch=8`; Healthy diverged (`0.38286... != 0.30103...`) | **true** |
+
+### 2b. Large-Scale Verification: `2 GiB shared_buffers` / `1,000,000` Rows ([`docs/proof-headline-scale2g-0.1.27-ci.json`](proof-headline-scale2g-0.1.27-ci.json), 4/4 Green Run [`52872487708`](https://github.com/gifarz/vxpg/actions/runs/52872487708/job/163681117122) @ `496b8cf`)
+
+Config: `n = 3` paired trials, `1,000,000` rows (`558.04 MiB` heap table), `2 GiB shared_buffers`, `2,816 MiB` guest RAM (kept below the x86-64 `3 GiB` PCI MMIO hole so guest PFNs map 1:1 to `virtax_memory` offsets), `2 vCPU`, `4 GiB` `pgdata` block disk, `data_checksums = on`.
+
+| Mode (`n = 3`, `1M` rows, `2 GiB` `shared_buffers`) | Pre-Capture Scrub (med `[min..max]`) | Fork 1st `SELECT` (med `[min..max]`) | `pageinspect` Hinted | `EXPLAIN` & `pg_buffercache` Dirtied | Host `HOLDS` `m_rows` / `BufferBlocks` | VMM `Private_Dirty` Delta | `pg_amcheck` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Unfrozen baseline | `0 ms` | `21,554.9 ms` `[20,726..22,454]` | `0 / 1,000,000` (3/3) | `71,429 / 71,429` (3/3) | `142,858 pg` (`558.04 MiB`) / `142,870 pg` | `+649.01 MiB` `[648.49..649.05]` | — |
+| `VACUUM (FREEZE, ANALYZE)` | `9,343.4 ms` `[8,388..10,066]` | `2,250.6 ms` `[2,187..2,376]` | `1,000,000 / 1,000,000` (3/3) | `0 / 0` (3/3) | `0 pg` (`0.00 MiB`) / `7 pg` | `+29.98 MiB` `[29.86..31.03]` | — |
+| **`vxpg_cow.so`** | **`8,053.6 ms` `[7,488..8,533]` (`1.16×`, `0` reads)** | **`2,895.6 ms` `[2,550..2,983]` (`7.44×` vs unfrozen)** | **`1,000,000 / 1,000,000` (3/3)** | **`0 / 0` (3/3)** | **`0 pg` (`0.00 MiB`) / `6 pg` (`-100.0%`)** | **`+48.63 MiB` `[48.15..49.02]` (`-92.5%`)** | **`0` errors (3/3)** |
+
+> **Honest scale note:** When `100%` of a `558 MiB` table fits inside `2 GiB shared_buffers` with `data_checksums = on`, both `vxpg_cow.so` (`8.05 s`) and `VACUUM (FREEZE, ANALYZE)` (`9.34 s`) emit ~`558 MiB` of full-page checksum WAL images and approach scrub parity (trading places within ±20% across noisy CI runs), whereas `vxpg_cow.so` still eliminates all `142,858` table CoW copy-ups (`558.04 MiB → 0.00 MiB`), saves `600.4 MiB` of VMM `Private_Dirty` per fork (`-92.5%`), speeds the first read `7.44×`, and issues `0` disk reads.
 
 ---
 

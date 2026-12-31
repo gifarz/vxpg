@@ -231,6 +231,10 @@ VACUUM FREEZE  756.0 ms [709-773]   429.8 ms  [415-433]    0        0 pg      0.
         <strong>Honest trade-off vs <code class="ic">VACUUM (FREEZE, ANALYZE)</code>:</strong> <code class="ic">vxpg_cow.so</code> is 3.57× faster to prepare (211.5 ms vs 756.0 ms; 348 ms vs 855 ms including <code class="ic">CHECKPOINT</code>), issues 0 disk reads across all 10 trials, and cuts <code class="ic">BufferBlocks</code> dirty GPAs in <code class="ic">HOLDS</code> by 99.9% (11,442 → 6 pages). <code class="ic">VACUUM (FREEZE, ANALYZE)</code> saves ~3.4 MiB more non-table VMM <code class="ic">Private_Dirty</code> (2.22 vs 5.64 MiB) and scans 51 ms faster (430 vs 481 ms) because it also rewrites catalogs and reads disk. <code class="ic">vxpg_cow.so</code> intentionally leaves cold disk pages untouched.
       </div>
 
+      <div class="doc-callout accent body-6" style="margin-bottom:32px">
+        <strong>Large-scale check (2 GiB <code class="ic">shared_buffers</code>, 1,000,000 rows / 558.04 MiB table, 2 vCPU, 4 GiB <code class="ic">pgdata</code> disk, <code class="ic">data_checksums = on</code>, n = 3 · 4/4 green Run <a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/52872487708/job/163681117122" target="_blank" rel="noopener">52872487708</a> · <a class="doc-link" href="proof-headline-scale2g-ci.json">proof-headline-scale2g-ci.json</a>):</strong> Unfrozen forks fault all <strong>142,858 / 142,858</strong> <code class="ic">m_rows</code> GPAs (558.04 MiB) in host <code class="ic">HOLDS</code> (+649.01 MiB VMM <code class="ic">Private_Dirty</code>, 71,429 dirtied buffers, 21.55 s first <code class="ic">SELECT</code>). <code class="ic">vxpg_cow.so</code> drops <code class="ic">HOLDS</code> <code class="ic">m_rows</code> to <strong>0 pg (0.00 MiB, 3/3)</strong>, <code class="ic">BufferBlocks</code> 142,870 → 6 (-100.0%), VMM <code class="ic">Private_Dirty</code> to <strong>+48.63 MiB (-92.5%, saving 600 MiB/fork)</strong>, first <code class="ic">SELECT</code> to <strong>2.90 s (7.44×)</strong>, <code class="ic">pageinspect</code> 1,000,000/1,000,000, 0 disk reads, and <code class="ic">pg_amcheck = 0</code> (3/3), scrubbing in 8.05 s vs 9.34 s for <code class="ic">VACUUM FREEZE</code> (1.16×; both write ~558 MiB of checksum FPI WAL when 100% resident).
+      </div>
+
       <h3 class="title-1" style="margin-bottom:12px">5 Deliberate Negative Controls (All 5 Caught Live)</h3>
       <p class="body-6" style="color:var(--ink-3);margin:0 0 16px">Each test-only fault-injection GUC (default <code class="ic">false</code>) disables one guard inside <code class="ic">vxpg_cow.c</code> so judges can verify that external oracles detect broken behavior rather than rubber-stamping our own code.</p>
       <div class="table-wrap">
@@ -397,7 +401,7 @@ VACUUM FREEZE  756.0 ms [709-773]   429.8 ms  [415-433]    0        0 pg      0.
         <article class="card card-hover">
           <span class="step-num caption-3">02</span>
           <h3 class="title-1" style="margin-bottom:8px">Verify offline in 60 seconds</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Run <code class="ic">npm ci &amp;&amp; npm run build &amp;&amp; npm test &amp;&amp; npm run verify:evidence</code> to execute 71 TypeScript tests and recompute distributions across all 15 receipts and 12 mirrors.</p>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Run <code class="ic">npm ci &amp;&amp; npm run build &amp;&amp; npm test &amp;&amp; npm run verify:evidence</code> to execute 71 TypeScript tests and recompute distributions across all 16 receipts and 13 mirrors.</p>
         </article>
         <article class="card card-hover">
           <span class="step-num caption-3">03</span>
@@ -568,7 +572,7 @@ VACUUM FREEZE  756.0 ms [709-773]   429.8 ms  [415-433]    0        0 pg      0.
 
     <section class="container section section-sep reveal" style="text-align:center;display:flex;flex-direction:column;align-items:center;gap:24px">
       <h2 class="heading-2" style="max-width:680px">Verify with ./try --judge or inspect 4/4 green Run 52847739691</h2>
-      <p class="body-3 section-sub" style="max-width:680px">MIT licensed on unmodified stock <code class="ic">virtax 0.1.27</code> (<code class="ic">rules 15</code>) with four pinned GHCR images (<code class="ic">a1c5052</code>), 99 unit tests + PG17 <code class="ic">pg_regress</code>, and 15 verified JSON receipts.</p>
+      <p class="body-3 section-sub" style="max-width:680px">MIT licensed on unmodified stock <code class="ic">virtax 0.1.27</code> (<code class="ic">rules 15</code>) with four pinned GHCR images (<code class="ic">496b8cf</code>), 99 unit tests + PG17 <code class="ic">pg_regress</code>, and 16 verified JSON receipts.</p>
       <div class="hero-actions" style="justify-content:center">
         <a class="btn btn-primary button-md" href="https://github.com/gifarz/vxpg" target="_blank" rel="noopener">Explore GitHub repo</a>
         <a class="btn btn-ghost button-md" href="/tutorial">Start tutorial</a>

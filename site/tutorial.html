@@ -112,12 +112,12 @@ worker-0   worker   x86-64        10.255.255.249  alive</pre>
             <pre id="c2a">[[cluster.host_services]]
 name = "vxpg-host"
 at = "169.254.169.254"
-image = "ghcr.io/gifarz/vxpg/host:a1c5052079f3de88159e83cdd12a83d1ebcaa52b"
+image = "ghcr.io/gifarz/vxpg/host:496b8cfc9598ebcc1c18bc4344d3781b7d948d63"
 config = { service = "vxpg-host", version = "0.9.0", adminListen = "127.0.0.1:9465" }
 
 [[cluster.guest_services]]
 name = "vxpg-guest"
-image = "ghcr.io/gifarz/vxpg/guest:a1c5052079f3de88159e83cdd12a83d1ebcaa52b"
+image = "ghcr.io/gifarz/vxpg/guest:496b8cfc9598ebcc1c18bc4344d3781b7d948d63"
 command = ["/vxpg-guest"]
 hooks = ["before-capture", "after-start-from-point", "after-wake"]</pre>
           </div>
@@ -130,9 +130,9 @@ vx guest-service list</pre>
           <details class="output-toggle">
             <summary class="caption-1"><span>Expected output</span><span class="toggle-plus" aria-hidden="true">+</span></summary>
             <pre>NAME       ADDRESS          IMAGE
-vxpg-host  169.254.169.254  ghcr.io/gifarz/vxpg/host:a1c5052079f3de88159e83cdd12a83d1ebcaa52b
+vxpg-host  169.254.169.254  ghcr.io/gifarz/vxpg/host:496b8cfc9598ebcc1c18bc4344d3781b7d948d63
 NAME        IMAGE                                                              HOOKS
-vxpg-guest  ghcr.io/gifarz/vxpg/guest:a1c5052079f3de88159e83cdd12a83d1ebcaa52b  before-capture, after-start-from-point, after-wake</pre>
+vxpg-guest  ghcr.io/gifarz/vxpg/guest:496b8cfc9598ebcc1c18bc4344d3781b7d948d63  before-capture, after-start-from-point, after-wake</pre>
           </details>
         </section>
 
@@ -144,7 +144,7 @@ vxpg-guest  ghcr.io/gifarz/vxpg/guest:a1c5052079f3de88159e83cdd12a83d1ebcaa52b  
             </div>
             <button class="step-done-toggle button-sm" type="button" data-step-key="s3" aria-pressed="false">Mark complete</button>
           </div>
-          <p class="body-3" style="color:var(--ink-3)">Clone the repository, verify all 71 TypeScript tests and 15 committed receipts offline in 60 seconds, or run <code class="ic">./try --judge</code> on an Ubuntu KVM host to reproduce the <code class="ic">n = 10</code> zero-copy-up study and 5 negative controls end to end.</p>
+          <p class="body-3" style="color:var(--ink-3)">Clone the repository, verify all 71 TypeScript tests and 16 committed receipts offline in 60 seconds, or run <code class="ic">./try --judge</code> on an Ubuntu KVM host to reproduce the <code class="ic">n = 10</code> zero-copy-up study and 5 negative controls end to end.</p>
           <div class="code-box">
             <div class="code-head caption-4"><span>shell</span><button class="copy-btn caption-5" type="button" data-copy-target="c3">Copy</button></div>
             <pre id="c3">git clone https://github.com/gifarz/vxpg.git
@@ -246,7 +246,7 @@ node dist/cli.js archive enable main --endpoint https://&lt;r2-or-s3&gt; --bucke
 node dist/cli.js archive restore dr-copy --endpoint https://&lt;r2-or-s3&gt; --bucket vxpg-dr --prefix vxpg/main
 
 # Optional: deploy vxpg control plane natively inside virtax with detached WAL Disk &amp; Secret Store
-node dist/cli.js deploy --image ghcr.io/gifarz/vxpg/controlplane:a1c5052079f3de88159e83cdd12a83d1ebcaa52b --wakes</pre>
+node dist/cli.js deploy --image ghcr.io/gifarz/vxpg/controlplane:496b8cfc9598ebcc1c18bc4344d3781b7d948d63 --wakes</pre>
           </div>
         </section>
       </div>

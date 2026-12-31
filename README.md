@@ -18,6 +18,8 @@ Measured on GitHub Actions `ubuntu-26.04` L1 KVM (`Linux 7.0.0-1024-azure`, 4 vC
 
 > **Honest trade-off vs `VACUUM (FREEZE, ANALYZE)`:** `vxpg_cow.so` is `3.57×` faster to prepare (`211.5 ms` vs `756.0 ms`, `348 ms` vs `855 ms` including `CHECKPOINT`), performs `0` disk reads across all 10 trials, and cuts `BufferBlocks` dirty GPAs in `/dev/virtax-control` `HOLDS` by `99.9%` (`11,442 → 6` pages). `VACUUM (FREEZE, ANALYZE)` saves an extra ~`3.4 MiB` of non-table VMM `Private_Dirty` (`2.22` vs `5.64 MiB`) and scans `51 ms` faster (`430` vs `481 ms`) because it also rewrites/analyzes catalogs and touches disk. `vxpg_cow.so` intentionally leaves cold non-resident disk pages untouched.
 
+> **Large-scale check (`2 GiB shared_buffers`, `1,000,000` rows / `558.04 MiB` table, `2 vCPU`, `4 GiB` `pgdata` disk, `data_checksums = on`, `n = 3`, 4/4 green Run [`52872487708`](https://github.com/gifarz/vxpg/actions/runs/52872487708/job/163681117122) @ `496b8cf`, [`docs/proof-headline-scale2g-0.1.27-ci.json`](docs/proof-headline-scale2g-0.1.27-ci.json)):** Unfrozen forks fault all **`142,858 / 142,858` `m_rows` GPAs (`558.04 MiB`)** in host `HOLDS` (`+649.01 MiB` VMM `Private_Dirty`, `71,429` dirtied buffers, `21.55 s` first `SELECT`). `vxpg_cow.so` drops `m_rows` `HOLDS` to **`0 pg` (`0.00 MiB`, 3/3)**, `BufferBlocks` `142,870 → 6` (`-100.0%`), VMM `Private_Dirty` to **`+48.63 MiB` (`-92.5%`, saving `600 MiB`/fork)**, first `SELECT` to **`2.90 s` (`7.44×`)**, `pageinspect` **`1,000,000/1,000,000`**, `0` disk reads, and `pg_amcheck = 0` (3/3) — scrubbing in `8.05 s` vs `9.34 s` for `VACUUM FREEZE` (`1.16×`; on a 100%-resident `558 MiB` table with `data_checksums = on`, both arms are dominated by writing `558 MiB` of full-page checksum WAL).
+
 ![vxpg n=10 Zero-Copy-Up Proof Summary](docs/vxpg-proof-summary.svg)
 
 **Demo Video (1080p, `2:58`):** [`vxpg-demo.mp4`](https://vxpg.pages.dev/vxpg-demo.mp4) ([GitHub Release `v1.7.0`](https://github.com/gifarz/vxpg/releases/tag/v1.7.0)) · **4/4 Green 0.1.27 CI Run:** [`52847739691`](https://github.com/gifarz/vxpg/actions/runs/52847739691) · **Full 10-Trial + `Exp A–R` Ledger:** [`docs/EVIDENCE.md`](docs/EVIDENCE.md) · **Docs & Tutorial:** [`vxpg.pages.dev`](https://vxpg.pages.dev) · **CLI:** [`docs/CLI.md`](docs/CLI.md) · **Upstream Issues (confirmed by `laurci`):** [`#3077`](https://github.com/boxd-sh/virtax/issues/3077) · [`#3078`](https://github.com/boxd-sh/virtax/issues/3078)
@@ -32,7 +34,7 @@ Measured on GitHub Actions `ubuntu-26.04` L1 KVM (`Linux 7.0.0-1024-azure`, 4 vC
 ./try --judge
 ```
 
-**Offline in 60 seconds (runs 71 TypeScript unit/integration tests and recomputes every distribution across 15 committed JSON receipts and 12 `docs/` ↔ `site/` mirrors):**
+**Offline in 60 seconds (runs 71 TypeScript unit/integration tests and recomputes every distribution across 16 committed JSON receipts and 13 `docs/` ↔ `site/` mirrors):**
 
 ```bash
 npm ci && npm run build && npm test && npm run verify:evidence
@@ -118,7 +120,7 @@ To verify that our test harness actually detects regressions when a mechanism is
 
 Requires stock `virtax 0.1.21+` (`0.1.27`, `rules 15` tested in CI), Node.js `>= 22.5` (`node:sqlite`), and `VIRTAX_API` / `VIRTAX_API_KEY`.
 
-1. Append [`cluster/services.snippet.toml`](cluster/services.snippet.toml) (pinned to GHCR commit tag `a1c5052079f3de88159e83cdd12a83d1ebcaa52b` for `host`, `guest`, `controlplane`, `pg17`) to `cluster.toml` and run `./virtax-install up cluster.toml`.
+1. Append [`cluster/services.snippet.toml`](cluster/services.snippet.toml) (pinned to GHCR commit tag `496b8cfc9598ebcc1c18bc4344d3781b7d948d63` for `host`, `guest`, `controlplane`, `pg17`) to `cluster.toml` and run `./virtax-install up cluster.toml`.
 2. Run `./try --judge` (on Ubuntu KVM) or use the CLI directly:
    ```bash
    node dist/cli.js init --logical --force && node dist/cli.js doctor
