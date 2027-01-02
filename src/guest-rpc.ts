@@ -125,6 +125,7 @@ export interface CowScrubResult {
   vmSharedBlksRead?: number;
   tuplesHinted?: number;
   visibilityMapPagesSet?: number;
+  heapPagesPruned?: number;
   relallvisibleUpdates?: number;
   indexPagesScanned?: number;
   indexTuplesHinted?: number;

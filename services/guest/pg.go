@@ -47,6 +47,7 @@ type cowScrubResult struct {
 	VmSharedBlksRead            int64    `json:"vmSharedBlksRead,omitempty"`
 	TuplesHinted                int64    `json:"tuplesHinted,omitempty"`
 	VisibilityMapPagesSet       int64    `json:"visibilityMapPagesSet,omitempty"`
+	HeapPagesPruned             int64    `json:"heapPagesPruned,omitempty"`
 	RelallvisibleUpdates        int64    `json:"relallvisibleUpdates,omitempty"`
 	IndexPagesScanned           int64    `json:"indexPagesScanned,omitempty"`
 	IndexTuplesHinted           int64    `json:"indexTuplesHinted,omitempty"`
@@ -295,6 +296,7 @@ func runCowExtensionScrub(ctx context.Context, password string) (*cowScrubResult
 		agg.VmSharedBlksRead += one.VmSharedBlksRead
 		agg.TuplesHinted += one.TuplesHinted
 		agg.VisibilityMapPagesSet += one.VisibilityMapPagesSet
+		agg.HeapPagesPruned += one.HeapPagesPruned
 		agg.RelallvisibleUpdates += one.RelallvisibleUpdates
 		agg.IndexPagesScanned += one.IndexPagesScanned
 		agg.IndexTuplesHinted += one.IndexTuplesHinted

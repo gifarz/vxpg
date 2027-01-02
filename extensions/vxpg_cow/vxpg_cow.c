@@ -141,6 +141,7 @@ typedef struct VxpgCowShmem
 	pg_atomic_uint64 last_vm_shared_blks_read;
 	pg_atomic_uint64 last_tuples_hinted;
 	pg_atomic_uint64 last_vm_pages_set;
+	pg_atomic_uint64 last_heap_pages_pruned;
 	pg_atomic_uint64 last_vm_skipped_lsn_changed;
 	pg_atomic_uint64 last_relallvisible_updates;
 	pg_atomic_uint64 last_index_pages_scanned;
@@ -406,6 +407,7 @@ vxpg_shmem_startup(void)
 		pg_atomic_init_u64(&vxpg_shmem->last_vm_shared_blks_read, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_tuples_hinted, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_vm_pages_set, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_heap_pages_pruned, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_vm_skipped_lsn_changed, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_relallvisible_updates, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_index_pages_scanned, 0);
@@ -778,6 +780,7 @@ vxpg_heap_tid_is_resident_dead(Relation heapRel,
 		Page		hpage = BufferGetPage(hbuf);
 
 		if (!PageIsNew(hpage) && PageGetSpecialSize(hpage) == 0 &&
+			!PageIsAllVisible(hpage) &&
 			hoff >= FirstOffsetNumber && hoff <= PageGetMaxOffsetNumber(hpage))
 		{
 			ItemId		hlp = PageGetItemId(hpage, hoff);
@@ -834,6 +837,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	uint64		buffers_skipped_rewrite = 0;
 	uint64		tuples_hinted = 0;
 	uint64		vm_pages_set = 0;
+	uint64		heap_pages_pruned = 0;
 	uint64		vm_skipped_lsn_changed = 0;
 	uint64		relallvisible_updates = 0;
 	uint64		index_pages_scanned = 0;
@@ -1107,6 +1111,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 				Buffer		buf;
 				Page		page;
 				bool		vm_candidate = false;
+				bool		prune_candidate = false;
 				XLogRecPtr	saved_lsn = InvalidXLogRecPtr;
 				TransactionId saved_cutoff_xid = InvalidTransactionId;
 
@@ -1187,9 +1192,14 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 								shared_catalog_buffers_dirtied++;
 						}
 
-						if (can_set_vm && !PageIsAllVisible(page) && maxoff >= FirstOffsetNumber)
+						if (can_set_vm && !PageIsAllVisible(page))
 						{
-							if (vxpg_heap_page_all_visible(page, buf, relid, blkno, oldestXmin, &saved_cutoff_xid))
+							if (TransactionIdIsValid(((PageHeader) page)->pd_prune_xid))
+							{
+								prune_candidate = true;
+							}
+							else if (maxoff >= FirstOffsetNumber &&
+									 vxpg_heap_page_all_visible(page, buf, relid, blkno, oldestXmin, &saved_cutoff_xid))
 							{
 								saved_lsn = PageGetLSN(page);
 								vm_candidate = true;
@@ -1199,6 +1209,20 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 				}
 
 				LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+
+				/*
+				 * Eliminate PostgreSQL's second read-only CoW mutation: pages carrying a
+				 * committed UPDATE/DELETE pd_prune_xid trigger heap_page_prune_opt() during
+				 * a read-only SELECT on a fork, faulting 4 KiB GPAs in virtax_host.ko even
+				 * when tuple hint bits are settled. Invoking heap_page_prune_opt() once
+				 * pre-capture (pin-only, non-blocking ConditionalLockBufferForCleanup)
+				 * settles dead line pointers before Point capture so child reads copy 0 pages.
+				 */
+				if (prune_candidate)
+				{
+					heap_page_prune_opt(rel, buf);
+					heap_pages_pruned++;
+				}
 
 				/*
 				 * Set PD_ALL_VISIBLE + VISIBILITYMAP_ALL_VISIBLE following PostgreSQL's
@@ -1490,6 +1514,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		pg_atomic_write_u64(&vxpg_shmem->last_vm_shared_blks_read, vm_shared_blks_read);
 		pg_atomic_write_u64(&vxpg_shmem->last_tuples_hinted, tuples_hinted);
 		pg_atomic_write_u64(&vxpg_shmem->last_vm_pages_set, vm_pages_set);
+		pg_atomic_write_u64(&vxpg_shmem->last_heap_pages_pruned, heap_pages_pruned);
 		pg_atomic_write_u64(&vxpg_shmem->last_vm_skipped_lsn_changed, vm_skipped_lsn_changed);
 		pg_atomic_write_u64(&vxpg_shmem->last_relallvisible_updates, relallvisible_updates);
 		pg_atomic_write_u64(&vxpg_shmem->last_index_pages_scanned, index_pages_scanned);
@@ -1514,6 +1539,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					 ",\"vmSharedBlksRead\":" UINT64_FORMAT
 					 ",\"tuplesHinted\":" UINT64_FORMAT
 					 ",\"visibilityMapPagesSet\":" UINT64_FORMAT
+					 ",\"heapPagesPruned\":" UINT64_FORMAT
 					 ",\"vmSkippedLsnChanged\":" UINT64_FORMAT
 					 ",\"relallvisibleUpdates\":" UINT64_FORMAT
 					 ",\"indexPagesScanned\":" UINT64_FORMAT
@@ -1535,6 +1561,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					 vm_shared_blks_read,
 					 tuples_hinted,
 					 vm_pages_set,
+					 heap_pages_pruned,
 					 vm_skipped_lsn_changed,
 					 relallvisible_updates,
 					 index_pages_scanned,
@@ -2073,6 +2100,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 	uint64		vm_blks_read = 0;
 	uint64		hinted = 0;
 	uint64		vm_set = 0;
+	uint64		pruned = 0;
 	uint64		vm_skipped_lsn = 0;
 	uint64		relallvisible_updates = 0;
 	uint64		idx_scanned = 0;
@@ -2101,6 +2129,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 		vm_blks_read = pg_atomic_read_u64(&vxpg_shmem->last_vm_shared_blks_read);
 		hinted = pg_atomic_read_u64(&vxpg_shmem->last_tuples_hinted);
 		vm_set = pg_atomic_read_u64(&vxpg_shmem->last_vm_pages_set);
+		pruned = pg_atomic_read_u64(&vxpg_shmem->last_heap_pages_pruned);
 		vm_skipped_lsn = pg_atomic_read_u64(&vxpg_shmem->last_vm_skipped_lsn_changed);
 		relallvisible_updates = pg_atomic_read_u64(&vxpg_shmem->last_relallvisible_updates);
 		idx_scanned = pg_atomic_read_u64(&vxpg_shmem->last_index_pages_scanned);
@@ -2133,6 +2162,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 ",\"lastVmSharedBlksRead\":" UINT64_FORMAT
 					 ",\"lastTuplesHinted\":" UINT64_FORMAT
 					 ",\"lastVisibilityMapPagesSet\":" UINT64_FORMAT
+					 ",\"lastHeapPagesPruned\":" UINT64_FORMAT
 					 ",\"lastVmSkippedLsnChanged\":" UINT64_FORMAT
 					 ",\"lastRelallvisibleUpdates\":" UINT64_FORMAT
 					 ",\"lastIndexPagesScanned\":" UINT64_FORMAT
@@ -2161,6 +2191,7 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 vm_blks_read,
 					 hinted,
 					 vm_set,
+					 pruned,
 					 vm_skipped_lsn,
 					 relallvisible_updates,
 					 idx_scanned,
