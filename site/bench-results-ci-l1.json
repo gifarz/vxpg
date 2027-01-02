@@ -1,98 +1,98 @@
 {
-  "timestamp": "2026-12-31T19:38:33.420Z",
-  "commit": "ce7dd9d6f822a9754f2a6966f645e422a496579d",
-  "serviceImagesTag": "ce7dd9d6f822a9754f2a6966f645e422a496579d",
+  "timestamp": "2027-01-02T05:28:02.854Z",
+  "commit": "86f9221125b7b398bf18541420ea3f6771099c2f",
+  "serviceImagesTag": "86f9221125b7b398bf18541420ea3f6771099c2f",
   "serviceImages": {
-    "guest": "ghcr.io/gifarz/vxpg/guest:ce7dd9d6f822a9754f2a6966f645e422a496579d",
-    "host": "ghcr.io/gifarz/vxpg/host:ce7dd9d6f822a9754f2a6966f645e422a496579d"
+    "guest": "ghcr.io/gifarz/vxpg/guest:86f9221125b7b398bf18541420ea3f6771099c2f",
+    "host": "ghcr.io/gifarz/vxpg/host:86f9221125b7b398bf18541420ea3f6771099c2f"
   },
   "environment": "GitHub Actions ubuntu-26.04 L1 KVM (7.0.0-1024-azure, 4 vCPU, 15 GiB RAM)",
-  "clusterBuild": "d1c2a2fb533ba4f0",
+  "clusterBuild": "dba406df9d07b3d9",
   "clusterRules": 16,
   "image": "docker.io/library/postgres:17-alpine",
   "metrics": [
     {
       "label": "Cold OCI Postgres boot -> ready",
       "runsMs": [
-        3138,
-        2920,
-        2937
+        2530,
+        2229,
+        2233
       ],
-      "medianMs": 2937,
-      "minMs": 2920,
-      "maxMs": 3138,
+      "medianMs": 2233,
+      "minMs": 2229,
+      "maxMs": 2530,
       "notes": "cached OCI image + initdb + WAL startup (excludes registry pull)"
     },
     {
       "label": "Warm pinned template -> ready",
       "runsMs": [
-        534,
-        558,
-        531
+        461,
+        442,
+        461
       ],
-      "medianMs": 534,
-      "minMs": 531,
-      "maxMs": 558,
+      "medianMs": 461,
+      "minMs": 442,
+      "maxMs": 461,
       "notes": "CoW disk copy + memory resume"
     },
     {
       "label": "Live Point capture (CHECKPOINT hook)",
       "runsMs": [
-        194,
-        205,
-        209
+        252,
+        237,
+        309
       ],
-      "medianMs": 205,
-      "minMs": 194,
-      "maxMs": 209,
+      "medianMs": 252,
+      "minMs": 237,
+      "maxMs": 309,
       "notes": "includes HOOK_BEFORE_CAPTURE"
     },
     {
       "label": "Idle template branch fork -> ready",
       "runsMs": [
-        478,
-        534,
-        504
+        401,
+        410,
+        423
       ],
-      "medianMs": 504,
-      "minMs": 478,
-      "maxMs": 534,
+      "medianMs": 410,
+      "minMs": 401,
+      "maxMs": 423,
       "notes": "idle CoW fork + HOOK_AFTER_START_FROM_POINT"
     },
     {
       "label": "Hibernate (CHECKPOINT hook)",
       "runsMs": [
-        388,
-        373,
-        374
+        397,
+        412,
+        480
       ],
-      "medianMs": 374,
-      "minMs": 373,
-      "maxMs": 388,
+      "medianMs": 412,
+      "minMs": 397,
+      "maxMs": 480,
       "notes": "includes HOOK_BEFORE_CAPTURE"
     },
     {
       "label": "Wake (API -> running)",
       "runsMs": [
-        342,
-        377,
-        400
+        300,
+        291,
+        285
       ],
-      "medianMs": 377,
-      "minMs": 342,
-      "maxMs": 400,
+      "medianMs": 291,
+      "minMs": 285,
+      "maxMs": 300,
       "notes": "includes HOOK_AFTER_WAKE"
     },
     {
       "label": "Wake-on-Connect (psql SELECT 1)",
       "runsMs": [
-        609,
-        540,
-        559
+        496,
+        461,
+        496
       ],
-      "medianMs": 559,
-      "minMs": 540,
-      "maxMs": 609,
+      "medianMs": 496,
+      "minMs": 461,
+      "maxMs": 496,
       "notes": "hibernated -> TCP proxy -> query result"
     }
   ]

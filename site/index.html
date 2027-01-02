@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>vxpg · Zero-Copy-Up PostgreSQL 17 Forking on Stock virtax</title>
-  <meta name="description" content="Fork a running PostgreSQL 17 microVM on stock virtax 0.1.29 and its first read copies 0 table pages instead of 44.65 MiB. Verified across n=10 paired trials (data_checksums=on), 6 independent external oracles, 5 deliberate negative controls, and upstream PG17 pg_regress." />
-  <meta property="og:title" content="vxpg · Zero-Copy-Up PostgreSQL 17 Forking on Stock virtax" />
-  <meta property="og:description" content="Fork a running PostgreSQL 17 microVM on stock virtax 0.1.29 and copy 0 table pages instead of 44.65 MiB on first read. n=10 paired trials, 6 external oracles, 5/5 negative controls caught, and ./try --judge." />
+  <meta name="description" content="Fork a running PostgreSQL 17 microVM on stock virtax 0.1.30 and copy 0 table pages instead of 44.65 MiB on first read. Verified across 4 live regimes (up to 134x faster than VACUUM FREEZE with 0 heap reads), 6 external oracles, 5 negative controls, and upstream PG17 pg_regress." />
+  <meta property="og:title" content="vxpg · Zero-Copy-Up PostgreSQL 17 Forking on Stock virtax 0.1.30" />
+  <meta property="og:description" content="Fork a running PostgreSQL 17 microVM on stock virtax 0.1.30 and copy 0 table pages on first read. 4 live regimes (134x partial resident, 81x incremental), 6 external oracles, 5/5 negative controls caught, and ./try --judge." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://vxpg.pages.dev/" />
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
@@ -52,38 +52,39 @@
 
   <main id="main">
     <section class="container hero">
-      <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>4/4 Green Stock virtax 0.1.29 CI · n = 10 Paired Trials · 6 External Oracles</span>
+      <span class="badge badge-accent caption-3"><span class="dot" aria-hidden="true"></span>5/5 Green Stock virtax 0.1.30 CI · 4 Live Regimes · 6 External Oracles</span>
       <h1 class="heading-1 hero-title">Fork running PostgreSQL 17.<br/>Copy 0 table pages on first read.</h1>
-      <p class="body-3 hero-sub">On an unfrozen PostgreSQL 17 microVM fork, the first read query mutates <code class="ic">HEAP_XMIN_COMMITTED</code> hint bits across resident heap pages, copying 44.65 MiB (11,430 pages) into private RAM. <code class="ic">vxpg_cow.so</code> settles hint bits, Visibility Map bits, <code class="ic">relallvisible</code>, posting lists, and auth CSPRNG inside <code class="ic">shared_buffers</code> with 0 disk reads on unmodified stock <code class="ic">virtax 0.1.29</code> (<code class="ic">rules 16</code>).</p>
+      <p class="body-3 hero-sub">On an unfrozen PostgreSQL 17 fork, the first read mutates <code class="ic">HEAP_XMIN_COMMITTED</code> hint bits and triggers <code class="ic">heap_page_prune_opt()</code> across resident pages, copying 44.65 to 558.04 MiB into private RAM. <code class="ic">vxpg_cow.so</code> runs by default on <code class="ic">vxpg branch</code> with 0 heap disk reads on unmodified stock <code class="ic">virtax 0.1.30</code> (<code class="ic">rules 16</code>), reaching the exact 0.78125% <code class="ic">BufferDesc</code> theoretical floor.</p>
       <div class="hero-actions">
-        <a class="btn btn-primary button-md" href="https://github.com/gifarz/vxpg/actions/runs/53026303868" target="_blank" rel="noopener">Inspect 4/4 green 0.1.29 CI</a>
-        <a class="btn btn-ghost button-md" href="#demo-video">Watch demo video</a>
+        <a class="btn btn-primary button-md" href="https://github.com/gifarz/vxpg/actions/runs/53253909112" target="_blank" rel="noopener">Inspect 5/5 green 0.1.30 CI</a>
+        <a class="btn btn-ghost button-md" href="#demo-video">Watch 2:41 demo video</a>
         <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
-      <p class="caption-4 hero-proof">n = 10 paired trials (data_checksums = on) · 5/5 negative controls caught · 15/15 PG17 pg_regress · Run 53026303868 (@ ce7dd9d)</p>
+      <p class="caption-4 hero-proof">21/21 trials at 0 table GPAs (data_checksums = on) · 134x partial resident · 81x incremental · 5/5 controls · 15/15 PG17 pg_regress · Run 53253909112 (@ 86f9221)</p>
 
       <div class="showcase" role="region" aria-label="Live virtax execution preview">
         <div class="showcase-grid">
           <div class="showcase-pane">
             <div class="pane-bar">
               <div class="pane-tabs" role="tablist" aria-label="Terminal stages">
-                <button class="pane-tab caption-3" type="button" role="tab" aria-selected="true" data-showcase-tab="fork">Headline n=10 (./try --judge)</button>
+                <button class="pane-tab caption-3" type="button" role="tab" aria-selected="true" data-showcase-tab="fork">4 Regimes (Run 53253909112)</button>
                 <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="wake">5/5 Negative Controls</button>
-                <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="whois">Also on vxpg (Run 53026303868)</button>
+                <button class="pane-tab caption-3" type="button" role="tab" aria-selected="false" data-showcase-tab="whois">Exp A–R Platform (0.1.30)</button>
               </div>
               <div class="pane-actions">
-                <span class="caption-5 t-dim pane-meta">stock virtax 0.1.29 · ce7dd9d</span>
+                <span class="caption-5 t-dim pane-meta">stock virtax 0.1.30 · 86f9221</span>
                 <button class="copy-btn caption-5" id="showcase-copy-btn" type="button">Copy</button>
               </div>
             </div>
-            <pre class="terminal-body" data-showcase-panel="fork"><span class="t-dim">$</span> ./try --judge   <span class="t-dim"># n=10 paired trials · data_checksums=on · Run 53026303868</span>
+            <pre class="terminal-body" data-showcase-panel="fork"><span class="t-dim">$</span> ./try --judge   <span class="t-dim"># Stock virtax 0.1.30 (rules 16) · data_checksums=on · Run 53253909112</span>
 
-MODE           SCRUB (p5-p95)       1ST SELECT (p5-p95)    DIRTIED  HOLDS m_rows     AMCHECK
-Unfrozen       0.0 ms               <span class="t-warn">3,907.8 ms</span> [3784-4065]  5,715    <span class="t-warn">11,430 pg</span> 44.65M  -
-VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.00M  -
-<span class="t-ok">vxpg_cow.so</span>    <span class="t-ok">193.8 ms</span> [181-294]   <span class="t-ok">451.3 ms</span>  [439-458]    <span class="t-ok">0</span>        <span class="t-ok">0 pg</span>      <span class="t-ok">0.00M</span>  <span class="t-ok">0 (10/10)</span>
+REGIME                      VACUUM SCRUB   <span class="t-ok">vxpg_cow SCRUB</span>    1ST SELECT       HOLDS m_rows
+Cold 128MB (80k, n=10)      308.4 ms       <span class="t-ok">65.5 ms  (4.71x)</span>  <span class="t-ok">387.2 ms (10.6x)</span> <span class="t-ok">11,430-&gt;0 pg</span>
+Scale 2GiB (1M, n=3)        563.3 ms       <span class="t-ok">467.2 ms (1.21x)</span>  <span class="t-ok">2,746 ms (11.2x)</span> <span class="t-ok">142,858-&gt;0 pg</span>
+Partial 1.2GiB/256MB (n=3)  <span class="t-warn">12,348 ms</span>      <span class="t-ok">92.0 ms  (134.2x)</span> <span class="t-ok">965.9 ms (5.72x)</span> <span class="t-ok">37,143-&gt;0 pg</span>
+Incremental 1% Delta (n=5)  <span class="t-warn">23,240 ms</span>      <span class="t-ok">286.7 ms (81.05x)</span> <span class="t-ok">2,047 ms</span>         <span class="t-ok">2,145-&gt;0 pg</span>
 
-<span class="t-ok">[PASS]</span> 4.36x faster scrub (0 disk reads) · 8.66x faster first read · BufferBlocks -99.9% (11,442-&gt;6)</pre>
+<span class="t-ok">[PASS]</span> 0 heap disk reads · 0 pg_amcheck errors (21/21) · exact 0.78125% BufferDesc floor proven</pre>
 
             <pre class="terminal-body hidden" data-showcase-panel="wake"><span class="t-dim">$</span> node dist/cli.js prove-headline --trials 10   <span class="t-dim"># 5 deliberate fault-injection GUCs</span>
 <span class="t-ok">[CAUGHT]</span> skip_hint_scrub    pageinspect 80,000-&gt;0 · pg_buffercache 0-&gt;5,715 · HOLDS 0-&gt;11,430 GPAs
@@ -92,12 +93,12 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
 <span class="t-ok">[CAUGHT]</span> skip_lsn_recheck   healthy skips 77 raced pages (vmSet=0) vs broken stamps all 77
 <span class="t-ok">[CAUGHT]</span> skip_atfork_reseed seeded random() collides (0.742944==0.742944) · cryptoEpoch=0 &lt; 8</pre>
 
-            <pre class="terminal-body hidden" data-showcase-panel="whois"><span class="t-dim"># Same Run 53026303868 (4/4 GREEN stock virtax 0.1.29 rules 16, commit ce7dd9d)</span>
-<span class="t-ok">[Exp N]</span>  50/50 512 MiB branches: <span class="t-ok">2,162.81 MiB</span> RAM (<span class="t-ok">11.84x</span> dedup) + <span class="t-ok">1,588.08 MiB</span> put_away
-<span class="t-ok">[Exp L]</span>  5x move (<span class="t-ok">807 ms</span>) + 3x real kill -9: <span class="t-ok">3,827 ms</span> med (0-2 ms proxy) · <span class="t-ok">142/142</span> commits · 0 drops
-<span class="t-ok">[Exp Q]</span>  40k/40k in-flight COPY rescue (11,614+28,386 SHA-256) · ALTER TABLE <span class="t-ok">1,249 ms</span> · 0 leaks
-<span class="t-ok">[Exp R]</span>  Two-layer S3 DR: L1 fence + L2 <span class="t-ok">+20 TCX_DROP</span> (0 poison) · fresh PITR <span class="t-ok">3,605 ms</span> (150/150)
-<span class="t-ok">[Exp O/P]</span> 4,133B hibernated burst replay (45308-&gt;45308) · xmin-CAS merge <span class="t-ok">156 ms</span> (0 main slots)</pre>
+            <pre class="terminal-body hidden" data-showcase-panel="whois"><span class="t-dim"># Same Run 53253909112 (5/5 GREEN stock virtax 0.1.30 rules 16, commit 86f9221)</span>
+<span class="t-ok">[Exp N]</span>  50/50 512 MiB branches: <span class="t-ok">2,160.4 MiB</span> RAM (<span class="t-ok">11.85x</span> dedup) + <span class="t-ok">1,550.5 MiB</span> put_away
+<span class="t-ok">[Exp L]</span>  5x move (<span class="t-ok">779 ms</span>) + 3x real kill -9: <span class="t-ok">4,263 ms</span> med (0-1 ms proxy) · <span class="t-ok">155/155</span> commits · 0 drops
+<span class="t-ok">[Exp Q]</span>  40k/40k in-flight COPY rescue (13,104+26,896 SHA-256) · ALTER TABLE <span class="t-ok">1,446 ms</span> · 0 leaks
+<span class="t-ok">[Exp R]</span>  Two-layer S3 DR: L1 fence + L2 <span class="t-ok">+5 TCX_DROP</span> (0 poison) · fresh PITR <span class="t-ok">2,906 ms</span> (150/150)
+<span class="t-ok">[Exp O/P]</span> 4,133B hibernated burst replay (33120-&gt;33120) · xmin-CAS merge <span class="t-ok">133 ms</span> (0 main slots)</pre>
           </div>
 
           <div class="showcase-pane">
@@ -121,7 +122,7 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
                   <rect width="110" height="56" rx="10" fill="#181818" stroke="#10B981" stroke-width="1.5"/>
                   <circle cx="14" cy="21" r="3" fill="#10B981"/>
                   <text x="59" y="24" text-anchor="middle" fill="#FFFFFF" font-family="Geist Mono, monospace" font-size="11.5" font-weight="600">main</text>
-                  <text x="55" y="42" text-anchor="middle" fill="#10B981" font-family="Geist Mono, monospace" font-size="8.5">vxpg_cow 194ms</text>
+                  <text x="55" y="42" text-anchor="middle" fill="#10B981" font-family="Geist Mono, monospace" font-size="8.5">vxpg_cow 66ms</text>
                 </g>
 
                 <g class="dag-node" data-dag-node="dev" transform="translate(316,34)">
@@ -150,89 +151,94 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
       </div>
     </section>
 
-    <section class="container metric-section reveal" aria-label="Headline n=10 measurements">
+    <section class="container metric-section reveal" aria-label="Headline 4-regime measurements">
       <div class="grid-4">
         <div class="card card-hover">
-          <div class="heading-4 metric-val metric-accent">11,430 → 0 GPAs</div>
-          <p class="caption-2 metric-label">Host /dev/virtax-control HOLDS table pages drop from 44.65 to 0.00 MiB (10/10 trials); BufferBlocks drops 11,442 to 6 (-99.9%)</p>
+          <div class="heading-4 metric-val metric-accent">0 Table GPAs (21/21)</div>
+          <p class="caption-2 metric-label">Host /dev/virtax-control HOLDS drops to 0 table pages across all 4 regimes (11,430, 142,858, 37,143, and 2,145 to 0) down to the exact 0.78125% BufferDesc floor</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">193.8 ms · 0 Reads</div>
-          <p class="caption-2 metric-label">vxpg_cow.so scrubs resident buffers 4.36x faster than VACUUM FREEZE (844.3 ms) with 0 disk reads and 8.66x faster first read (451.3 vs 3,907.8 ms)</p>
+          <div class="heading-4 metric-val">134x Faster Scrub</div>
+          <p class="caption-2 metric-label">On a 1.2 GiB table with 256 MB shared_buffers, vxpg_cow.so scrubs in 92.0 ms (0 heap reads) vs VACUUM FREEZE at 12,348 ms (157,697 reads)</p>
         </div>
         <div class="card card-hover">
-          <div class="heading-4 metric-val">5/5 Controls Caught</div>
-          <p class="caption-2 metric-label">Five fault injection GUCs disable hint scrub, VM, posting lists, LSN recheck, and atfork reseed one by one; external oracles catch every break</p>
+          <div class="heading-4 metric-val">81x Incremental</div>
+          <p class="caption-2 metric-label">On a 1% delta rebranch, O(1) PageIsAllVisible skips 71,171 settled pages plus pre-capture heap_page_prune_opt() in 286.7 ms vs 23,240 ms</p>
         </div>
         <div class="card card-hover">
           <div class="heading-4 metric-val">15/15 PG17 Regress</div>
-          <p class="caption-2 metric-label">Upstream PostgreSQL 17 MVCC, heap, transaction, and vacuum regression tests plus 8 client pgbench (5,464 TPS, 35 concurrent scrubs, amcheck=0)</p>
+          <p class="caption-2 metric-label">Compiled with -Wall -Wextra -Werror, passing 15/15 upstream PG17 pg_regress tests, 8 client pgbench (2,883 TPS, 37 scrubs), 5/5 controls, and 102 unit tests</p>
         </div>
       </div>
     </section>
 
     <section class="container section section-sep reveal" id="headline-proof">
       <div class="section-head">
-        <span class="caption-3 badge badge-accent">Pre-registered n = 10 study · Run 53026303868 (@ ce7dd9d)</span>
-        <h2 class="heading-2">Measured with 6 independent external oracles</h2>
-        <p class="body-3 section-sub">Ten consecutive paired trials on GitHub Actions <code class="ic">ubuntu-26.04</code> L1 KVM (stock <code class="ic">virtax 0.1.29</code> <code class="ic">rules 16</code>, <code class="ic">PostgreSQL 17.12</code>, <code class="ic">data_checksums = on</code>, 80,000 rows, 128 MB <code class="ic">shared_buffers</code>, 0 outliers dropped) in job <a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/53026303868/job/164191550342" target="_blank" rel="noopener">164191550342</a>. Raw JSON: <a class="doc-link" href="proof-headline-ci.json">proof-headline-ci.json</a>.</p>
+        <span class="caption-3 badge badge-accent">4 Live Regimes · 5/5 Green Run 53253909112 (@ 86f9221)</span>
+        <h2 class="heading-2">Measured across all 4 regimes with 6 external oracles</h2>
+        <p class="body-3 section-sub">All 21 paired trials on GitHub Actions <code class="ic">ubuntu-26.04</code> L1 KVM (stock <code class="ic">virtax 0.1.30</code> <code class="ic">rules 16</code>, <code class="ic">PostgreSQL 17.12</code>, <code class="ic">data_checksums = on</code>, 0 outliers dropped) in jobs <a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/53253909112/job/164922525190" target="_blank" rel="noopener">164922525190</a> &amp; <a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/53253909112/job/164922525005" target="_blank" rel="noopener">164922525005</a>. Raw JSON: <a class="doc-link" href="proof-headline-ci.json">128MB n=10</a> · <a class="doc-link" href="proof-headline-scale2g-ci.json">2GiB n=3</a> · <a class="doc-link" href="proof-partial-resident-ci.json">1.2GiB Partial</a> · <a class="doc-link" href="proof-incremental-ci.json">1% Incremental</a>.</p>
       </div>
 
       <div class="table-wrap" style="margin-bottom:24px">
         <table class="data-table body-6">
           <thead>
             <tr>
-              <th>Mode (n = 10, checksums on)</th>
-              <th>Pre-Capture Scrub (med [p5–p95])</th>
-              <th>Fork 1st SELECT (med [p5–p95])</th>
-              <th>pageinspect Hinted</th>
-              <th>EXPLAIN &amp; pg_buffercache Dirtied</th>
-              <th>Host HOLDS m_rows GPAs</th>
+              <th>Regime (data_checksums = on)</th>
+              <th>Unfrozen 1st SELECT / HOLDS</th>
+              <th>VACUUM FREEZE Scrub / Reads</th>
+              <th>vxpg_cow.so Scrub (med [p5–p95])</th>
+              <th>vxpg_cow.so 1st SELECT / HOLDS</th>
               <th>VMM Private_Dirty</th>
               <th>pg_amcheck</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <td>Unfrozen baseline</td>
-              <td><code class="ic">0 ms</code></td>
-              <td><code class="ic">3,907.8 ms</code> [3,784–4,065]</td>
-              <td><code class="ic">0 / 80,000</code> (10/10)</td>
-              <td><code class="ic">5,715 / 5,715</code> (10/10)</td>
-              <td><code class="ic">11,430 pg</code> (44.65 MiB)</td>
-              <td><code class="ic">+55.82 MiB</code> [53.77–56.46]</td>
-              <td>—</td>
+              <td><strong>Cold Resident 128 MB</strong> (80k rows, n=10)</td>
+              <td><code class="ic">4,112.2 ms</code> / <code class="ic">11,430 pg</code></td>
+              <td><code class="ic">308.4 ms</code> / —</td>
+              <td><strong style="color:var(--accent)"><code class="ic">65.5 ms</code></strong> [60–150] (4.71×, 0 reads)</td>
+              <td><strong style="color:var(--accent)"><code class="ic">387.2 ms</code></strong> (10.62×) / <strong style="color:var(--accent)">0 pg</strong></td>
+              <td><code class="ic">+55.88 → +2.42 MiB</code> (beats +2.49)</td>
+              <td><strong style="color:var(--accent)">0 (10/10)</strong></td>
             </tr>
             <tr>
-              <td><code class="ic">VACUUM (FREEZE, ANALYZE)</code></td>
-              <td><code class="ic">844.3 ms</code> [596–955]</td>
-              <td><code class="ic">399.4 ms</code> [384–420]</td>
-              <td><code class="ic">80,000 / 80,000</code> (10/10)</td>
-              <td><code class="ic">0 / 0</code> (10/10)</td>
-              <td><code class="ic">0 pg</code> (0.00 MiB)</td>
-              <td><code class="ic">+2.37 MiB</code> [2.23–2.47]</td>
-              <td>—</td>
+              <td><strong>Cold Resident 2 GiB</strong> (1M rows / 558 MiB, n=3)</td>
+              <td><code class="ic">30,757.6 ms</code> / <code class="ic">142,858 pg</code></td>
+              <td><code class="ic">563.3 ms</code> / —</td>
+              <td><strong style="color:var(--accent)"><code class="ic">467.2 ms</code></strong> [433–473] (1.21×, 0 reads)</td>
+              <td><strong style="color:var(--accent)"><code class="ic">2,745.6 ms</code></strong> (11.20×) / <strong style="color:var(--accent)">0 pg</strong></td>
+              <td><code class="ic">+651.47 → +30.58 MiB</code> (beats +30.62)</td>
+              <td><strong style="color:var(--accent)">0 (3/3)</strong></td>
             </tr>
             <tr>
-              <td><strong style="color:var(--accent)">vxpg_cow.so</strong></td>
-              <td><strong style="color:var(--accent)"><code class="ic">193.8 ms</code> [181–294]</strong> (4.36×, 0 reads)</td>
-              <td><strong style="color:var(--accent)"><code class="ic">451.3 ms</code> [439–458]</strong> (8.66×)</td>
-              <td><strong style="color:var(--accent)"><code class="ic">80,000 / 80,000</code></strong> (10/10)</td>
-              <td><strong style="color:var(--accent)"><code class="ic">0 / 0</code></strong> (10/10)</td>
-              <td><strong style="color:var(--accent)"><code class="ic">0 pg</code></strong> (0.00 MiB)</td>
-              <td><strong style="color:var(--accent)"><code class="ic">+5.94 MiB</code></strong> [4.92–6.76]</td>
-              <td><strong style="color:var(--accent)">0 errors</strong> (10/10)</td>
+              <td><strong>Partial Resident 1.2 GiB / 256 MB</strong> (2.1M, n=3)</td>
+              <td><code class="ic">5,527.8 ms</code> / <code class="ic">37,143 pg</code></td>
+              <td><code class="ic">12,348.3 ms</code> / <code class="ic">157,697</code></td>
+              <td><strong style="color:var(--accent)"><code class="ic">92.0 ms</code></strong> [90–92] (<strong>134.23×</strong>, 0 reads)</td>
+              <td><strong style="color:var(--accent)"><code class="ic">965.9 ms</code></strong> (5.72×) / <strong style="color:var(--accent)">0 pg</strong></td>
+              <td><code class="ic">+190.45 → +34.28 MiB</code> (-82.0%)</td>
+              <td><strong style="color:var(--accent)">0 (3/3)</strong></td>
+            </tr>
+            <tr>
+              <td><strong>Incremental 1% Delta</strong> (1M + 10k, n=5)</td>
+              <td><code class="ic">2,319.3 ms</code> / <code class="ic">2,145 pg</code></td>
+              <td><code class="ic">23,239.9 ms</code> / —</td>
+              <td><strong style="color:var(--accent)"><code class="ic">286.7 ms</code></strong> [277–291] (<strong>81.05×</strong>, 71,171 O(1) skip)</td>
+              <td><strong style="color:var(--accent)"><code class="ic">2,046.6 ms</code></strong> / <strong style="color:var(--accent)">0 pg</strong></td>
+              <td><code class="ic">+50.00 → +30.88 MiB</code> (ties +30.48)</td>
+              <td><strong style="color:var(--accent)">0 (5/5)</strong></td>
             </tr>
           </tbody>
         </table>
       </div>
 
-      <div class="doc-callout warn body-6" style="margin-bottom:32px">
-        <strong>Honest trade-off vs <code class="ic">VACUUM (FREEZE, ANALYZE)</code>:</strong> <code class="ic">vxpg_cow.so</code> is 4.36× faster to prepare (193.8 ms vs 844.3 ms; 312 ms vs 923 ms including <code class="ic">CHECKPOINT</code>), issues 0 disk reads across all 10 trials, and cuts <code class="ic">BufferBlocks</code> dirty GPAs in <code class="ic">HOLDS</code> by 99.9% (11,442 → 6 pages). <code class="ic">VACUUM (FREEZE, ANALYZE)</code> saves ~3.6 MiB more non-table VMM <code class="ic">Private_Dirty</code> (2.37 vs 5.94 MiB) and scans 52 ms faster (399 vs 451 ms) because it also rewrites catalogs and reads disk. <code class="ic">vxpg_cow.so</code> intentionally leaves cold disk pages untouched.
+      <div class="doc-callout accent body-6" style="margin-bottom:24px">
+        <strong>PostgreSQL 17 Unpatched CoW Lower Bound Proven:</strong> Every PostgreSQL scan runs <code class="ic">PinBuffer()</code> (<code class="ic">LOCK CMPXCHG</code> on 64 byte <code class="ic">BufferDesc.state</code>), making <code class="ic">64 / 8192 = 0.78125%</code> of <code class="ic">shared_buffers</code> the exact theoretical floor (<code class="ic">257/257</code> GPAs = 1.00 MiB at 128 MB; <code class="ic">4,097/4,097</code> GPAs = 16.004 MiB at 2 GiB). <code class="ic">vxpg_cow.so</code> eliminates the remaining 99.22% heap copy ups down to 0 table GPAs, and beats <code class="ic">VACUUM FREEZE</code> on <code class="ic">Private_Dirty</code> in both cold regimes (+2.42 vs +2.49 MiB; +30.58 vs +30.62 MiB).
       </div>
 
-      <div class="doc-callout accent body-6" style="margin-bottom:32px">
-        <strong>Large-scale check (2 GiB <code class="ic">shared_buffers</code>, 1,000,000 rows / 558.04 MiB table, 2 vCPU, 4 GiB <code class="ic">pgdata</code> disk, <code class="ic">data_checksums = on</code>, n = 3 · stock <code class="ic">virtax 0.1.29</code> <code class="ic">rules 16</code>, Job <a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/53022535351/job/164178993799" target="_blank" rel="noopener">164178993799</a> · <a class="doc-link" href="proof-headline-scale2g-ci.json">proof-headline-scale2g-ci.json</a>):</strong> Unfrozen forks fault all <strong>142,858 / 142,858</strong> <code class="ic">m_rows</code> GPAs (558.04 MiB) in host <code class="ic">HOLDS</code> (+652.23 MiB VMM <code class="ic">Private_Dirty</code>, 71,429 dirtied buffers, 30.13 s first <code class="ic">SELECT</code>). <code class="ic">vxpg_cow.so</code> drops <code class="ic">HOLDS</code> <code class="ic">m_rows</code> to <strong>0 pg (0.00 MiB, 3/3)</strong>, <code class="ic">BufferBlocks</code> 142,870 → 6 (-100.0%), VMM <code class="ic">Private_Dirty</code> to <strong>+48.17 MiB (-92.6%, saving 604 MiB/fork)</strong>, first <code class="ic">SELECT</code> to <strong>3.35 s (8.98×)</strong>, <code class="ic">pageinspect</code> 1,000,000/1,000,000, 0 disk reads, and <code class="ic">pg_amcheck = 0</code> (3/3), scrubbing in 9.39 s vs 9.73 s for <code class="ic">VACUUM FREEZE</code> (1.04×; both write ~558 MiB of checksum FPI WAL when 100% resident).
+      <div class="doc-callout warn body-6" style="margin-bottom:32px">
+        <strong>Honest trade-off vs <code class="ic">VACUUM (FREEZE, ANALYZE)</code>:</strong> <code class="ic">vxpg_cow.so</code> intentionally leaves cold non resident disk pages untouched (0 heap disk reads; <code class="ic">vm_shared_blks_read</code> is reported separately at 2 to 5 blocks). In the 1.2 GiB partial resident regime, <code class="ic">VACUUM FREEZE</code> scans the hot range faster (587 vs 966 ms) with less <code class="ic">Private_Dirty</code> (12.66 vs 34.28 MiB) because it freezes the entire 1.2 GiB disk table, at the cost of 12.35 s pre capture and 157,697 disk reads (134.23× slower scrub).
       </div>
 
       <h3 class="title-1" style="margin-bottom:12px">5 Deliberate Negative Controls (All 5 Caught Live)</h3>
@@ -291,15 +297,15 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
 
     <section class="container section section-sep reveal" id="demo-video">
       <div class="section-head">
-        <span class="caption-3 badge badge-accent">Engineering walkthrough · 2:58 · 1080p</span>
-        <h2 class="heading-2">Watch vxpg on stock virtax 0.1.27</h2>
-        <p class="body-3 section-sub">Narrated 1080p walkthrough (<code class="ic">v1.7.0</code> on unmodified stock <code class="ic">virtax 0.1.27</code> <code class="ic">rules 15</code>, Run <code class="ic">52847739691</code> @ <code class="ic">a1c5052</code>): why unfrozen PostgreSQL forks copy 44.65 MiB on first read, how <code class="ic">vxpg_cow.so</code> eliminates it with 0 disk reads across <code class="ic">n = 10</code> paired trials, 6 external oracles, 5/5 negative controls, upstream PG17 <code class="ic">pg_regress</code>, secondary platform capabilities, honest costs, and <code class="ic">./try --judge</code>.</p>
+        <span class="caption-3 badge badge-accent">Engineering walkthrough · 2:41 · 1080p</span>
+        <h2 class="heading-2">Watch vxpg on stock virtax 0.1.30</h2>
+        <p class="body-3 section-sub">Narrated 1080p walkthrough (<code class="ic">v1.8.0</code> on unmodified stock <code class="ic">virtax 0.1.30</code> <code class="ic">rules 16</code>, 5/5 green Run <code class="ic">53253909112</code> @ <code class="ic">86f9221</code>): default <code class="ic">vxpg branch</code> vs <code class="ic">--no-freeze</code> down to the 0.78125% <code class="ic">BufferDesc</code> floor, the 134× partial resident and 81× incremental regimes, auth CSPRNG + S3 WAL fencing + sleeping eBPF keepalives, 2 worker <code class="ic">kill -9</code> RPO 0 failover, Tier 1 vs Tier 2 privileges, and <code class="ic">./try --judge</code>.</p>
       </div>
       <div class="card" style="padding:12px">
-        <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg engineering demo video on stock virtax 0.1.27">
+        <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg engineering demo video on stock virtax 0.1.30">
           <source src="vxpg-demo.mp4" type="video/mp4" />
-          <source src="https://github.com/gifarz/vxpg/releases/download/v1.7.0/vxpg-demo.mp4" type="video/mp4" />
-          Your browser does not support embedded MP4 playback. <a class="doc-link" href="https://github.com/gifarz/vxpg/releases/download/v1.7.0/vxpg-demo.mp4" target="_blank" rel="noopener">Download vxpg-demo.mp4</a>.
+          <source src="https://github.com/gifarz/vxpg/releases/download/v1.8.0/vxpg-demo.mp4" type="video/mp4" />
+          Your browser does not support embedded MP4 playback. <a class="doc-link" href="https://github.com/gifarz/vxpg/releases/download/v1.8.0/vxpg-demo.mp4" target="_blank" rel="noopener">Download vxpg-demo.mp4</a>.
         </video>
       </div>
     </section>
@@ -308,7 +314,7 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
       <div class="section-head">
         <span class="caption-3 badge">How vxpg_cow.so works</span>
         <h2 class="heading-2">Built inside PostgreSQL shared memory on stock virtax</h2>
-        <p class="body-3 section-sub">Zero patches to <code class="ic">virtax-vmm</code> or <code class="ic">virtax_host.ko</code>: <code class="ic">extensions/vxpg_cow/vxpg_cow.c</code> (1,979 LOC C) resolves copy-on-write page faults before <code class="ic">machine.capture()</code> using PostgreSQL's own buffer and visibility machinery.</p>
+        <p class="body-3 section-sub">Zero patches to <code class="ic">virtax-vmm</code> or <code class="ic">virtax_host.ko</code>: <code class="ic">extensions/vxpg_cow/vxpg_cow.c</code> (2,204 LOC C, <code class="ic">-Wall -Wextra -Werror</code>) runs by default on <code class="ic">vxpg branch</code> and resolves both read-only CoW mutations before <code class="ic">machine.capture()</code>.</p>
       </div>
       <div class="grid-2">
         <article class="card card-hover">
@@ -321,8 +327,8 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
               <path d="M184 112c0 36-44 36-104 56"/>
             </svg>
           </span>
-          <h3 class="title-1" style="margin-bottom:8px">In-memory residency pinning</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0"><code class="ic">vxpg_pin_if_resident()</code> walks <code class="ic">BufferDescriptors</code> in RAM, keys relations by full <code class="ic">RelFileLocator</code>, rechecks <code class="ic">rel-&gt;rd_locator</code> after <code class="ic">try_relation_open()</code>, and holds a temporary <code class="ic">BUF_REFCOUNT_ONE</code> guard under <code class="ic">BufMappingPartitionLock</code> so evicted buffers are skipped (8 skipped under 32 MB pressure) with 0 disk reads.</p>
+          <h3 class="title-1" style="margin-bottom:8px">Lockless residency pinning &amp; O(1) skip</h3>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Uses atomic pre filtering before <code class="ic">LockBufHdr</code>, skips already <code class="ic">PageIsAllVisible</code> pages in O(1) (71,171 skipped on 1% incremental rebranch), pins resident pages via <code class="ic">vxpg_pin_if_resident()</code> under <code class="ic">BufMappingPartitionLock</code> (9 evicted skipped under 32 MB pressure), and issues 0 heap disk reads.</p>
         </article>
         <article class="card card-hover">
           <span class="icon-tile" aria-hidden="true">
@@ -331,8 +337,8 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
               <path d="M96 128l22 22 42-46"/>
             </svg>
           </span>
-          <h3 class="title-1" style="margin-bottom:8px">Hint bits, Visibility Map &amp; relallvisible</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Flushes commit WAL once, settles <code class="ic">HEAP_XMIN_COMMITTED</code> under <code class="ic">BUFFER_LOCK_SHARE</code> (safe with <code class="ic">data_checksums = on</code>), rechecks <code class="ic">PageGetLSN</code> after lock upgrade before setting <code class="ic">PD_ALL_VISIBLE</code> + VM bits, and updates <code class="ic">pg_class.relallvisible</code> in place so forks run <code class="ic">Index Only Scan (Heap Fetches: 0)</code> without <code class="ic">VACUUM</code> or <code class="ic">ANALYZE</code>.</p>
+          <h3 class="title-1" style="margin-bottom:8px">Hint bits, prune_opt, VM &amp; reltuples</h3>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Settles <code class="ic">HEAP_XMIN_COMMITTED</code> under <code class="ic">BUFFER_LOCK_SHARE</code>, invokes pre capture <code class="ic">heap_page_prune_opt()</code> on prunable pages so updated rows cause 0 read only CoW faults, sets VM bits once without duplicate page scans when <code class="ic">PageGetLSN</code> is unchanged, and updates <code class="ic">relallvisible</code> and <code class="ic">reltuples</code> in place.</p>
         </article>
         <article class="card card-hover">
           <span class="icon-tile" aria-hidden="true">
@@ -343,8 +349,8 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
               <path d="M84 124l-36 36 36 36"/>
             </svg>
           </span>
-          <h3 class="title-1" style="margin-bottom:8px">PG17 B-tree posting lists &amp; multi-DB</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Handles PostgreSQL 17 deduplicated B-tree posting lists (<code class="ic">BTreeTupleIsPosting</code>), setting <code class="ic">LP_DEAD</code> only when every TID in the posting list is resident and globally dead (17 posting lists hinted in Run 53026303868). <code class="ic">vxpg-guest</code> sweeps all non-template databases in parallel.</p>
+          <h3 class="title-1" style="margin-bottom:8px">PG17 B-tree posting lists &amp; single-pass catalogs</h3>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Handles PostgreSQL 17 deduplicated B-tree posting lists (<code class="ic">BTreeTupleIsPosting</code>, 17 posting lists hinted in Run 53253909112) and scrubs <code class="ic">relisshared</code> global catalogs once across multi DB sweeps via <code class="ic">vxpg_scrub_shared_buffers(include_shared)</code>.</p>
         </article>
         <article class="card card-hover">
           <span class="icon-tile" aria-hidden="true">
@@ -352,8 +358,8 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
               <path d="M64 40h128a16 16 0 0 1 16 16v160l-80-48-80 48V56a16 16 0 0 1 16-16z"/>
             </svg>
           </span>
-          <h3 class="title-1" style="margin-bottom:8px">Auth CSPRNG &amp; GPA-to-HOLDS attribution</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Maps <code class="ic">/dev/shm/vxpg_fork_epoch</code> (<code class="ic">MAP_SHARED</code>) and hooks <code class="ic">pthread_atfork()</code> + <code class="ic">ClientAuthentication_hook</code> (<code class="ic">SYS_getrandom</code> + <code class="ic">RAND_add</code> + <code class="ic">pg_prng_seed</code>) before SCRAM or TLS nonces are generated. Exports buffer VAs so <code class="ic">vxpg-guest</code> and <code class="ic">vxpg-tap-probe</code> intersect guest <code class="ic">pagemap</code> PFNs with host <code class="ic">/dev/virtax-control</code> <code class="ic">HOLDS</code>.</p>
+          <h3 class="title-1" style="margin-bottom:8px">Auth CSPRNG &amp; NSpid GPA-to-HOLDS attribution</h3>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Hooks <code class="ic">pthread_atfork()</code> + <code class="ic">ClientAuthentication_hook</code> via <code class="ic">/dev/shm/vxpg_fork_epoch</code> before SCRAM or TLS nonces. Faults clean read only PTEs and matches container PIDs via Linux <code class="ic">NSpid</code> so guest <code class="ic">pagemap</code> intersects accurately with host <code class="ic">/dev/virtax-control</code> <code class="ic">HOLDS</code>.</p>
         </article>
       </div>
     </section>
@@ -390,106 +396,106 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
       <div class="section-head">
         <span class="caption-3 badge">Reproduce in three steps</span>
         <h2 class="heading-2">Verify live with ./try --judge or offline in 60 seconds</h2>
-        <p class="body-3 section-sub">Four permanent public images (<code class="ic">guest</code>, <code class="ic">host</code>, <code class="ic">controlplane</code>, and <code class="ic">pg17</code> with <code class="ic">vxpg_cow.so</code>) are published on GitHub Container Registry pinned to commit <code class="ic">ce7dd9d</code>.</p>
+        <p class="body-3 section-sub">Four permanent public images (<code class="ic">guest</code>, <code class="ic">host</code>, <code class="ic">controlplane</code>, and <code class="ic">pg17</code> with <code class="ic">vxpg_cow.so</code>) are published on GitHub Container Registry pinned to commit <code class="ic">86f9221</code>. Tier 1 core branching needs zero host root; Tier 2 <code class="ic">vxpg-tap-probe</code> is optional.</p>
       </div>
       <div class="grid-3">
         <article class="card card-hover">
           <span class="step-num caption-3">01</span>
           <h3 class="title-1" style="margin-bottom:8px">Run ./try --judge on KVM</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">On any Ubuntu 24.04/26.04 KVM host, run <code class="ic">./try --judge</code> to bootstrap stock <code class="ic">virtax 0.1.29</code>, run the <code class="ic">n = 10</code> headline proof and 5 negative controls, and exit <code class="ic">PASS</code>/<code class="ic">FAIL</code>.</p>
+          <p class="body-6" style="color:var(--ink-3);margin:0">On any Ubuntu 24.04/26.04 KVM host, run <code class="ic">./try --judge</code> to bootstrap stock <code class="ic">virtax 0.1.30</code>, run the <code class="ic">n = 10</code> headline proof and 5 negative controls, and exit <code class="ic">PASS</code>/<code class="ic">FAIL</code>.</p>
         </article>
         <article class="card card-hover">
           <span class="step-num caption-3">02</span>
           <h3 class="title-1" style="margin-bottom:8px">Verify offline in 60 seconds</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Run <code class="ic">npm ci &amp;&amp; npm run build &amp;&amp; npm test &amp;&amp; npm run verify:evidence</code> to execute 71 TypeScript tests and recompute distributions across all 17 receipts and 13 mirrors.</p>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Run <code class="ic">npm ci &amp;&amp; npm run build &amp;&amp; npm test &amp;&amp; npm run verify:evidence</code> to execute 73 TypeScript tests and recompute distributions across all 19 receipts and 15 mirrors.</p>
         </article>
         <article class="card card-hover">
           <span class="step-num caption-3">03</span>
-          <h3 class="title-1" style="margin-bottom:8px">Inspect public 4/4 green CI</h3>
-          <p class="body-6" style="color:var(--ink-3);margin:0">Every push to <code class="ic">main</code> runs 99 unit tests + PG17 <code class="ic">pg_regress</code> (Run <code class="ic">53025833052</code>) and all 4 live stock <code class="ic">virtax 0.1.29</code> KVM jobs in parallel (Run <code class="ic">53026303868</code>).</p>
+          <h3 class="title-1" style="margin-bottom:8px">Inspect public 5/5 green CI</h3>
+          <p class="body-6" style="color:var(--ink-3);margin:0">Every push to <code class="ic">main</code> runs 102 unit tests + PG17 <code class="ic">pg_regress</code> (Run <code class="ic">53253554897</code>) and all 5 live stock <code class="ic">virtax 0.1.30</code> KVM jobs in parallel (Run <code class="ic">53253909112</code>).</p>
         </article>
       </div>
     </section>
 
     <section class="container section section-sep reveal" id="benchmarks">
       <div class="section-head">
-        <span class="caption-3 badge">Also built on the same engine · Run 53026303868 (@ ce7dd9d)</span>
+        <span class="caption-3 badge">Also built on the same engine · Run 53253909112 (@ 86f9221)</span>
         <h2 class="heading-2">Full PostgreSQL branching platform, all measured in one run</h2>
-        <p class="body-3 section-sub">Every number below comes from the single 4/4 green stock <code class="ic">virtax 0.1.29</code> (<code class="ic">rules 16</code>) run <a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/53026303868" target="_blank" rel="noopener">53026303868</a> (zero cross-run cherry-picking). Raw JSON: <a class="doc-link" href="proof-headline-ci.json">Headline n=10</a> · <a class="doc-link" href="bench-results-ci-l1.json">Bench</a> · <a class="doc-link" href="proof-results-ci-l1.json">Exp A–M</a> · <a class="doc-link" href="proof-ebpf-hibernate-gate-ci.json">Exp O</a> · <a class="doc-link" href="proof-live-merge-ci.json">Exp P</a> · <a class="doc-link" href="proof-copy-rescue-ci.json">Exp Q</a> · <a class="doc-link" href="proof-archive-dr-ci.json">Exp R</a> · <a class="doc-link" href="proof-density50-ci-l1.json">Exp N 50-Br</a> · <a class="doc-link" href="proof-exp-l-2worker-ci.json">Exp L 2w</a>.</p>
+        <p class="body-3 section-sub">Every number below comes from the single 5/5 green stock <code class="ic">virtax 0.1.30</code> (<code class="ic">rules 16</code>) run <a class="doc-link" href="https://github.com/gifarz/vxpg/actions/runs/53253909112" target="_blank" rel="noopener">53253909112</a> (zero cross run cherry picking). Raw JSON: <a class="doc-link" href="proof-headline-ci.json">Headline n=10</a> · <a class="doc-link" href="proof-partial-resident-ci.json">Partial 1.2G</a> · <a class="doc-link" href="proof-incremental-ci.json">Incremental 1%</a> · <a class="doc-link" href="bench-results-ci-l1.json">Bench</a> · <a class="doc-link" href="proof-results-ci-l1.json">Exp A–M</a> · <a class="doc-link" href="proof-ebpf-hibernate-gate-ci.json">Exp O</a> · <a class="doc-link" href="proof-live-merge-ci.json">Exp P</a> · <a class="doc-link" href="proof-copy-rescue-ci.json">Exp Q</a> · <a class="doc-link" href="proof-archive-dr-ci.json">Exp R</a> · <a class="doc-link" href="proof-density50-ci-l1.json">Exp N 50-Br</a> · <a class="doc-link" href="proof-exp-l-2worker-ci.json">Exp L 2w</a>.</p>
       </div>
       <div class="card" style="margin-bottom:24px">
         <div class="grid-3">
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp N · 50-Branch put_away Density</div>
-            <div class="title-1" style="margin-bottom:8px">11.84× RAM dedup · 1.59 GiB put_away</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">50/50 live 512 MiB branches (25.6 GiB virtual on 15 GiB RAM, <code class="ic">keep=2200MiB</code>) held <strong>2,162.81 MiB</strong> RAM (43.26 MiB/branch, 91.6% saved) plus <strong>1,588.08 MiB</strong> actively paged in <code class="ic">put_away</code>.</p>
+            <div class="title-1" style="margin-bottom:8px">11.85× RAM dedup · 1.55 GiB put_away</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">50/50 live 512 MiB branches (25.6 GiB virtual on 15 GiB RAM, <code class="ic">keep=2200MiB</code>) held <strong>2,160.40 MiB</strong> RAM (43.21 MiB/branch, 91.6% saved) plus <strong>1,550.54 MiB</strong> actively paged in <code class="ic">put_away</code>.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp L · 2-Worker move &amp; kill -9 RPO 0</div>
-            <div class="title-1" style="margin-bottom:8px">142/142 commits · 0 drops · 100% rearm</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">5× live <code class="ic">machine.move()</code> (<strong>807 ms</strong> med) + 3× real OS <code class="ic">kill -9 virtax-vmm</code> under 4 active TLS writers: 2–13 ms detect, <strong>3,827 ms</strong> med (3,552–4,179 ms, 0–2 ms proxy overhead), <strong>142/142</strong> post-Point commits survived, 0 drops, 100% auto-rearm, <code class="ic">amcheck=0</code>.</p>
+            <div class="title-1" style="margin-bottom:8px">155/155 commits · 0 drops · 100% rearm</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">5× live <code class="ic">machine.move()</code> (<strong>779 ms</strong> med) + 3× real OS <code class="ic">kill -9 virtax-vmm</code> under 4 active TLS writers: <strong>4,263 ms</strong> med (4,174–4,677 ms, 0–1 ms proxy overhead), <strong>155/155</strong> post-Point commits survived, 0 drops, 100% auto-rearm, <code class="ic">amcheck=0</code>.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp Q · In-Flight COPY Warm-Fork Rescue</div>
-            <div class="title-1" style="margin-bottom:8px">40,000/40,000 rows · DDL 1.25 s</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Active 40k-row <code class="ic">COPY ... TO STDOUT</code> paused at row 11,614, verified row-N SHA-256 on warm CoW fork (1,098 ms), and spliced 28,386 rows onto the same TLS socket (MD5 OK) while <code class="ic">ALTER TABLE</code> committed in <strong>1,249 ms</strong> (0 leaks).</p>
+            <div class="title-1" style="margin-bottom:8px">40,000/40,000 rows · DDL 1.45 s</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Active 40k-row <code class="ic">COPY ... TO STDOUT</code> paused at row 13,104, verified row-N SHA-256 on warm CoW fork (1,317 ms), and spliced 26,896 rows onto the same TLS socket (MD5 OK) while <code class="ic">ALTER TABLE</code> committed in <strong>1,446 ms</strong> (0 leaks).</p>
           </div>
         </div>
         <div class="grid-3" style="margin-top:16px">
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp R · Two-Layer Fork-Fenced S3 DR</div>
-            <div class="title-1" style="margin-bottom:8px">+20 TCX_DROP · 3.61 s fresh PITR</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">AWS4-HMAC-SHA256 3.04 MiB basebackup + 5 WAL segments (7 PUTs); L1 guest hook + L2 kernel eBPF blocked a rogue fork with <strong>+20 TCX drops (0 poison)</strong>; fresh-cluster DR restored <strong>150/150 rows</strong> (sum 200,500, <code class="ic">amcheck=0</code>) in 3,605 ms.</p>
+            <div class="title-1" style="margin-bottom:8px">+5 TCX_DROP · 2.91 s fresh PITR</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">AWS4-HMAC-SHA256 3.04 MiB basebackup + 5 WAL segments (7 PUTs); L1 guest hook + L2 kernel eBPF blocked a rogue fork with <strong>+5 TCX drops (0 poison)</strong>; fresh-cluster DR restored <strong>150/150 rows</strong> (sum 200,500, <code class="ic">amcheck=0</code>) in 2,906 ms.</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp O · Hibernated eBPF Burst Replay</div>
             <div class="title-1" style="margin-bottom:8px">5/5 RFC 7323 · 4,133 B · 2 frames</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0">Real hibernated PG17 VM (249 ms, zero proxy in TCP path): <code class="ic">vxpg_tcx_ingress</code> echoed 5/5 RFC 7323 keepalives, captured a <strong>4,133 B SQL burst</strong> (17.62 ms detect), and replayed 2 frames via <code class="ic">AF_PACKET</code> (797.53 ms wake query, port 45308 → 45308).</p>
+            <p class="caption-2" style="color:var(--ink-3);margin:0">Real hibernated PG17 VM (318 ms, zero proxy in TCP path): <code class="ic">vxpg_tcx_ingress</code> echoed 5/5 RFC 7323 keepalives, captured a <strong>4,133 B SQL burst</strong> (13.4 ms detect), and replayed 2 frames via <code class="ic">AF_PACKET</code> (791.06 ms wake query, port 33120 → 33120).</p>
           </div>
           <div class="card-inner">
             <div class="caption-3" style="color:var(--accent);margin-bottom:8px">Exp P &amp; Core Ops · Merge &amp; Compaction</div>
-            <div class="title-1" style="margin-bottom:8px">156 ms xmin-CAS · 58→1→65 compact</div>
-            <p class="caption-2" style="color:var(--ink-3);margin:0"><code class="ic">vxpg merge</code> ran with 0 main slots, 971 ms fork rehearsal (<code class="ic">amcheck=0</code>), 156 ms <code class="ic">xmin</code>-CAS apply (50/50 main writes kept), and live <code class="ic">40001</code> abort. Binary <code class="ic">pg_basebackup</code> compacted depth 58→1→65 in <strong>3,872 ms</strong> (29→4 layers, <code class="ic">work_mem=17MB</code> kept).</p>
+            <div class="title-1" style="margin-bottom:8px">133 ms xmin-CAS · 58→1→65 compact</div>
+            <p class="caption-2" style="color:var(--ink-3);margin:0"><code class="ic">vxpg merge</code> ran with 0 main slots, 977 ms fork rehearsal (<code class="ic">amcheck=0</code>), 133 ms <code class="ic">xmin</code>-CAS apply (50/50 main writes kept), and live <code class="ic">40001</code> abort. Binary <code class="ic">pg_basebackup</code> compacted depth 58→1→65 in <strong>4,180 ms</strong> (29→4 layers, <code class="ic">work_mem=17MB</code> kept).</p>
           </div>
         </div>
       </div>
       <div class="card">
-        <div class="caption-3" style="color:var(--ink-3);margin-bottom:14px">GitHub Actions ubuntu-26.04 L1 KVM micro-benchmarks (n = 3, stock virtax 0.1.29, rules 16, Run 53026303868)</div>
+        <div class="caption-3" style="color:var(--ink-3);margin-bottom:14px">GitHub Actions ubuntu-26.04 L1 KVM micro-benchmarks (n = 3, stock virtax 0.1.30, rules 16, Run 53253909112)</div>
         <div class="bench-list">
           <div class="bench-row">
             <span class="body-5">Cold OCI Postgres boot</span>
             <div class="bench-track"><div class="bench-fill" style="width:100%"></div></div>
-            <span class="bench-ms body-4">2,937 ms</span>
+            <span class="bench-ms body-4">2,233 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Wake-on-Connect (TLS psql)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:19.0%"></div></div>
-            <span class="bench-ms body-4 metric-accent">559 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:22.2%"></div></div>
+            <span class="bench-ms body-4 metric-accent">496 ms</span>
           </div>
           <div class="bench-row">
-            <span class="body-5">Warm pinned template (5.50x)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:18.2%"></div></div>
-            <span class="bench-ms body-4 metric-accent">534 ms</span>
-          </div>
-          <div class="bench-row">
-            <span class="body-5">Idle template branch fork</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:17.2%"></div></div>
-            <span class="bench-ms body-4 metric-accent">504 ms</span>
-          </div>
-          <div class="bench-row">
-            <span class="body-5">Wake (API to running)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:12.8%"></div></div>
-            <span class="bench-ms body-4 metric-accent">377 ms</span>
+            <span class="body-5">Warm pinned template (4.84x)</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:20.6%"></div></div>
+            <span class="bench-ms body-4 metric-accent">461 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Hibernate (CHECKPOINT + sync)</span>
-            <div class="bench-track"><div class="bench-fill" style="width:12.7%"></div></div>
-            <span class="bench-ms body-4">374 ms</span>
+            <div class="bench-track"><div class="bench-fill" style="width:18.5%"></div></div>
+            <span class="bench-ms body-4">412 ms</span>
+          </div>
+          <div class="bench-row">
+            <span class="body-5">Idle template branch fork</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:18.4%"></div></div>
+            <span class="bench-ms body-4 metric-accent">410 ms</span>
+          </div>
+          <div class="bench-row">
+            <span class="body-5">Wake (API to running)</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:13.0%"></div></div>
+            <span class="bench-ms body-4 metric-accent">291 ms</span>
           </div>
           <div class="bench-row">
             <span class="body-5">Point capture (CHECKPOINT + sync)</span>
-            <div class="bench-track"><div class="bench-fill accent" style="width:7.0%"></div></div>
-            <span class="bench-ms body-4 metric-accent">205 ms</span>
+            <div class="bench-track"><div class="bench-fill accent" style="width:11.3%"></div></div>
+            <span class="bench-ms body-4 metric-accent">252 ms</span>
           </div>
         </div>
       </div>
@@ -529,8 +535,8 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
             </tr>
             <tr>
               <td>Neon / ZFS / OverlayFS</td>
-              <td>Copy-on-write at the storage or page-server layer; each branch cold-boots its own <code class="ic">shared_buffers</code></td>
-              <td>Forks live warm guest RAM via <code class="ic">virtax</code> memory CoW (3.79× first-query speedup, 0 disk reads) and solves the resulting in-RAM hint-bit copy-up hazard inside PostgreSQL itself</td>
+              <td>Copy on write at the storage or page server layer; each branch cold boots its own <code class="ic">shared_buffers</code></td>
+              <td>Forks live warm guest RAM via <code class="ic">virtax</code> memory CoW (3.17× first query speedup, 0 disk reads) and solves the resulting in RAM hint bit and opportunistic pruning hazards inside PostgreSQL itself</td>
             </tr>
           </tbody>
         </table>
@@ -545,23 +551,23 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
       <div class="faq-list">
         <details class="faq-item">
           <summary class="title-2">When should I pick VACUUM (FREEZE, ANALYZE) instead of vxpg_cow.so?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">If your entire database already fits comfortably in RAM and pre-capture latency does not matter, <code class="ic">VACUUM (FREEZE, ANALYZE)</code> costs 4.36× more scrub time (844.3 ms vs 193.8 ms) and reads disk, but yields ~3.6 MiB less non-table VMM <code class="ic">Private_Dirty</code> (2.37 vs 5.94 MiB) and ~52 ms faster first scan (399 vs 451 ms). <code class="ic">vxpg_cow.so</code> wins whenever you want fast pre-capture with 0 disk reads on databases larger than <code class="ic">shared_buffers</code>.</p>
+          <p class="faq-body body-6">On cold resident databases, <code class="ic">vxpg_cow.so</code> is already faster and matches or beats <code class="ic">VACUUM (FREEZE, ANALYZE)</code> on <code class="ic">Private_Dirty</code> (+2.42 vs +2.49 MiB at 128 MB; +30.58 vs +30.62 MiB at 2 GiB). On partially resident databases (1.2 GiB / 256 MB), <code class="ic">vxpg_cow.so</code> scrubs 134.23× faster (92.0 ms vs 12,348.3 ms) with 0 heap disk reads and 100% hot cache retention, while <code class="ic">VACUUM FREEZE</code> reads 157,697 blocks off disk to freeze cold pages too (yielding +12.66 vs +34.28 MiB <code class="ic">Private_Dirty</code> on full table scans). Run <code class="ic">VACUUM FREEZE</code> offline/nightly for cold archival pages; let <code class="ic">vxpg_cow.so</code> handle every live branch capture.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">Does warm-cache forking stay faster on repeat queries too?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">No. In Experiment B (Run 53026303868), warm forks beat cold boots 3.79× on the first query (134.10 ms vs 507.08 ms, 0 vs 4,666 shared reads), while repeat queries converge slightly in favor of cold boots (13.08 ms warm vs 11.20 ms cold) once buffers warm up. The speedup is first-query only.</p>
+          <p class="faq-body body-6">No. In Experiment B (Run 53253909112), warm forks beat cold boots 3.17× on the first query (111.90 ms vs 354.63 ms, 0 vs 4,666 shared reads), while repeat queries converge slightly in favor of cold boots (11.26 ms warm vs 10.26 ms cold) once buffers warm up. The speedup is first query only.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">What are the costs of RPO zero failover and off-cluster S3 DR?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">Default <code class="ic">hot-standby</code> mode (<code class="ic">synchronous_commit = on</code>) adds one inter-worker RTT per commit and runs a warm standby VM; in Run 53026303868 it survived 3/3 real <code class="ic">kill -9 virtax-vmm</code> deaths in 3,827 ms median (0–2 ms proxy overhead, 142/142 commits). <code class="ic">--mode wal-disk</code> reduces standby RAM to 256 MiB with cold PITR (~19.5 s). Single-VM branches without <code class="ic">sync-wal</code> keep stock <code class="ic">virtax</code>'s local write-ack window, and <code class="ic">vxpg archive</code> bounds off-cluster DR RPO to the WAL switch interval.</p>
+          <p class="faq-body body-6">Default <code class="ic">hot-standby</code> mode (<code class="ic">synchronous_commit = on</code>) adds one inter worker RTT per commit and runs a warm standby VM; in Run 53253909112 it survived 3/3 real <code class="ic">kill -9 virtax-vmm</code> deaths in 4,263 ms median (0 to 1 ms proxy overhead, 155/155 commits, 100% auto rearm). <code class="ic">--mode wal-disk</code> reduces standby RAM to 256 MiB with cold PITR (~19.5 s). Single VM branches without <code class="ic">sync-wal</code> keep stock <code class="ic">virtax</code>'s local write ack window, and <code class="ic">vxpg archive</code> bounds off cluster DR RPO to the WAL switch interval.</p>
         </details>
         <details class="faq-item">
-          <summary class="title-2">How are guests prevented from tampering with host services or eBPF rules?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6">On <code class="ic">169.254.169.254:80</code>, <code class="ic">vxpg-host</code> exposes only <code class="ic">/health</code>, sanitized <code class="ic">/identity</code>, and WhoIs-scoped <code class="ic">/event</code>, returning <code class="ic">403</code> to guests on <code class="ic">/tap-policy</code>, <code class="ic">/hibernate-gate</code>, <code class="ic">/probe</code>, <code class="ic">/events</code>, and <code class="ic">/cow-telemetry</code> (served on Bearer-authenticated host admin port <code class="ic">:9465</code>). <code class="ic">vxpg_tap.bpf.c</code> attaches via <code class="ic">NETLINK_ROUTE</code>, enforces IPv4/IPv6 anti-spoofing and <code class="ic">pg_conntrack</code> default-deny <code class="ic">TCX_DROP</code>, and persists policy across every <code class="ic">move()</code> and <code class="ic">failover()</code>.</p>
+          <summary class="title-2">Does vxpg need host root or internal virtax kernel ABIs to run?<span class="faq-plus">+</span></summary>
+          <p class="faq-body body-6">No. <strong>Tier 1 (Stock virtax Core)</strong> runs completely unprivileged using standard <code class="ic">guest_service</code> and <code class="ic">host_service</code> hooks (<code class="ic">169.254.169.254:80</code> returns <code class="ic">403</code> to guests on admin paths) for default <code class="ic">vxpg_cow.so</code> branching, CSPRNG reseeding, <code class="ic">COPY</code> rescue, <code class="ic">vxpg merge</code>, S3 PITR + L1 fencing, 2 worker failover, and <code class="ic">smaps_rollup</code> telemetry. <strong>Tier 2 (<code class="ic">vxpg-tap-probe</code>)</strong> is an optional worker sidecar (<code class="ic">CAP_BPF</code> + <code class="ic">CAP_NET_ADMIN</code>) adding Netlink CO RE TCX firewalls, RFC 7323 sleeping TCP keepalives + <code class="ic">AF_PACKET</code> replay, and <code class="ic">/dev/virtax-control</code> <code class="ic">HOLDS</code> verification. <code class="ic">vxpg doctor</code> reports both tiers cleanly.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">What are the boundaries of COPY rescue, vxpg merge, and 64-layer compaction?<span class="faq-plus">+</span></summary>
-          <p class="faq-body body-6"><code class="ic">COPY ... TO STDOUT</code> rescue sets <code class="ic">synchronize_seqscans = off</code> on the fork and verifies row N's SHA-256 before splicing, falling back cleanly to primary completion on any hash mismatch. <code class="ic">vxpg merge</code> requires <code class="ic">init --logical</code>, primary keys on merged tables, and rejects <code class="ic">TRUNCATE</code> or dropped columns as <code class="ic">SCHEMA_CONFLICT</code>. <code class="ic">vxpg compact</code> rebases deep CoW chains (58 → 1 → 65 in 3,872 ms) via VM-to-VM binary <code class="ic">pg_basebackup</code> while keeping user GUCs and open TLS sessions.</p>
+          <p class="faq-body body-6"><code class="ic">COPY ... TO STDOUT</code> rescue sets <code class="ic">synchronize_seqscans = off</code> on the fork and verifies row N's SHA 256 before splicing (40,000/40,000 rows, 1,446 ms DDL in Run 53253909112), falling back cleanly to primary completion on any hash mismatch. <code class="ic">vxpg merge</code> requires <code class="ic">init --logical</code>, primary keys on merged tables, and rejects <code class="ic">TRUNCATE</code> or dropped columns as <code class="ic">SCHEMA_CONFLICT</code>. <code class="ic">vxpg compact</code> rebases deep CoW chains (58 → 1 → 65 in 4,180 ms) via VM to VM binary <code class="ic">pg_basebackup</code> while keeping user GUCs and open TLS sessions.</p>
         </details>
         <details class="faq-item">
           <summary class="title-2">Which upstream virtax issues came out of building vxpg?<span class="faq-plus">+</span></summary>
@@ -571,8 +577,8 @@ VACUUM FREEZE  844.3 ms [596-955]   399.4 ms  [384-420]    0        0 pg      0.
     </section>
 
     <section class="container section section-sep reveal" style="text-align:center;display:flex;flex-direction:column;align-items:center;gap:24px">
-      <h2 class="heading-2" style="max-width:680px">Verify with ./try --judge or inspect 4/4 green Run 53026303868</h2>
-      <p class="body-3 section-sub" style="max-width:680px">MIT licensed on unmodified stock <code class="ic">virtax 0.1.29</code> (<code class="ic">rules 16</code>) with four pinned GHCR images (<code class="ic">ce7dd9d</code>), 99 unit tests + PG17 <code class="ic">pg_regress</code>, and 17 verified JSON receipts.</p>
+      <h2 class="heading-2" style="max-width:680px">Verify with ./try --judge or inspect 5/5 green Run 53253909112</h2>
+      <p class="body-3 section-sub" style="max-width:680px">MIT licensed on unmodified stock <code class="ic">virtax 0.1.30</code> (<code class="ic">rules 16</code>) with four pinned GHCR images (<code class="ic">86f9221</code>), 102 unit tests + PG17 <code class="ic">pg_regress</code>, and 19 verified JSON receipts.</p>
       <div class="hero-actions" style="justify-content:center">
         <a class="btn btn-primary button-md" href="https://github.com/gifarz/vxpg" target="_blank" rel="noopener">Explore GitHub repo</a>
         <a class="btn btn-ghost button-md" href="/tutorial">Start tutorial</a>

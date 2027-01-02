@@ -945,6 +945,11 @@ function verifyHeadlineCowProof(path, { expectedTrials = 10, requireNegativeCont
   assert(h.summary.vxpgCow.mRowsDirtyGpaPages.max === 0, `${path}: expected vxpgCow HOLDS m_rows dirty === 0`);
   assert(h.summary.vxpgCow.totalSharedBlksReadDuringScrub === 0, `${path}: expected 0 sharedBlksRead across all trials`);
   assert(h.summary.vxpgCow.totalAmcheckHeapCorruptions === 0 && h.summary.vxpgCow.allAmcheckIndexesOk === true, `${path}: expected amcheck=0 across all forks`);
+  if (h.summary.vxpgCow.bufferDescDirtyGpaPages) {
+    verifyStatSummary(`${path} vxpgCow.bufferDescDirtyGpaPages`, h.summary.vxpgCow.bufferDescDirtyGpaPages, cow.map((x) => x.bufferDescDirtyGpaPages), 0);
+    assert(h.summary.vxpgCow.bufferDescDirtyGpaPages.min >= 256, `${path}: expected bufferDescDirtyGpaPages >= 256 (0.78125% PinBuffer floor)`);
+    assert(h.summary.theoreticalBufferDescFloorPct === 0.78125, `${path}: expected theoreticalBufferDescFloorPct === 0.78125`);
+  }
 
   const expScrubSpeedup = round(h.summary.vacuumFreeze.scrubElapsedMs.median / h.summary.vxpgCow.scrubElapsedMs.median, 2);
   const expSelectSpeedup = round(h.summary.unfrozen.forkSelectMs.median / h.summary.vxpgCow.forkSelectMs.median, 2);
@@ -965,13 +970,99 @@ function verifyHeadlineCowProof(path, { expectedTrials = 10, requireNegativeCont
   return raw;
 }
 
-// 0. Pre-registered n=10 Headline Proof + 6 External Oracles + 5 Live Negative Controls (Stock virtax 0.1.29 rules 16, Run 53026303868 @ ce7dd9d):
-const headlineCi = resolve("docs/proof-headline-0.1.29-ci.json");
+function verifyPartialResidentProof(path, { expectedTrials = 3 } = {}) {
+  assert(existsSync(path), `${path}: required partial-resident proof artifact is missing`);
+  if (!existsSync(path)) return "";
+  const raw = readFileSync(path, "utf8");
+  const data = JSON.parse(raw);
+  assert(typeof data.commit === "string" && data.commit.length >= 7, `${path}: missing commit provenance`);
+  const p = data.partialResidentProof;
+  assert(Boolean(p) && p.allPassed === true, `${path}: partialResidentProof.allPassed must be true`);
+  assert(p.dataChecksumsOn === true, `${path}: dataChecksumsOn must be true`);
+  assert(
+    p.trialsCompleted === expectedTrials && Array.isArray(p.trials) && p.trials.length === expectedTrials,
+    `${path}: expected n=${expectedTrials} completed trials`,
+  );
+  assert(p.tableTotalMiB >= 900, `${path}: expected tableTotalMiB >= 900 (got ${p.tableTotalMiB})`);
+  assert(p.gpaHoldsAvailable === true, `${path}: expected gpaHoldsAvailable === true`);
+
+  const unf = p.trials.map((t) => t.unfrozen);
+  const vac = p.trials.map((t) => t.vacuumFreeze);
+  const cow = p.trials.map((t) => t.vxpgCow);
+
+  verifyStatSummary(`${path} unfrozen.forkHotSelectMs`, p.summary.unfrozen.forkHotSelectMs, unf.map((x) => x.forkHotSelectMs));
+  verifyStatSummary(`${path} unfrozen.mRowsDirtyGpaPages`, p.summary.unfrozen.mRowsDirtyGpaPages, unf.map((x) => x.mRowsDirtyGpaPages), 0);
+  verifyStatSummary(`${path} vacuum.scrubElapsedMs`, p.summary.vacuumFreeze.scrubElapsedMs, vac.map((x) => x.scrubElapsedMs));
+  verifyStatSummary(`${path} vacuum.heapBlksReadDuringScrub`, p.summary.vacuumFreeze.heapBlksReadDuringScrub, vac.map((x) => x.heapBlksReadDuringScrub), 0);
+  verifyStatSummary(`${path} vxpgCow.scrubElapsedMs`, p.summary.vxpgCow.scrubElapsedMs, cow.map((x) => x.scrubElapsedMs));
+  verifyStatSummary(`${path} vxpgCow.forkHotSelectMs`, p.summary.vxpgCow.forkHotSelectMs, cow.map((x) => x.forkHotSelectMs));
+  verifyStatSummary(`${path} vxpgCow.mRowsDirtyGpaPages`, p.summary.vxpgCow.mRowsDirtyGpaPages, cow.map((x) => x.mRowsDirtyGpaPages), 0);
+
+  assert(p.summary.unfrozen.mRowsDirtyGpaPages.min >= 30000, `${path}: expected unfrozen HOLDS m_rows >= 30000`);
+  assert(p.summary.vxpgCow.mRowsDirtyGpaPages.max === 0, `${path}: expected vxpgCow HOLDS m_rows === 0`);
+  assert(p.summary.vxpgCow.sharedDirtiedBlocks.max === 0, `${path}: expected vxpgCow sharedDirtiedBlocks === 0`);
+  assert(p.summary.vxpgCow.totalHeapBlksReadDuringScrub === 0, `${path}: expected 0 heap reads during vxpgCow scrub`);
+  assert(p.summary.vacuumFreeze.heapBlksReadDuringScrub.median >= 50000, `${path}: expected VACUUM heap reads >= 50000`);
+  assert(p.summary.vxpgCow.hotCacheRetentionPct.min >= 95, `${path}: expected >=95% hot cache retention`);
+  assert(p.summary.vxpgCow.totalAmcheckHeapCorruptions === 0 && p.summary.vxpgCow.allAmcheckIndexesOk === true, `${path}: expected amcheck=0`);
+
+  const expScrubSpd = round(p.summary.vacuumFreeze.scrubElapsedMs.median / p.summary.vxpgCow.scrubElapsedMs.median, 2);
+  const expSelectSpd = round(p.summary.unfrozen.forkHotSelectMs.median / p.summary.vxpgCow.forkHotSelectMs.median, 2);
+  assert(p.summary.scrubSpeedupVsVacuumMedian === expScrubSpd, `${path}: scrubSpeedupVsVacuumMedian mismatch`);
+  assert(p.summary.forkHotSelectSpeedupVsUnfrozenMedian === expSelectSpd, `${path}: forkHotSelectSpeedupVsUnfrozenMedian mismatch`);
+  console.log(
+    `[OK]   ${path} (n=${p.trialsCompleted}, table=${p.tableTotalMiB}MiB / ${p.sharedBuffers}, HOLDS m_rows=${p.summary.unfrozen.mRowsDirtyGpaPages.median}->0pg, scrub=${p.summary.vxpgCow.scrubElapsedMs.median}ms [0 heap reads] vs VACUUM ${p.summary.vacuumFreeze.scrubElapsedMs.median}ms [${p.summary.vacuumFreeze.heapBlksReadDuringScrub.median} reads] = ${expScrubSpd}x, hotSELECT=${p.summary.vxpgCow.forkHotSelectMs.median}ms vs ${p.summary.unfrozen.forkHotSelectMs.median}ms [${expSelectSpd}x], amcheck=0, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
+  );
+  return raw;
+}
+
+function verifyIncrementalRebranchProof(path, { expectedTrials = 5 } = {}) {
+  assert(existsSync(path), `${path}: required incremental re-branch proof artifact is missing`);
+  if (!existsSync(path)) return "";
+  const raw = readFileSync(path, "utf8");
+  const data = JSON.parse(raw);
+  assert(typeof data.commit === "string" && data.commit.length >= 7, `${path}: missing commit provenance`);
+  const inc = data.incrementalRebranchProof;
+  assert(Boolean(inc) && inc.allPassed === true, `${path}: incrementalRebranchProof.allPassed must be true`);
+  assert(inc.dataChecksumsOn === true, `${path}: dataChecksumsOn must be true`);
+  assert(
+    inc.trialsCompleted === expectedTrials && Array.isArray(inc.trials) && inc.trials.length === expectedTrials,
+    `${path}: expected n=${expectedTrials} completed trials`,
+  );
+  assert(inc.gpaHoldsAvailable === true, `${path}: expected gpaHoldsAvailable === true`);
+
+  const unf = inc.trials.map((t) => t.unfrozen);
+  const vac = inc.trials.map((t) => t.vacuumFreeze);
+  const cow = inc.trials.map((t) => t.vxpgCow);
+
+  verifyStatSummary(`${path} unfrozen.mRowsDirtyGpaPages`, inc.summary.unfrozen.mRowsDirtyGpaPages, unf.map((x) => x.mRowsDirtyGpaPages), 0);
+  verifyStatSummary(`${path} vacuum.scrubElapsedMs`, inc.summary.vacuumFreeze.scrubElapsedMs, vac.map((x) => x.scrubElapsedMs));
+  verifyStatSummary(`${path} vxpgCow.scrubElapsedMs`, inc.summary.vxpgCow.scrubElapsedMs, cow.map((x) => x.scrubElapsedMs));
+  verifyStatSummary(`${path} vxpgCow.alreadyAllVisiblePages`, inc.summary.vxpgCow.alreadyAllVisiblePages, cow.map((x) => x.alreadyAllVisiblePages), 0);
+  verifyStatSummary(`${path} vxpgCow.mRowsDirtyGpaPages`, inc.summary.vxpgCow.mRowsDirtyGpaPages, cow.map((x) => x.mRowsDirtyGpaPages), 0);
+
+  assert(inc.summary.unfrozen.mRowsDirtyGpaPages.min >= 1000, `${path}: expected unfrozen HOLDS m_rows >= 1000`);
+  assert(inc.summary.vxpgCow.alreadyAllVisiblePages.min >= 50000, `${path}: expected >= 50000 alreadyAllVisiblePages skipped in O(1)`);
+  assert(inc.summary.vxpgCow.mRowsDirtyGpaPages.max === 0, `${path}: expected vxpgCow HOLDS m_rows === 0`);
+  assert(inc.summary.vxpgCow.sharedDirtiedBlocks.max === 0, `${path}: expected vxpgCow sharedDirtiedBlocks === 0`);
+  assert(inc.summary.vxpgCow.totalHeapSharedBlksReadDuringScrub === 0, `${path}: expected 0 heap reads during vxpgCow scrub`);
+  assert(inc.summary.vxpgCow.totalAmcheckHeapCorruptions === 0 && inc.summary.vxpgCow.allAmcheckIndexesOk === true, `${path}: expected amcheck=0`);
+
+  const expScrubSpd = round(inc.summary.vacuumFreeze.scrubElapsedMs.median / inc.summary.vxpgCow.scrubElapsedMs.median, 2);
+  assert(inc.summary.scrubSpeedupVsVacuumMedian === expScrubSpd, `${path}: scrubSpeedupVsVacuumMedian mismatch`);
+  console.log(
+    `[OK]   ${path} (n=${inc.trialsCompleted}, base=${inc.baseRows} + delta=${inc.deltaRows}, skippedAllVis=${inc.summary.vxpgCow.alreadyAllVisiblePages.median}, HOLDS m_rows=${inc.summary.unfrozen.mRowsDirtyGpaPages.median}->0pg, scrub=${inc.summary.vxpgCow.scrubElapsedMs.median}ms [0 heap reads] vs VACUUM ${inc.summary.vacuumFreeze.scrubElapsedMs.median}ms = ${expScrubSpd}x, SELECT=${inc.summary.vxpgCow.forkSelectMs.median}ms, amcheck=0, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
+  );
+  return raw;
+}
+
+// 0. Pre-registered n=10 Headline Proof + 6 External Oracles + 5 Live Negative Controls (Stock virtax 0.1.30 rules 16, 5/5 GREEN Run 53253909112 @ 86f9221):
+const headlineCi = resolve("docs/proof-headline-0.1.30-ci.json");
 const headlineCiRaw = verifyHeadlineCowProof(headlineCi);
 verifyMirror(headlineCi, resolve("site/proof-headline-ci.json"), headlineCiRaw);
 
-// 0b. Large-Scale Verification (2 GiB shared_buffers, 1,000,000 rows / 558 MiB table, 2 vCPU, 4 GiB pgdata Disk, n=3, Run 53026303868 @ ce7dd9d):
-const headlineScale2gCi = resolve("docs/proof-headline-scale2g-0.1.29-ci.json");
+// 0b. Large-Scale Verification (2 GiB shared_buffers, 1,000,000 rows / 558.04 MiB table, 2 vCPU, 4 GiB pgdata Disk, n=3, Run 53253909112 @ 86f9221):
+const headlineScale2gCi = resolve("docs/proof-headline-scale2g-0.1.30-ci.json");
 const headlineScale2gCiRaw = verifyHeadlineCowProof(headlineScale2gCi, {
   expectedTrials: 3,
   requireNegativeControls: false,
@@ -979,14 +1070,24 @@ const headlineScale2gCiRaw = verifyHeadlineCowProof(headlineScale2gCi, {
 });
 verifyMirror(headlineScale2gCi, resolve("site/proof-headline-scale2g-ci.json"), headlineScale2gCiRaw);
 
-// 1. Unified Public GitHub Actions Stock virtax 0.1.29 (rules 16) Run 53026303868 (ALL 4 JOBS GREEN @ ce7dd9d, Headline + Scale 2G + Exp A-R):
+// 0c. Killer Regime A — Partially-Resident 1.2 GiB Table / 256MB shared_buffers (n=3, Run 53253909112 @ 86f9221):
+const partialResCi = resolve("docs/proof-partial-resident-0.1.30-ci.json");
+const partialResCiRaw = verifyPartialResidentProof(partialResCi, { expectedTrials: 3 });
+verifyMirror(partialResCi, resolve("site/proof-partial-resident-ci.json"), partialResCiRaw);
+
+// 0d. Killer Regime B — Incremental 1% Delta Re-Branching (1M base + 10k delta, n=5, Run 53253909112 @ 86f9221):
+const incrementalCi = resolve("docs/proof-incremental-0.1.30-ci.json");
+const incrementalCiRaw = verifyIncrementalRebranchProof(incrementalCi, { expectedTrials: 5 });
+verifyMirror(incrementalCi, resolve("site/proof-incremental-ci.json"), incrementalCiRaw);
+
+// 1. Unified Public GitHub Actions Stock virtax 0.1.30 (rules 16) Run 53253909112 (ALL 5 JOBS GREEN @ 86f9221):
 //    1a. L1 KVM Full Proof & Bench (Exp A-K, M v5) + Multi-Frame Burst Exp O + Live Merge Exp P + COPY Rescue Exp Q + Fork-Fenced S3 DR Exp R
-const benchCi = resolve("docs/bench-results-virtax-0.1.29-ci-l1.json");
-const proofCi = resolve("docs/proof-virtax-0.1.29-ci-l1.json");
-const ebpfHibCi = resolve("docs/proof-ebpf-hibernate-gate-0.1.29-ci.json");
-const liveMergeCi = resolve("docs/proof-live-merge-0.1.29-ci.json");
-const copyRescueCi = resolve("docs/proof-copy-rescue-0.1.29-ci.json");
-const archiveDrCi = resolve("docs/proof-archive-dr-0.1.29-ci.json");
+const benchCi = resolve("docs/bench-results-virtax-0.1.30-ci-l1.json");
+const proofCi = resolve("docs/proof-virtax-0.1.30-ci-l1.json");
+const ebpfHibCi = resolve("docs/proof-ebpf-hibernate-gate-0.1.30-ci.json");
+const liveMergeCi = resolve("docs/proof-live-merge-0.1.30-ci.json");
+const copyRescueCi = resolve("docs/proof-copy-rescue-0.1.30-ci.json");
+const archiveDrCi = resolve("docs/proof-archive-dr-0.1.30-ci.json");
 const benchCiRaw = verifyBench(benchCi);
 const proofCiRaw = verifyProof(proofCi, {
   requireMultiWorker: false,
@@ -1006,13 +1107,13 @@ verifyMirror(liveMergeCi, resolve("site/proof-live-merge-ci.json"), liveMergeCiR
 verifyMirror(copyRescueCi, resolve("site/proof-copy-rescue-ci.json"), copyRescueCiRaw);
 verifyMirror(archiveDrCi, resolve("site/proof-archive-dr-ci.json"), archiveDrCiRaw);
 
-//    1b. 50-Branch Warm CoW Density Proof on Stock virtax 0.1.29 (put_away=25GiB + keep=2200MiB + overcommit=2.0, active put_away eviction!)
-const density50v29 = resolve("docs/proof-density50-virtax-0.1.29-ci-l1.json");
-const density50v29Raw = verifyDensity50(density50v29, { minDedup: 10, requireActivePutAway: true });
-verifyMirror(density50v29, resolve("site/proof-density50-ci-l1.json"), density50v29Raw);
+//    1b. 50-Branch Warm CoW Density Proof on Stock virtax 0.1.30 (put_away=25GiB + keep=2200MiB + overcommit=2.0, active put_away eviction!)
+const density50v30 = resolve("docs/proof-density50-virtax-0.1.30-ci-l1.json");
+const density50v30Raw = verifyDensity50(density50v30, { minDedup: 10, requireActivePutAway: true });
+verifyMirror(density50v30, resolve("site/proof-density50-ci-l1.json"), density50v30Raw);
 
-//    1c. 2-Worker NVMe-oF TCP Real OS kill -9 virtax-vmm + Autonomous Hot-Standby RPO=0 + Auto-Rearm Proof on Stock virtax 0.1.29 (Run 53026303868)
-const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.29.json");
+//    1c. 2-Worker NVMe-oF TCP Real OS kill -9 virtax-vmm + Autonomous Hot-Standby RPO=0 + Auto-Rearm Proof on Stock virtax 0.1.30 (Run 53253909112)
+const proofExpLCi = resolve("docs/proof-exp-l-2worker-ci-0.1.30.json");
 const proofExpLCiRaw = verifyExpLStress(proofExpLCi, {
   minClients: 4,
   minMoves: 5,
