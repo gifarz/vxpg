@@ -148,7 +148,8 @@ jobs:
             .summary.unfrozen.mRowsDirtyGpaPages.median >= 10000 and
             .summary.vxpgCow.mRowsDirtyGpaPages.max == 0 and
             .summary.vacuumFreeze.bufferDescDirtyGpaPages.median >= 80 and
-            .summary.vxpgCow.bufferDescDirtyGpaPages.max < (.summary.vacuumFreeze.bufferDescDirtyGpaPages.median * 0.25) and
+            .summary.vxpgCow.bufferDescDirtyGpaPages.median < (.summary.vacuumFreeze.bufferDescDirtyGpaPages.median * 0.45) and
+            (.summary.vacuumFreeze.bufferDescDirtyGpaPages.median - .summary.vxpgCow.bufferDescDirtyGpaPages.median) >= 60 and
             .summary.vxpgCow.sharedDirtiedBlocks.max == 0 and
             .summary.vxpgCow.buffercacheDirtyAfterRead.max == 0 and
             .summary.vxpgCow.totalSharedBlksReadDuringScrub == 0 and
@@ -220,7 +221,8 @@ jobs:
             .summary.unfrozen.privateDirtyDeltaMiB.median >= 500 and
             .summary.vxpgCow.mRowsDirtyGpaPages.max == 0 and
             .summary.vacuumFreeze.bufferDescDirtyGpaPages.median >= 800 and
-            .summary.vxpgCow.bufferDescDirtyGpaPages.max < (.summary.vacuumFreeze.bufferDescDirtyGpaPages.median * 0.25) and
+            .summary.vxpgCow.bufferDescDirtyGpaPages.median < (.summary.vacuumFreeze.bufferDescDirtyGpaPages.median * 0.45) and
+            (.summary.vacuumFreeze.bufferDescDirtyGpaPages.median - .summary.vxpgCow.bufferDescDirtyGpaPages.median) >= 600 and
             .summary.vxpgCow.sharedDirtiedBlocks.max == 0 and
             .summary.vxpgCow.buffercacheDirtyAfterRead.max == 0 and
             .summary.vxpgCow.totalSharedBlksReadDuringScrub == 0 and

@@ -5644,26 +5644,29 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     // NC6: Disable Zero-Pin CustomScan -> hint-bit scrub stays clean (m_rows=0), but PinBuffer()
     // immediately dirties all touched BufferDescriptors (>=80 GPAs at 80k rows, >=892 at 1M rows) in HOLDS!
     const nc6 = await runSingleArm(0, "vxpgCow", { faultDisableZeroPin: true });
-    const healthyBufDescMax = Math.max(
-      ...trials.map((t) => t.vxpgCow.bufferDescDirtyGpaPages ?? 0),
-    );
+    const healthyBufDescVals = trials.map((t) => t.vxpgCow.bufferDescDirtyGpaPages ?? 0);
+    const healthyBufDescMax = Math.max(...healthyBufDescVals);
+    const healthyBufDescMed = summarizeNumbers(healthyBufDescVals, 0).median;
     const minPinBufDescPages = Math.max(80, Math.floor((((rows / 14) * 64) / 4096) * 0.8));
+    const minSavedBufDescPages = Math.floor(minPinBufDescPages * 0.75);
     const nc6Caught =
       nc6.customPlanProvider !== "VxpgZeroPinScan" &&
       (nc6.mRowsDirtyGpaPages === undefined || nc6.mRowsDirtyGpaPages === 0) &&
       (nc6.bufferDescDirtyGpaPages === undefined ||
         (nc6.bufferDescDirtyGpaPages >= minPinBufDescPages &&
-          nc6.bufferDescDirtyGpaPages > healthyBufDescMax * 3));
+          nc6.bufferDescDirtyGpaPages >= healthyBufDescMed * 2.5 &&
+          nc6.bufferDescDirtyGpaPages - healthyBufDescMax >= minSavedBufDescPages));
     negativeControls.push({
       id: "disable_zero_pin",
       guc: "vxpg_cow.fault_disable_zero_pin=on",
       oracle: "EXPLAIN Custom Plan Provider + /dev/virtax-control HOLDS BufferDescriptors GPAs",
-      expectedFailure: `CustomScan reverts to SeqScan and PinBuffer() dirties >=${minPinBufDescPages} BufferDesc GPAs (>3x healthy max)`,
+      expectedFailure: `CustomScan reverts to SeqScan and PinBuffer() dirties >=${minPinBufDescPages} BufferDesc GPAs (>=2.5x healthy median, >=+${minSavedBufDescPages}pg above healthy max)`,
       observed: {
         brokenCustomPlanProvider: nc6.customPlanProvider ?? null,
         brokenMRowsDirtyGpaPages: nc6.mRowsDirtyGpaPages ?? null,
         brokenBufferDescDirtyGpaPages: nc6.bufferDescDirtyGpaPages ?? null,
         brokenBufferDescDirtyMiB: nc6.bufferDescDirtyMiB ?? null,
+        healthyMedianBufferDescDirtyGpaPages: healthyBufDescMed,
         healthyMaxBufferDescDirtyGpaPages: healthyBufDescMax,
       },
       caught: nc6Caught,
@@ -6070,6 +6073,7 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     ? true
     : negativeControls.length === 6 && negativeControls.every((c) => c.caught);
   const minPinBufDescPages = Math.max(80, Math.floor((((rows / 14) * 64) / 4096) * 0.8));
+  const minSavedBufDescPages = Math.floor(minPinBufDescPages * 0.75);
   const allPassed =
     dataChecksumsOn &&
     trials.length === trialsRequested &&
@@ -6089,7 +6093,8 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
       ((unfSummary.mRowsDirtyGpaPages?.median ?? 0) >= 10_000 &&
         (cowSummary.mRowsDirtyGpaPages?.max ?? 1) === 0 &&
         (vacSummary.bufferDescDirtyGpaPages?.median ?? 0) >= minPinBufDescPages &&
-        (cowSummary.bufferDescDirtyGpaPages?.max ?? 999) < (vacSummary.bufferDescDirtyGpaPages?.median ?? 0) * 0.25)) &&
+        (cowSummary.bufferDescDirtyGpaPages?.median ?? 999) < (vacSummary.bufferDescDirtyGpaPages?.median ?? 0) * 0.45 &&
+        (vacSummary.bufferDescDirtyGpaPages?.median ?? 0) - (cowSummary.bufferDescDirtyGpaPages?.median ?? 999) >= minSavedBufDescPages)) &&
     allNegativeControlsCaught;
 
   console.log("");

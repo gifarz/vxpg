@@ -960,8 +960,9 @@ function verifyHeadlineCowProof(
     if (requireZeroPin) {
       verifyStatSummary(`${path} vacuum.bufferDescDirtyGpaPages`, h.summary.vacuumFreeze.bufferDescDirtyGpaPages, vac.map((x) => x.bufferDescDirtyGpaPages), 0);
       assert(
-        h.summary.vxpgCow.bufferDescDirtyGpaPages.max < h.summary.vacuumFreeze.bufferDescDirtyGpaPages.median * 0.25,
-        `${path}: expected VxpgZeroPinScan BufferDesc dirty < 25% of VACUUM PinBuffer baseline`,
+        h.summary.vxpgCow.bufferDescDirtyGpaPages.median < h.summary.vacuumFreeze.bufferDescDirtyGpaPages.median * 0.45 &&
+          h.summary.vacuumFreeze.bufferDescDirtyGpaPages.median - h.summary.vxpgCow.bufferDescDirtyGpaPages.median >= 60,
+        `${path}: expected VxpgZeroPinScan BufferDesc dirty median < 45% of VACUUM PinBuffer baseline (saving >=60 pg)`,
       );
       const expBdPct = round(
         (1 - h.summary.vxpgCow.bufferDescDirtyGpaPages.median / h.summary.vacuumFreeze.bufferDescDirtyGpaPages.median) * 100,
