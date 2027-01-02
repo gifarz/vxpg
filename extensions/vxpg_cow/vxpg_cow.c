@@ -65,34 +65,46 @@
 #include "access/htup_details.h"
 #include "access/itup.h"
 #include "access/nbtree.h"
+#include "access/parallel.h"
 #include "access/relation.h"
 #include "access/skey.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/transam.h"
 #include "access/visibilitymap.h"
+#include "access/xact.h"
 #include "access/xlog.h"
 #include "catalog/indexing.h"
 #include "catalog/pg_am.h"
+#include "catalog/pg_am_d.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_namespace_d.h"
 #include "catalog/pg_tablespace_d.h"
+#include "commands/explain.h"
 #include "common/pg_prng.h"
 #include "common/relpath.h"
 #include "executor/executor.h"
 #include "executor/instrument.h"
+#include "executor/nodeCustom.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "libpq/auth.h"
 #include "miscadmin.h"
+#include "nodes/extensible.h"
+#include "optimizer/cost.h"
+#include "optimizer/pathnode.h"
+#include "optimizer/paths.h"
+#include "optimizer/restrictinfo.h"
 #include "parser/analyze.h"
 #include "port/atomics.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
 #include "storage/bufpage.h"
+#include "storage/checksum.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/procarray.h"
+#include "storage/shm_toc.h"
 #include "storage/shmem.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
@@ -102,6 +114,7 @@
 #include "utils/rel.h"
 #include "utils/relmapper.h"
 #include "utils/snapmgr.h"
+#include "utils/snapshot.h"
 #include "utils/timestamp.h"
 #pragma GCC diagnostic pop
 
@@ -149,6 +162,10 @@ typedef struct VxpgCowShmem
 	pg_atomic_uint64 last_posting_lists_hinted;
 	pg_atomic_uint64 last_relations_visited;
 	pg_atomic_uint64 last_elapsed_us;
+	pg_atomic_uint64 zero_pin_scans;
+	pg_atomic_uint64 zero_pin_blocks;
+	pg_atomic_uint64 zero_pin_fallback_blocks;
+	pg_atomic_uint64 zero_pin_checksum_retries;
 } VxpgCowShmem;
 
 #define VXPG_RELKIND_HEAP  1
@@ -177,12 +194,16 @@ static uint64 local_fork_epoch = 0;
 static uint64 local_crypto_epoch = 0;
 static int	vxpg_soft_dirty_support = -1;	/* -1=untested, 0=unsupported, 1=supported */
 
+/* Production toggle for Zero-Pin Checksum-Verified Seqlock CustomScan (breaks PinBuffer CoW barrier). */
+static bool vxpg_zero_pin_scan = true;
+
 /* Test-only fault-injection GUCs (all default false) for negative-control verification. */
 static bool vxpg_fault_skip_hint_scrub = false;
 static bool vxpg_fault_skip_vm_update = false;
 static bool vxpg_fault_skip_posting_lists = false;
 static bool vxpg_fault_skip_atfork_reseed = false;
 static bool vxpg_fault_skip_lsn_recheck = false;
+static bool vxpg_fault_disable_zero_pin = false;
 static bool vxpg_test_inject_lsn_race = false;
 
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
@@ -191,6 +212,7 @@ static ClientAuthentication_hook_type prev_client_auth_hook = NULL;
 static post_parse_analyze_hook_type prev_post_parse_analyze_hook = NULL;
 static ExecutorStart_hook_type prev_executor_start_hook = NULL;
 static ProcessUtility_hook_type prev_process_utility_hook = NULL;
+static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
 
 static void
 vxpg_init_mmap_epoch(void)
@@ -415,6 +437,10 @@ vxpg_shmem_startup(void)
 		pg_atomic_init_u64(&vxpg_shmem->last_posting_lists_hinted, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_relations_visited, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_elapsed_us, 0);
+		pg_atomic_init_u64(&vxpg_shmem->zero_pin_scans, 0);
+		pg_atomic_init_u64(&vxpg_shmem->zero_pin_blocks, 0);
+		pg_atomic_init_u64(&vxpg_shmem->zero_pin_fallback_blocks, 0);
+		pg_atomic_init_u64(&vxpg_shmem->zero_pin_checksum_retries, 0);
 	}
 	LWLockRelease(AddinShmemInitLock);
 }
@@ -487,6 +513,728 @@ vxpg_process_utility(PlannedStmt *pstmt,
 								params, queryEnv, dest, qc);
 }
 
+/* -------------------------------------------------------------------------
+ * Zero-Pin Checksum-Verified Seqlock CustomScan Provider (VxpgZeroPinScan)
+ *
+ * Breaks PostgreSQL's 0.78125% (sizeof(BufferDescPadded) / BLCKSZ) PinBuffer()
+ * CoW wall on virtax microVM forks without modifying PostgreSQL or virtax:
+ *   - Scans BufferDescriptors strictly read-only (0 LockBufHdr, 0 LWLock writes)
+ *     to map resident clean blocks for the target relation.
+ *   - Copies each clean, all-visible resident heap block into a private 8 KiB
+ *     aligned buffer, re-verifies (state, tag) after pg_read_barrier(), and
+ *     validates PostgreSQL 17's hardware FNV-1a page checksum via
+ *     pg_checksum_page().
+ *   - Transparently falls back to standard ReadBufferExtended() + LockBuffer()
+ *     + HeapTupleSatisfiesVisibility() for any cold, dirty, non-all-visible,
+ *     concurrently modified, or checksum-mismatched block.
+ * ------------------------------------------------------------------------- */
+
+#define VXPG_ZERO_PIN_SCAN_NAME   "VxpgZeroPinScan"
+#define VXPG_ZERO_PIN_MAX_BLOCKS  1048576U	/* up to 8 GiB direct blk->buf map */
+#define VXPG_ZERO_PIN_CHUNK       64U
+
+typedef struct VxpgZeroPinDsm
+{
+	pg_atomic_uint32 next_block;
+	pg_atomic_uint64 worker_zero_pin_blocks;
+	pg_atomic_uint64 worker_fallback_blocks;
+	pg_atomic_uint64 worker_checksum_retries;
+} VxpgZeroPinDsm;
+
+typedef struct VxpgZeroPinScanState
+{
+	CustomScanState css;
+	RelFileLocator locator;
+	BlockNumber nblocks;
+	int32	   *blk_to_buf;		/* backend-private blkno -> buf_id (-1 = unmapped) */
+	bool		allow_zero_pin;
+
+	/* Block iteration (serial or parallel DSM chunked) */
+	VxpgZeroPinDsm *dsm;
+	bool		dsm_flushed;
+	BlockNumber chunk_cur;
+	BlockNumber chunk_end;
+
+	/* Current page buffer (backend-private, 8-byte aligned for pg_checksum_page) */
+	PGAlignedBlock local_page;
+	BlockNumber cur_blkno;
+	bool		page_loaded;
+	OffsetNumber page_offs[MaxHeapTuplesPerPage];
+	int			page_ntups;
+	int			page_tup_idx;
+	HeapTupleData cur_tup;
+
+	/* Per-scan counters (leader + aggregated parallel workers) */
+	uint64		zero_pin_blocks;
+	uint64		fallback_blocks;
+	uint64		checksum_retries;
+	uint64		total_worker_zero_pin_blocks;
+	uint64		total_worker_fallback_blocks;
+	uint64		total_worker_checksum_retries;
+} VxpgZeroPinScanState;
+
+static Plan *vxpg_zero_pin_plan_custom_path(PlannerInfo *root,
+											RelOptInfo *rel,
+											CustomPath *best_path,
+											List *tlist,
+											List *clauses,
+											List *custom_plans);
+static Node *vxpg_zero_pin_create_scan_state(CustomScan *cscan);
+static void vxpg_zero_pin_begin(CustomScanState *node, EState *estate, int eflags);
+static TupleTableSlot *vxpg_zero_pin_exec(CustomScanState *node);
+static void vxpg_zero_pin_end(CustomScanState *node);
+static void vxpg_zero_pin_rescan(CustomScanState *node);
+static Size vxpg_zero_pin_estimate_dsm(CustomScanState *node, ParallelContext *pcxt);
+static void vxpg_zero_pin_init_dsm(CustomScanState *node, ParallelContext *pcxt, void *coordinate);
+static void vxpg_zero_pin_reinit_dsm(CustomScanState *node, ParallelContext *pcxt, void *coordinate);
+static void vxpg_zero_pin_init_worker(CustomScanState *node, shm_toc *toc, void *coordinate);
+static void vxpg_zero_pin_shutdown(CustomScanState *node);
+static void vxpg_zero_pin_explain(CustomScanState *node, List *ancestors, ExplainState *es);
+
+static const CustomPathMethods vxpg_zero_pin_path_methods = {
+	.CustomName = VXPG_ZERO_PIN_SCAN_NAME,
+	.PlanCustomPath = vxpg_zero_pin_plan_custom_path,
+	.ReparameterizeCustomPathByChild = NULL,
+};
+
+static const CustomScanMethods vxpg_zero_pin_scan_methods = {
+	.CustomName = VXPG_ZERO_PIN_SCAN_NAME,
+	.CreateCustomScanState = vxpg_zero_pin_create_scan_state,
+};
+
+static const CustomExecMethods vxpg_zero_pin_exec_methods = {
+	.CustomName = VXPG_ZERO_PIN_SCAN_NAME,
+	.BeginCustomScan = vxpg_zero_pin_begin,
+	.ExecCustomScan = vxpg_zero_pin_exec,
+	.EndCustomScan = vxpg_zero_pin_end,
+	.ReScanCustomScan = vxpg_zero_pin_rescan,
+	.MarkPosCustomScan = NULL,
+	.RestrPosCustomScan = NULL,
+	.EstimateDSMCustomScan = vxpg_zero_pin_estimate_dsm,
+	.InitializeDSMCustomScan = vxpg_zero_pin_init_dsm,
+	.ReInitializeDSMCustomScan = vxpg_zero_pin_reinit_dsm,
+	.InitializeWorkerCustomScan = vxpg_zero_pin_init_worker,
+	.ShutdownCustomScan = vxpg_zero_pin_shutdown,
+	.ExplainCustomScan = vxpg_zero_pin_explain,
+};
+
+static void
+vxpg_zero_pin_build_map(VxpgZeroPinScanState *state)
+{
+	BlockNumber nblocks = state->nblocks;
+	RelFileLocator loc = state->locator;
+
+	if (state->blk_to_buf != NULL)
+	{
+		pfree(state->blk_to_buf);
+		state->blk_to_buf = NULL;
+	}
+	if (!state->allow_zero_pin || nblocks == 0 || nblocks > VXPG_ZERO_PIN_MAX_BLOCKS)
+		return;
+
+	state->blk_to_buf = (int32 *) palloc(sizeof(int32) * (size_t) nblocks);
+	memset(state->blk_to_buf, 0xFF, sizeof(int32) * (size_t) nblocks);
+
+	/*
+	 * Strictly read-only scan of BufferDescriptors (ZERO LockBufHdr, ZERO
+	 * BufMappingPartitionLock writes -> 0 BufferDesc CoW page faults).
+	 */
+	for (int i = 0; i < NBuffers; i++)
+	{
+		BufferDesc *bufHdr = GetBufferDescriptor(i);
+		uint32		raw_state;
+		BufferTag	tag;
+
+#if PG_VERSION_NUM >= 190000
+		raw_state = (uint32) pg_atomic_read_u64(&bufHdr->state);
+#else
+		raw_state = pg_atomic_read_u32(&bufHdr->state);
+#endif
+		if ((raw_state & (BM_VALID | BM_TAG_VALID | BM_DIRTY | BM_IO_IN_PROGRESS | BM_LOCKED)) !=
+			(BM_VALID | BM_TAG_VALID))
+			continue;
+
+		pg_read_barrier();
+		tag = bufHdr->tag;
+		if (tag.relNumber == loc.relNumber &&
+			tag.dbOid == loc.dbOid &&
+			tag.spcOid == loc.spcOid &&
+			BufTagGetForkNum(&tag) == MAIN_FORKNUM &&
+			tag.blockNum < nblocks)
+		{
+			state->blk_to_buf[tag.blockNum] = i;
+		}
+	}
+}
+
+static bool
+vxpg_zero_pin_try_block(VxpgZeroPinScanState *state, BlockNumber blkno)
+{
+	int32		buf_id;
+	BufferDesc *bufHdr;
+	uint32		s1;
+	uint32		s2;
+	BufferTag	tag1;
+	BufferTag	tag2;
+	Page		page;
+	PageHeader	phdr;
+	uint16		expected_csum;
+	uint16		actual_csum;
+	OffsetNumber maxoff;
+	OffsetNumber off;
+	int			ntups = 0;
+
+	if (!state->allow_zero_pin || state->blk_to_buf == NULL || blkno >= state->nblocks)
+		return false;
+
+	buf_id = state->blk_to_buf[blkno];
+	if (buf_id < 0 || buf_id >= NBuffers)
+		return false;
+
+	bufHdr = GetBufferDescriptor(buf_id);
+
+	/* Pre-copy seqlock check: strictly read-only, zero PinBuffer/LockBufHdr. */
+#if PG_VERSION_NUM >= 190000
+	s1 = (uint32) pg_atomic_read_u64(&bufHdr->state);
+#else
+	s1 = pg_atomic_read_u32(&bufHdr->state);
+#endif
+	if ((s1 & (BM_VALID | BM_TAG_VALID | BM_DIRTY | BM_IO_IN_PROGRESS | BM_LOCKED)) !=
+		(BM_VALID | BM_TAG_VALID))
+		return false;
+
+	pg_read_barrier();
+	tag1 = bufHdr->tag;
+	if (tag1.relNumber != state->locator.relNumber ||
+		tag1.dbOid != state->locator.dbOid ||
+		tag1.spcOid != state->locator.spcOid ||
+		BufTagGetForkNum(&tag1) != MAIN_FORKNUM ||
+		tag1.blockNum != blkno)
+		return false;
+
+	pg_read_barrier();
+
+	/* Copy 8 KiB heap page into backend-private aligned buffer (0 shared writes). */
+	memcpy(state->local_page.data,
+		   (const char *) BufferBlocks + ((size_t) buf_id * (size_t) BLCKSZ),
+		   BLCKSZ);
+
+	/* Post-copy seqlock re-check: verify buffer was neither dirtied nor re-tagged. */
+	pg_read_barrier();
+	tag2 = bufHdr->tag;
+	pg_read_barrier();
+#if PG_VERSION_NUM >= 190000
+	s2 = (uint32) pg_atomic_read_u64(&bufHdr->state);
+#else
+	s2 = pg_atomic_read_u32(&bufHdr->state);
+#endif
+	if ((s2 & (BM_VALID | BM_TAG_VALID | BM_DIRTY | BM_IO_IN_PROGRESS | BM_LOCKED)) !=
+		(BM_VALID | BM_TAG_VALID) ||
+		tag2.relNumber != state->locator.relNumber ||
+		tag2.dbOid != state->locator.dbOid ||
+		tag2.spcOid != state->locator.spcOid ||
+		BufTagGetForkNum(&tag2) != MAIN_FORKNUM ||
+		tag2.blockNum != blkno)
+	{
+		state->checksum_retries++;
+		return false;
+	}
+
+	page = (Page) state->local_page.data;
+	if (PageIsNew(page) || !PageIsAllVisible(page))
+		return false;
+
+	/* Hardware-grade torn-read detector: verify PG17 FNV-1a page checksum. */
+	phdr = (PageHeader) page;
+	expected_csum = phdr->pd_checksum;
+	actual_csum = pg_checksum_page(state->local_page.data, blkno);
+	if (actual_csum != expected_csum)
+	{
+		state->checksum_retries++;
+		return false;
+	}
+
+	maxoff = PageGetMaxOffsetNumber(page);
+	if (maxoff > (OffsetNumber) MaxHeapTuplesPerPage)
+	{
+		state->checksum_retries++;
+		return false;
+	}
+
+	for (off = FirstOffsetNumber; off <= maxoff; off = OffsetNumberNext(off))
+	{
+		ItemId		itemid = PageGetItemId(page, off);
+		HeapTupleHeader tuphdr;
+		uint16		infomask;
+
+		if (!ItemIdIsNormal(itemid))
+			continue;
+		if ((size_t) ItemIdGetOffset(itemid) + (size_t) ItemIdGetLength(itemid) > (size_t) BLCKSZ ||
+			(size_t) ItemIdGetLength(itemid) < (size_t) SizeofHeapTupleHeader)
+		{
+			state->checksum_retries++;
+			return false;
+		}
+		tuphdr = (HeapTupleHeader) PageGetItem(page, itemid);
+		infomask = tuphdr->t_infomask;
+
+		/*
+		 * Every live tuple on a scrubbed all-visible page must carry
+		 * HEAP_XMIN_COMMITTED (includes HEAP_XMIN_FROZEN) and HEAP_XMAX_INVALID.
+		 * Any locked/in-progress/unsettled tuple falls back cleanly to standard
+		 * ReadBufferExtended + HeapTupleSatisfiesVisibility.
+		 */
+		if (!(infomask & HEAP_XMIN_COMMITTED) || !(infomask & HEAP_XMAX_INVALID))
+			return false;
+
+		state->page_offs[ntups++] = off;
+	}
+
+	state->page_ntups = ntups;
+	state->page_tup_idx = 0;
+	state->cur_blkno = blkno;
+	state->page_loaded = true;
+	state->zero_pin_blocks++;
+	pgBufferUsage.shared_blks_hit++;
+	return true;
+}
+
+static void
+vxpg_zero_pin_fallback_block(VxpgZeroPinScanState *state, BlockNumber blkno)
+{
+	Relation	rel = state->css.ss.ss_currentRelation;
+	Snapshot	snapshot = state->css.ss.ps.state->es_snapshot;
+	Buffer		buf;
+	Page		page;
+	OffsetNumber maxoff;
+	OffsetNumber off;
+	int			ntups = 0;
+
+	buf = ReadBufferExtended(rel, MAIN_FORKNUM, blkno, RBM_NORMAL, NULL);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+
+	page = BufferGetPage(buf);
+	if (!PageIsNew(page))
+	{
+		maxoff = PageGetMaxOffsetNumber(page);
+		for (off = FirstOffsetNumber; off <= maxoff; off = OffsetNumberNext(off))
+		{
+			ItemId		itemid = PageGetItemId(page, off);
+			HeapTupleData loctup;
+
+			if (!ItemIdIsNormal(itemid))
+				continue;
+
+			loctup.t_data = (HeapTupleHeader) PageGetItem(page, itemid);
+			loctup.t_len = ItemIdGetLength(itemid);
+			ItemPointerSet(&loctup.t_self, blkno, off);
+			loctup.t_tableOid = RelationGetRelid(rel);
+
+			if (HeapTupleSatisfiesVisibility(&loctup, snapshot, buf))
+				state->page_offs[ntups++] = off;
+		}
+		memcpy(state->local_page.data, (const char *) page, BLCKSZ);
+	}
+
+	UnlockReleaseBuffer(buf);
+
+	state->page_ntups = ntups;
+	state->page_tup_idx = 0;
+	state->cur_blkno = blkno;
+	state->page_loaded = true;
+	state->fallback_blocks++;
+}
+
+static TupleTableSlot *
+vxpg_zero_pin_next(ScanState *node)
+{
+	VxpgZeroPinScanState *state = (VxpgZeroPinScanState *) node;
+	TupleTableSlot *slot = node->ss_ScanTupleSlot;
+	Relation	rel = node->ss_currentRelation;
+
+	ExecClearTuple(slot);
+
+	for (;;)
+	{
+		if (state->page_loaded && state->page_tup_idx < state->page_ntups)
+		{
+			Page		page = (Page) state->local_page.data;
+			OffsetNumber off = state->page_offs[state->page_tup_idx++];
+			ItemId		itemid = PageGetItemId(page, off);
+
+			state->cur_tup.t_len = ItemIdGetLength(itemid);
+			state->cur_tup.t_data = (HeapTupleHeader) PageGetItem(page, itemid);
+			ItemPointerSet(&state->cur_tup.t_self, state->cur_blkno, off);
+			state->cur_tup.t_tableOid = RelationGetRelid(rel);
+
+			ExecStoreHeapTuple(&state->cur_tup, slot, false);
+			return slot;
+		}
+
+		/* Advance to next block in current chunk or claim a new parallel chunk */
+		state->page_loaded = false;
+		if (state->chunk_cur >= state->chunk_end)
+		{
+			if (state->dsm != NULL)
+			{
+				uint32		start = pg_atomic_fetch_add_u32(&state->dsm->next_block,
+														  VXPG_ZERO_PIN_CHUNK);
+
+				if (start >= state->nblocks)
+					return NULL;
+				state->chunk_cur = start;
+				state->chunk_end = (start + VXPG_ZERO_PIN_CHUNK < state->nblocks)
+					? (start + VXPG_ZERO_PIN_CHUNK)
+					: state->nblocks;
+			}
+			else
+			{
+				if (state->chunk_cur >= state->nblocks)
+					return NULL;
+				state->chunk_end = state->nblocks;
+			}
+		}
+
+		{
+			BlockNumber blkno = state->chunk_cur++;
+
+			CHECK_FOR_INTERRUPTS();
+			if (!vxpg_zero_pin_try_block(state, blkno))
+				vxpg_zero_pin_fallback_block(state, blkno);
+		}
+	}
+}
+
+static bool
+vxpg_zero_pin_recheck(ScanState *node, TupleTableSlot *slot)
+{
+	(void) node;
+	(void) slot;
+	return true;
+}
+
+static Plan *
+vxpg_zero_pin_plan_custom_path(PlannerInfo *root,
+							   RelOptInfo *rel,
+							   CustomPath *best_path,
+							   List *tlist,
+							   List *clauses,
+							   List *custom_plans)
+{
+	CustomScan *cscan = makeNode(CustomScan);
+
+	(void) root;
+	cscan->scan.plan.targetlist = tlist;
+	cscan->scan.plan.qual = extract_actual_clauses(clauses, false);
+	cscan->scan.scanrelid = rel->relid;
+	cscan->flags = best_path->flags;
+	cscan->custom_plans = custom_plans;
+	cscan->custom_scan_tlist = NIL;
+	cscan->methods = &vxpg_zero_pin_scan_methods;
+	return &cscan->scan.plan;
+}
+
+static Node *
+vxpg_zero_pin_create_scan_state(CustomScan *cscan)
+{
+	VxpgZeroPinScanState *state = (VxpgZeroPinScanState *) newNode(sizeof(VxpgZeroPinScanState),
+																   T_CustomScanState);
+
+	(void) cscan;
+	state->css.methods = &vxpg_zero_pin_exec_methods;
+	state->css.slotOps = &TTSOpsHeapTuple;
+	return (Node *) state;
+}
+
+static void
+vxpg_zero_pin_begin(CustomScanState *node, EState *estate, int eflags)
+{
+	VxpgZeroPinScanState *state = (VxpgZeroPinScanState *) node;
+	Relation	rel = node->ss.ss_currentRelation;
+
+	state->dsm = NULL;
+	state->dsm_flushed = false;
+	state->blk_to_buf = NULL;
+	state->page_loaded = false;
+	state->page_ntups = 0;
+	state->page_tup_idx = 0;
+	state->chunk_cur = 0;
+	state->chunk_end = 0;
+	state->zero_pin_blocks = 0;
+	state->fallback_blocks = 0;
+	state->checksum_retries = 0;
+	state->total_worker_zero_pin_blocks = 0;
+	state->total_worker_fallback_blocks = 0;
+	state->total_worker_checksum_retries = 0;
+
+	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
+	{
+		state->nblocks = 0;
+		state->allow_zero_pin = false;
+		return;
+	}
+
+	state->locator = rel->rd_locator;
+	state->nblocks = RelationGetNumberOfBlocks(rel);
+	state->allow_zero_pin =
+		vxpg_zero_pin_scan &&
+		!vxpg_fault_disable_zero_pin &&
+		DataChecksumsEnabled() &&
+		!IsolationIsSerializable() &&
+		estate->es_snapshot != NULL &&
+		estate->es_snapshot->snapshot_type == SNAPSHOT_MVCC;
+
+	vxpg_zero_pin_build_map(state);
+}
+
+static TupleTableSlot *
+vxpg_zero_pin_exec(CustomScanState *node)
+{
+	return ExecScan(&node->ss,
+					(ExecScanAccessMtd) vxpg_zero_pin_next,
+					(ExecScanRecheckMtd) vxpg_zero_pin_recheck);
+}
+
+static void
+vxpg_zero_pin_rescan(CustomScanState *node)
+{
+	VxpgZeroPinScanState *state = (VxpgZeroPinScanState *) node;
+
+	state->page_loaded = false;
+	state->page_ntups = 0;
+	state->page_tup_idx = 0;
+	state->chunk_cur = 0;
+	state->chunk_end = 0;
+	ExecScanReScan(&node->ss);
+}
+
+static Size
+vxpg_zero_pin_estimate_dsm(CustomScanState *node, ParallelContext *pcxt)
+{
+	(void) node;
+	(void) pcxt;
+	return MAXALIGN(sizeof(VxpgZeroPinDsm));
+}
+
+static void
+vxpg_zero_pin_init_dsm(CustomScanState *node, ParallelContext *pcxt, void *coordinate)
+{
+	VxpgZeroPinScanState *state = (VxpgZeroPinScanState *) node;
+	VxpgZeroPinDsm *dsm = (VxpgZeroPinDsm *) coordinate;
+
+	(void) pcxt;
+	pg_atomic_init_u32(&dsm->next_block, 0);
+	pg_atomic_init_u64(&dsm->worker_zero_pin_blocks, 0);
+	pg_atomic_init_u64(&dsm->worker_fallback_blocks, 0);
+	pg_atomic_init_u64(&dsm->worker_checksum_retries, 0);
+	state->dsm = dsm;
+}
+
+static void
+vxpg_zero_pin_reinit_dsm(CustomScanState *node, ParallelContext *pcxt, void *coordinate)
+{
+	VxpgZeroPinDsm *dsm = (VxpgZeroPinDsm *) coordinate;
+
+	(void) node;
+	(void) pcxt;
+	pg_atomic_write_u32(&dsm->next_block, 0);
+}
+
+static void
+vxpg_zero_pin_init_worker(CustomScanState *node, shm_toc *toc, void *coordinate)
+{
+	VxpgZeroPinScanState *state = (VxpgZeroPinScanState *) node;
+
+	(void) toc;
+	state->dsm = (VxpgZeroPinDsm *) coordinate;
+	state->chunk_cur = 0;
+	state->chunk_end = 0;
+	state->page_loaded = false;
+}
+
+static void
+vxpg_zero_pin_shutdown(CustomScanState *node)
+{
+	VxpgZeroPinScanState *state = (VxpgZeroPinScanState *) node;
+
+	if (state->dsm == NULL)
+		return;
+
+	if (IsParallelWorker())
+	{
+		if (!state->dsm_flushed)
+		{
+			pg_atomic_fetch_add_u64(&state->dsm->worker_zero_pin_blocks, state->zero_pin_blocks);
+			pg_atomic_fetch_add_u64(&state->dsm->worker_fallback_blocks, state->fallback_blocks);
+			pg_atomic_fetch_add_u64(&state->dsm->worker_checksum_retries, state->checksum_retries);
+			state->dsm_flushed = true;
+		}
+	}
+	else
+	{
+		state->total_worker_zero_pin_blocks = pg_atomic_read_u64(&state->dsm->worker_zero_pin_blocks);
+		state->total_worker_fallback_blocks = pg_atomic_read_u64(&state->dsm->worker_fallback_blocks);
+		state->total_worker_checksum_retries = pg_atomic_read_u64(&state->dsm->worker_checksum_retries);
+		state->dsm = NULL;
+	}
+}
+
+static void
+vxpg_zero_pin_explain(CustomScanState *node, List *ancestors, ExplainState *es)
+{
+	VxpgZeroPinScanState *state = (VxpgZeroPinScanState *) node;
+
+	(void) ancestors;
+	if (es->analyze)
+	{
+		uint64		zp = state->zero_pin_blocks + state->total_worker_zero_pin_blocks;
+		uint64		fb = state->fallback_blocks + state->total_worker_fallback_blocks;
+		uint64		rt = state->checksum_retries + state->total_worker_checksum_retries;
+
+		ExplainPropertyUInteger("Zero-Pin Blocks", NULL, zp, es);
+		ExplainPropertyUInteger("Fallback Blocks", NULL, fb, es);
+		ExplainPropertyUInteger("Checksum Retries", NULL, rt, es);
+	}
+}
+
+static void
+vxpg_zero_pin_end(CustomScanState *node)
+{
+	VxpgZeroPinScanState *state = (VxpgZeroPinScanState *) node;
+
+	if (state->dsm != NULL)
+		vxpg_zero_pin_shutdown(node);
+
+	if (vxpg_shmem != NULL && !IsParallelWorker())
+	{
+		uint64		zp = state->zero_pin_blocks + state->total_worker_zero_pin_blocks;
+		uint64		fb = state->fallback_blocks + state->total_worker_fallback_blocks;
+		uint64		rt = state->checksum_retries + state->total_worker_checksum_retries;
+
+		if (zp > 0 || fb > 0)
+		{
+			pg_atomic_fetch_add_u64(&vxpg_shmem->zero_pin_scans, 1);
+			pg_atomic_fetch_add_u64(&vxpg_shmem->zero_pin_blocks, zp);
+			pg_atomic_fetch_add_u64(&vxpg_shmem->zero_pin_fallback_blocks, fb);
+			pg_atomic_fetch_add_u64(&vxpg_shmem->zero_pin_checksum_retries, rt);
+		}
+	}
+
+	if (state->blk_to_buf != NULL)
+	{
+		pfree(state->blk_to_buf);
+		state->blk_to_buf = NULL;
+	}
+}
+
+static void
+vxpg_set_rel_pathlist(PlannerInfo *root,
+					  RelOptInfo *rel,
+					  Index rti,
+					  RangeTblEntry *rte)
+{
+	Relation	r;
+	bool		eligible = false;
+	ListCell   *lc;
+
+	if (prev_set_rel_pathlist_hook)
+		prev_set_rel_pathlist_hook(root, rel, rti, rte);
+
+	if (!vxpg_zero_pin_scan || vxpg_fault_disable_zero_pin)
+		return;
+	if (!enable_seqscan || !DataChecksumsEnabled() || IsolationIsSerializable())
+		return;
+	if (root->parse->commandType != CMD_SELECT ||
+		root->parse->rowMarks != NIL ||
+		root->parse->hasModifyingCTE)
+		return;
+	if (rel->reloptkind != RELOPT_BASEREL ||
+		rel->rtekind != RTE_RELATION ||
+		rte->relkind != RELKIND_RELATION ||
+		rte->tablesample != NULL ||
+		rel->lateral_relids != NULL)
+		return;
+	if (rte->relid < FirstNormalObjectId)
+		return;
+
+	r = table_open(rte->relid, NoLock);
+	if (r->rd_rel->relkind == RELKIND_RELATION &&
+		r->rd_rel->relam == HEAP_TABLE_AM_OID &&
+		(r->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT ||
+		 r->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED) &&
+		r->rd_rel->relallvisible > 0 &&
+		r->rd_rel->relpages <= (int32) VXPG_ZERO_PIN_MAX_BLOCKS)
+	{
+		eligible = true;
+	}
+	table_close(r, NoLock);
+
+	if (!eligible)
+		return;
+
+	/* Propose non-parallel Zero-Pin CustomPath mirroring PG17's SeqScan costing */
+	foreach(lc, rel->pathlist)
+	{
+		Path	   *p = (Path *) lfirst(lc);
+
+		if (p->pathtype == T_SeqScan && p->param_info == NULL)
+		{
+			CustomPath *cpath = makeNode(CustomPath);
+
+			cpath->path.pathtype = T_CustomScan;
+			cpath->path.parent = rel;
+			cpath->path.pathtarget = p->pathtarget;
+			cpath->path.param_info = NULL;
+			cpath->path.parallel_aware = false;
+			cpath->path.parallel_safe = p->parallel_safe;
+			cpath->path.parallel_workers = 0;
+			cpath->path.rows = p->rows;
+			cpath->path.startup_cost = p->startup_cost;
+			cpath->path.total_cost = p->total_cost * 0.95;
+			cpath->path.pathkeys = NIL;
+			cpath->flags = CUSTOMPATH_SUPPORT_PROJECTION;
+			cpath->custom_paths = NIL;
+			cpath->custom_restrictinfo = NIL;
+			cpath->custom_private = NIL;
+			cpath->methods = &vxpg_zero_pin_path_methods;
+
+			add_path(rel, &cpath->path);
+			break;
+		}
+	}
+
+	/* Propose parallel-aware Zero-Pin CustomPath mirroring PG17's Parallel SeqScan */
+	foreach(lc, rel->partial_pathlist)
+	{
+		Path	   *p = (Path *) lfirst(lc);
+
+		if (p->pathtype == T_SeqScan && p->parallel_aware && p->parallel_workers > 0)
+		{
+			CustomPath *pcpath = makeNode(CustomPath);
+
+			pcpath->path.pathtype = T_CustomScan;
+			pcpath->path.parent = rel;
+			pcpath->path.pathtarget = p->pathtarget;
+			pcpath->path.param_info = NULL;
+			pcpath->path.parallel_aware = true;
+			pcpath->path.parallel_safe = true;
+			pcpath->path.parallel_workers = p->parallel_workers;
+			pcpath->path.rows = p->rows;
+			pcpath->path.startup_cost = p->startup_cost;
+			pcpath->path.total_cost = p->total_cost * 0.95;
+			pcpath->path.pathkeys = NIL;
+			pcpath->flags = CUSTOMPATH_SUPPORT_PROJECTION;
+			pcpath->custom_paths = NIL;
+			pcpath->custom_restrictinfo = NIL;
+			pcpath->custom_private = NIL;
+			pcpath->methods = &vxpg_zero_pin_path_methods;
+
+			add_partial_path(rel, &pcpath->path);
+			break;
+		}
+	}
+}
+
 void
 _PG_init(void)
 {
@@ -496,6 +1244,14 @@ _PG_init(void)
 	vxpg_init_mmap_epoch();
 	(void) pthread_atfork(NULL, NULL, vxpg_atfork_child);
 
+	DefineCustomBoolVariable("vxpg_cow.zero_pin_scan",
+							 "Enable Zero-Pin Checksum-Verified Seqlock CustomScan on scrubbed all-visible heap tables.",
+							 NULL,
+							 &vxpg_zero_pin_scan,
+							 true,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
 	DefineCustomBoolVariable("vxpg_cow.fault_skip_hint_scrub",
 							 "Test-only negative control: skip heap hint-bit settling during scrub.",
 							 NULL,
@@ -536,6 +1292,14 @@ _PG_init(void)
 							 PGC_SUSET,
 							 0,
 							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("vxpg_cow.fault_disable_zero_pin",
+							 "Test-only negative control: disable Zero-Pin CustomScan so PinBuffer dirties BufferDescriptors.",
+							 NULL,
+							 &vxpg_fault_disable_zero_pin,
+							 false,
+							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
 	DefineCustomBoolVariable("vxpg_cow.test_inject_lsn_race",
 							 "Test-only negative control: simulate a concurrent page LSN advance before exclusive VM lock.",
 							 NULL,
@@ -545,6 +1309,8 @@ _PG_init(void)
 							 0,
 							 NULL, NULL, NULL);
 	MarkGUCPrefixReserved("vxpg_cow");
+
+	RegisterCustomScanMethods(&vxpg_zero_pin_scan_methods);
 
 	prev_shmem_request_hook = shmem_request_hook;
 	shmem_request_hook = vxpg_shmem_request;
@@ -563,6 +1329,9 @@ _PG_init(void)
 
 	prev_process_utility_hook = ProcessUtility_hook;
 	ProcessUtility_hook = vxpg_process_utility;
+
+	prev_set_rel_pathlist_hook = set_rel_pathlist_hook;
+	set_rel_pathlist_hook = vxpg_set_rel_pathlist;
 }
 
 static int
@@ -1140,12 +1909,34 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					/*
 					 * O(1) incremental fast-path: pages already marked PD_ALL_VISIBLE
 					 * skip per-tuple visibility checks during sequential and index-only
-					 * scans and cannot fault hint bits on CoW forks.
+					 * scans and cannot fault hint bits on CoW forks. If data_checksums=on
+					 * and in-RAM pd_checksum is 0 (PG17 FlushBuffer uses PageSetChecksumCopy
+					 * without updating shared RAM), stamp pd_checksum once under exclusive
+					 * lock so VxpgZeroPinScan can verify this page locklessly after fork.
 					 */
 					if (!vxpg_fault_skip_hint_scrub && PageIsAllVisible(page))
 					{
+						bool		need_csum = (!is_shared && DataChecksumsEnabled() &&
+												 ((PageHeader) page)->pd_checksum == 0);
+
 						already_all_visible_pages++;
-						UnlockReleaseBuffer(buf);
+						if (!need_csum)
+						{
+							UnlockReleaseBuffer(buf);
+							continue;
+						}
+						LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+						if (ConditionalLockBuffer(buf))
+						{
+							page = BufferGetPage(buf);
+							if (!PageIsNew(page) && PageGetSpecialSize(page) == 0 &&
+								PageIsAllVisible(page) && ((PageHeader) page)->pd_checksum == 0)
+							{
+								((PageHeader) page)->pd_checksum = pg_checksum_page((char *) page, blkno);
+							}
+							LockBuffer(buf, BUFFER_LOCK_UNLOCK);
+						}
+						ReleaseBuffer(buf);
 						continue;
 					}
 
@@ -1267,6 +2058,8 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 								visibilitymap_set(rel, blkno, buf, InvalidXLogRecPtr,
 												  vmbuf, saved_cutoff_xid, VISIBILITYMAP_ALL_VISIBLE);
 								END_CRIT_SECTION();
+								if (DataChecksumsEnabled())
+									((PageHeader) page)->pd_checksum = pg_checksum_page((char *) page, blkno);
 								vm_pages_set++;
 								rel_vm_pages_set++;
 							}
@@ -1278,6 +2071,8 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 								visibilitymap_set(rel, blkno, buf, InvalidXLogRecPtr,
 												  vmbuf, cutoff_xid, VISIBILITYMAP_ALL_VISIBLE);
 								END_CRIT_SECTION();
+								if (DataChecksumsEnabled())
+									((PageHeader) page)->pd_checksum = pg_checksum_page((char *) page, blkno);
 								vm_pages_set++;
 								rel_vm_pages_set++;
 							}
@@ -1934,15 +2729,27 @@ vxpg_shared_buffer_vaddrs(PG_FUNCTION_ARGS)
 	{
 		volatile unsigned char pte_sink = 0;
 
+		/*
+		 * Fault clean read-only PTEs for BufferDescriptors (0 writes, 0 CoW faults)
+		 * so /proc/<BackendPID>/pagemap resolves every BufferDesc GPA even when
+		 * VxpgZeroPinScan never wrote to a single BufferDesc page!
+		 */
+		{
+			const volatile unsigned char *desc_ptr = (const volatile unsigned char *) BufferDescriptors;
+
+			for (size_t off = 0; off < descs_bytes; off += page_size)
+				pte_sink ^= desc_ptr[off];
+		}
+
 		for (int i = 0; i < NBuffers; i++)
 		{
 			BufferDesc *bufHdr = GetBufferDescriptor(i);
 #if PG_VERSION_NUM >= 190000
 			uint64		raw_state;
-			uint64		buf_state;
+			uint64		raw_state2;
 #else
 			uint32		raw_state;
-			uint32		buf_state;
+			uint32		raw_state2;
 #endif
 			BufferTag	tag;
 			RelFileLocator key_loc;
@@ -1968,18 +2775,18 @@ vxpg_shared_buffer_vaddrs(PG_FUNCTION_ARGS)
 			for (size_t po = 0; po < (size_t) BLCKSZ; po += page_size)
 				pte_sink ^= blk_ptr[po];
 
-			if (bufHdr->tag.dbOid != MyDatabaseId)
-				continue;
-
-			buf_state = LockBufHdr(bufHdr);
+			/*
+			 * Strictly read-only tag read (ZERO LockBufHdr writes!) so diagnostic
+			 * GPA attribution never dirties BufferDescriptors before HOLDS sampling.
+			 */
 			tag = bufHdr->tag;
+			pg_read_barrier();
 #if PG_VERSION_NUM >= 190000
-			UnlockBufHdr(bufHdr);
+			raw_state2 = pg_atomic_read_u64(&bufHdr->state);
 #else
-			UnlockBufHdr(bufHdr, buf_state);
+			raw_state2 = pg_atomic_read_u32(&bufHdr->state);
 #endif
-
-			if (!(buf_state & BM_VALID) || !(buf_state & BM_TAG_VALID))
+			if ((raw_state2 & (BM_VALID | BM_TAG_VALID)) != (BM_VALID | BM_TAG_VALID))
 				continue;
 			if (BufTagGetForkNum(&tag) != MAIN_FORKNUM || tag.dbOid != MyDatabaseId)
 				continue;
@@ -2108,6 +2915,10 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 	uint64		posting_hinted = 0;
 	uint64		rels = 0;
 	uint64		elapsed_us = 0;
+	uint64		zp_scans = 0;
+	uint64		zp_blocks = 0;
+	uint64		zp_fallback = 0;
+	uint64		zp_retries = 0;
 
 	(void) fcinfo;
 
@@ -2137,12 +2948,17 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 		posting_hinted = pg_atomic_read_u64(&vxpg_shmem->last_posting_lists_hinted);
 		rels = pg_atomic_read_u64(&vxpg_shmem->last_relations_visited);
 		elapsed_us = pg_atomic_read_u64(&vxpg_shmem->last_elapsed_us);
+		zp_scans = pg_atomic_read_u64(&vxpg_shmem->zero_pin_scans);
+		zp_blocks = pg_atomic_read_u64(&vxpg_shmem->zero_pin_blocks);
+		zp_fallback = pg_atomic_read_u64(&vxpg_shmem->zero_pin_fallback_blocks);
+		zp_retries = pg_atomic_read_u64(&vxpg_shmem->zero_pin_checksum_retries);
 	}
 
 	initStringInfo(&out);
 	appendStringInfo(&out,
 					 "{\"shmemActive\":%s"
 					 ",\"mmapEpochActive\":%s"
+					 ",\"zeroPinScanEnabled\":%s"
 					 ",\"forkEpoch\":" UINT64_FORMAT
 					 ",\"localForkEpoch\":" UINT64_FORMAT
 					 ",\"localCryptoEpoch\":" UINT64_FORMAT
@@ -2169,9 +2985,14 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 ",\"lastIndexTuplesHinted\":" UINT64_FORMAT
 					 ",\"lastPostingListsHinted\":" UINT64_FORMAT
 					 ",\"lastRelationsVisited\":" UINT64_FORMAT
-					 ",\"lastElapsedMs\":%.3f}",
+					 ",\"lastElapsedMs\":%.3f"
+					 ",\"zeroPinScans\":" UINT64_FORMAT
+					 ",\"zeroPinBlocks\":" UINT64_FORMAT
+					 ",\"zeroPinFallbackBlocks\":" UINT64_FORMAT
+					 ",\"zeroPinChecksumRetries\":" UINT64_FORMAT "}",
 					 (vxpg_shmem != NULL) ? "true" : "false",
 					 (vxpg_mmap_epoch != NULL) ? "true" : "false",
+					 (vxpg_zero_pin_scan && !vxpg_fault_disable_zero_pin) ? "true" : "false",
 					 epoch,
 					 local_fork_epoch,
 					 local_crypto_epoch,
@@ -2198,7 +3019,11 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 idx_hinted,
 					 posting_hinted,
 					 rels,
-					 (double) elapsed_us / 1000.0);
+					 (double) elapsed_us / 1000.0,
+					 zp_scans,
+					 zp_blocks,
+					 zp_fallback,
+					 zp_retries);
 
 	PG_RETURN_DATUM(DirectFunctionCall1(json_in, CStringGetDatum(out.data)));
 }

@@ -4916,6 +4916,11 @@ export interface HeadlineArmTrial {
   alreadyAllVisiblePages?: number;
   vmPagesSet?: number;
   relallvisibleUpdates?: number;
+  customPlanProvider?: string | null;
+  zeroPinBlocks?: number;
+  zeroPinFallbackBlocks?: number;
+  zeroPinChecksumRetries?: number;
+  queryResultDigest?: string;
 }
 
 export interface HeadlinePairedTrial {
@@ -5002,7 +5007,9 @@ export interface HeadlineCowProofResult {
     scrubSpeedupVsVacuumMedian: number;
     forkSelectSpeedupVsUnfrozenMedian: number;
     privateDirtyReductionPctMedian?: number;
+    privateDirtySavingsVsVacuumPctMedian?: number;
     bufferBlocksDirtyReductionPctMedian?: number;
+    bufferDescDirtyReductionVsVacuumPctMedian?: number;
     theoreticalBufferDescFloorPct: number;
   };
   negativeControls: HeadlineNegativeControl[];
@@ -5056,7 +5063,7 @@ export async function runHeadlineCowProof(params: {
   const extImgOci = await client.image.oci(pgCowImage, { name: `vxpg-hl-pg17-${stamp}` });
 
   console.log(
-    `[prove-headline] Pre-registered n=${trialsRequested} paired benchmark (rows=${rows}, data_checksums=on, cpus=${guestCpus}, shared_buffers=${sharedBuffers}, memory=${guestMemoryMiB}MiB${dataDiskGiB ? `, pgdata=${dataDiskGiB}GiB` : ""})${skipNegativeControls ? "" : " + 5 negative controls"} [${pgCowImage}]`,
+    `[prove-headline] Pre-registered n=${trialsRequested} paired benchmark (rows=${rows}, data_checksums=on, cpus=${guestCpus}, shared_buffers=${sharedBuffers}, memory=${guestMemoryMiB}MiB${dataDiskGiB ? `, pgdata=${dataDiskGiB}GiB` : ""})${skipNegativeControls ? "" : " + 6 negative controls"} [${pgCowImage}]`,
   );
 
   // Boot ONE clean empty data_checksums=on source VM and capture ptEmpty so every trial/arm
@@ -5235,14 +5242,40 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     return { isIos: false };
   };
 
+  const findZeroPinNode = (
+    node: Record<string, unknown> | undefined,
+  ): { provider: string | null; zeroPinBlocks?: number; fallbackBlocks?: number; checksumRetries?: number } => {
+    if (!node) return { provider: null };
+    if (typeof node["Custom Plan Provider"] === "string") {
+      return {
+        provider: node["Custom Plan Provider"] as string,
+        zeroPinBlocks: typeof node["Zero-Pin Blocks"] === "number" ? (node["Zero-Pin Blocks"] as number) : undefined,
+        fallbackBlocks: typeof node["Fallback Blocks"] === "number" ? (node["Fallback Blocks"] as number) : undefined,
+        checksumRetries: typeof node["Checksum Retries"] === "number" ? (node["Checksum Retries"] as number) : undefined,
+      };
+    }
+    const plans = node["Plans"] as Array<Record<string, unknown>> | undefined;
+    if (Array.isArray(plans)) {
+      for (const p of plans) {
+        const r = findZeroPinNode(p);
+        if (r.provider) return r;
+      }
+    }
+    return { provider: null };
+  };
+
   let gpaHoldsAvailable = false;
 
   const runSingleArm = async (
     trialIdx: number,
     arm: "unfrozen" | "vacuumFreeze" | "vxpgCow",
-    opts: { faultSkipHintScrub?: boolean } = {},
+    opts: { faultSkipHintScrub?: boolean; faultDisableZeroPin?: boolean } = {},
   ): Promise<HeadlineArmTrial> => {
-    const tag = opts.faultSkipHintScrub ? `nc1-skip` : `t${trialIdx}-${arm}`;
+    const tag = opts.faultSkipHintScrub
+      ? `nc1-skip`
+      : opts.faultDisableZeroPin
+        ? `nc6-nozp`
+        : `t${trialIdx}-${arm}`;
     const srcVm = await spawnFromPoint(ptEmpty!, `src-${tag}`);
     let pt: OciPoint | undefined;
     let preCaptureMs = 0;
@@ -5273,6 +5306,10 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
 
       if (opts.faultSkipHintScrub) {
         await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `ALTER SYSTEM SET vxpg_cow.fault_skip_hint_scrub = on;`);
+        await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT pg_reload_conf();`);
+      }
+      if (opts.faultDisableZeroPin) {
+        await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `ALTER SYSTEM SET vxpg_cow.fault_disable_zero_pin = on;`);
         await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT pg_reload_conf();`);
       }
 
@@ -5368,18 +5405,25 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     const fkVm = await spawnFromPoint(pt!, `fk-${tag}`);
     try {
       const before = await sampleLargestRunningVmm(workerMemCmd);
+      // Baseline arms (unfrozen & vacuumFreeze) represent unmodified stock PostgreSQL 17
+      // without VxpgZeroPinScan; vxpgCow runs with zero extra session flags (default on).
+      const expSql =
+        arm === "vxpgCow"
+          ? `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;`
+          : `SET vxpg_cow.zero_pin_scan = off; EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;`;
       const rawExp = await execPsqlInVm(
         client,
         fkVm.id,
         DEFAULT_PG_PASSWORD,
-        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;`,
+        expSql,
         "postgres",
         psqlTimeoutSec,
       );
       const after = await sampleLargestRunningVmm(workerMemCmd);
 
-      const bcAfter = await queryBuffercacheStats(fkVm.id, "m_rows");
-
+      // CRITICAL: Run /proc/<pid>/pagemap ∩ /dev/virtax-control HOLDS attribution BEFORE
+      // pg_buffercache, because pg_buffercache acquires LockBufHdr() across all NBuffers
+      // and would dirty BufferDescriptors after VxpgZeroPinScan kept them clean!
       let mRowsTotalGpaPages: number | undefined;
       let mRowsDirtyGpaPages: number | undefined;
       let mRowsDirtyMiB: number | undefined;
@@ -5443,9 +5487,24 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
         }
       }
 
+      // Independent post-HOLDS oracles: exact query result digest + pg_buffercache + pg_amcheck
+      const digestSql =
+        arm === "vxpgCow"
+          ? `SELECT count(*)::text || '|' || sum(length(payload))::text FROM m_rows;`
+          : `SET vxpg_cow.zero_pin_scan = off; SELECT count(*)::text || '|' || sum(length(payload))::text FROM m_rows;`;
+      const queryResultDigest = (
+        await execPsqlInVm(client, fkVm.id, DEFAULT_PG_PASSWORD, digestSql, "postgres", psqlTimeoutSec)
+      )
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.includes("|"))
+        .pop();
+      const bcAfter = await queryBuffercacheStats(fkVm.id, "m_rows");
+
       let amcheckHeapCorruptions: number | undefined;
       let amcheckIndexOk: boolean | undefined;
-      if (arm === "vxpgCow" && !opts.faultSkipHintScrub) {
+      if (arm === "vxpgCow" && !opts.faultSkipHintScrub && !opts.faultDisableZeroPin) {
         amcheckHeapCorruptions = Number(
           (
             await execPsqlInVm(
@@ -5467,8 +5526,9 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
       }
 
       const jsonStart = rawExp.indexOf("[");
-      const top = (JSON.parse(jsonStart >= 0 ? rawExp.slice(jsonStart) : rawExp) as Array<{ "Execution Time"?: number; Plan?: Record<string, number> }>)[0]!;
-      const p = top.Plan ?? {};
+      const top = (JSON.parse(jsonStart >= 0 ? rawExp.slice(jsonStart) : rawExp) as Array<{ "Execution Time"?: number; Plan?: Record<string, unknown> }>)[0]!;
+      const p = (top.Plan ?? {}) as Record<string, unknown>;
+      const zpInfo = findZeroPinNode(p);
       const privateDirtyDeltaMiB =
         before?.privDirtyMiB !== undefined && after?.privDirtyMiB !== undefined
           ? round(after.privDirtyMiB - before.privDirtyMiB, 2)
@@ -5507,6 +5567,11 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
         ...(alreadyAllVisiblePages !== undefined ? { alreadyAllVisiblePages } : {}),
         ...(vmPagesSet !== undefined ? { vmPagesSet } : {}),
         ...(relallvisibleUpdates !== undefined ? { relallvisibleUpdates } : {}),
+        customPlanProvider: zpInfo.provider,
+        ...(zpInfo.zeroPinBlocks !== undefined ? { zeroPinBlocks: zpInfo.zeroPinBlocks } : {}),
+        ...(zpInfo.fallbackBlocks !== undefined ? { zeroPinFallbackBlocks: zpInfo.fallbackBlocks } : {}),
+        ...(zpInfo.checksumRetries !== undefined ? { zeroPinChecksumRetries: zpInfo.checksumRetries } : {}),
+        ...(queryResultDigest ? { queryResultDigest } : {}),
       };
     } finally {
       await removeMachineQuiet(client, fkVm.id);
@@ -5524,13 +5589,13 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
       const vxpgCow = await runSingleArm(i, "vxpgCow");
       trials.push({ trial: i, unfrozen, vacuumFreeze, vxpgCow });
       console.log(
-        `  [trial ${i}/${trialsRequested}] unfrozen: ${unfrozen.forkSelectMs}ms dirtied=${unfrozen.sharedDirtiedBlocks} m_rows_HOLDS=${unfrozen.mRowsDirtyGpaPages ?? "-"}pg | VACUUM: ${vacuumFreeze.scrubElapsedMs}ms/${vacuumFreeze.forkSelectMs}ms | vxpg_cow: ${vxpgCow.scrubElapsedMs}ms/${vxpgCow.forkSelectMs}ms dirtied=${vxpgCow.sharedDirtiedBlocks} m_rows_HOLDS=${vxpgCow.mRowsDirtyGpaPages ?? "-"}pg privDirty=${vxpgCow.privateDirtyDeltaMiB ?? "-"}MiB amcheck=${vxpgCow.amcheckHeapCorruptions ?? "-"}`,
+        `  [trial ${i}/${trialsRequested}] unfrozen: ${unfrozen.forkSelectMs}ms dirtied=${unfrozen.sharedDirtiedBlocks} m_rows=${unfrozen.mRowsDirtyGpaPages ?? "-"}pg bufDesc=${unfrozen.bufferDescDirtyGpaPages ?? "-"}pg | VACUUM: ${vacuumFreeze.scrubElapsedMs}ms/${vacuumFreeze.forkSelectMs}ms bufDesc=${vacuumFreeze.bufferDescDirtyGpaPages ?? "-"}pg privDirty=${vacuumFreeze.privateDirtyDeltaMiB ?? "-"}MiB | vxpg_cow+ZP: ${vxpgCow.scrubElapsedMs}ms/${vxpgCow.forkSelectMs}ms m_rows=${vxpgCow.mRowsDirtyGpaPages ?? "-"}pg bufDesc=${vxpgCow.bufferDescDirtyGpaPages ?? "-"}pg zpBlks=${vxpgCow.zeroPinBlocks ?? "-"} privDirty=${vxpgCow.privateDirtyDeltaMiB ?? "-"}MiB amcheck=${vxpgCow.amcheckHeapCorruptions ?? "-"}`,
       );
     }
 
     if (!skipNegativeControls) {
-    // ─── 5 Live Negative Controls (break each guard one at a time -> external oracles must catch it!) ───
-    console.log(`[prove-headline] Running 5 live negative controls...`);
+    // ─── 6 Live Negative Controls (break each guard one at a time -> external oracles must catch it!) ───
+    console.log(`[prove-headline] Running 6 live negative controls...`);
 
     // NC1: Disable heap hint-bit settling -> pageinspect + pg_buffercache + EXPLAIN + HOLDS must catch full CoW storm!
     const nc1 = await runSingleArm(0, "vxpgCow", { faultSkipHintScrub: true });
@@ -5555,6 +5620,35 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     });
     console.log(
       `  [NC1 skip_hint_scrub] caught=${nc1Caught} (pageinspect=${nc1.pageinspectHintedTuples}/${nc1.pageinspectTotalTuples}, dirtied=${nc1.sharedDirtiedBlocks}, bcDirty=${nc1.buffercacheDirtyAfterRead}, mRowsHOLDS=${nc1.mRowsDirtyGpaPages ?? "-"})`,
+    );
+
+    // NC6: Disable Zero-Pin CustomScan -> hint-bit scrub stays clean (m_rows=0), but PinBuffer()
+    // immediately dirties all BufferDescriptors (~257 GPAs at 128 MB) in /dev/virtax-control HOLDS!
+    const nc6 = await runSingleArm(0, "vxpgCow", { faultDisableZeroPin: true });
+    const healthyBufDescMax = Math.max(
+      ...trials.map((t) => t.vxpgCow.bufferDescDirtyGpaPages ?? 0),
+    );
+    const nc6Caught =
+      nc6.customPlanProvider !== "VxpgZeroPinScan" &&
+      (nc6.mRowsDirtyGpaPages === undefined || nc6.mRowsDirtyGpaPages === 0) &&
+      (nc6.bufferDescDirtyGpaPages === undefined ||
+        (nc6.bufferDescDirtyGpaPages >= 200 && nc6.bufferDescDirtyGpaPages > healthyBufDescMax * 4));
+    negativeControls.push({
+      id: "disable_zero_pin",
+      guc: "vxpg_cow.fault_disable_zero_pin=on",
+      oracle: "EXPLAIN Custom Plan Provider + /dev/virtax-control HOLDS BufferDescriptors GPAs",
+      expectedFailure: "CustomScan reverts to SeqScan and PinBuffer() dirties >=200 BufferDesc GPAs vs <=32 healthy",
+      observed: {
+        brokenCustomPlanProvider: nc6.customPlanProvider ?? null,
+        brokenMRowsDirtyGpaPages: nc6.mRowsDirtyGpaPages ?? null,
+        brokenBufferDescDirtyGpaPages: nc6.bufferDescDirtyGpaPages ?? null,
+        brokenBufferDescDirtyMiB: nc6.bufferDescDirtyMiB ?? null,
+        healthyMaxBufferDescDirtyGpaPages: healthyBufDescMax,
+      },
+      caught: nc6Caught,
+    });
+    console.log(
+      `  [NC6 disable_zero_pin] caught=${nc6Caught} (provider=${nc6.customPlanProvider ?? "none"}, m_rows=${nc6.mRowsDirtyGpaPages ?? "-"}pg, bufDesc=${nc6.bufferDescDirtyGpaPages ?? "-"}pg vs healthyMax=${healthyBufDescMax}pg)`,
     );
 
     // NC2, NC3, NC4, NC5 on fresh live VM from ptEmpty
@@ -5921,19 +6015,44 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     unfSummary.privateDirtyDeltaMiB && cowSummary.privateDirtyDeltaMiB && unfSummary.privateDirtyDeltaMiB.median > 0
       ? round((1 - cowSummary.privateDirtyDeltaMiB.median / unfSummary.privateDirtyDeltaMiB.median) * 100, 1)
       : undefined;
+  const privateDirtySavingsVsVacuumPctMedian =
+    vacSummary.privateDirtyDeltaMiB && cowSummary.privateDirtyDeltaMiB && vacSummary.privateDirtyDeltaMiB.median > 0
+      ? round((1 - cowSummary.privateDirtyDeltaMiB.median / vacSummary.privateDirtyDeltaMiB.median) * 100, 1)
+      : undefined;
   const bufferBlocksDirtyReductionPctMedian =
     unfSummary.bufferBlocksDirtyGpaPages &&
     cowSummary.bufferBlocksDirtyGpaPages &&
     unfSummary.bufferBlocksDirtyGpaPages.median > 0
       ? round((1 - cowSummary.bufferBlocksDirtyGpaPages.median / unfSummary.bufferBlocksDirtyGpaPages.median) * 100, 1)
       : undefined;
+  const bufferDescDirtyReductionVsVacuumPctMedian =
+    vacSummary.bufferDescDirtyGpaPages &&
+    cowSummary.bufferDescDirtyGpaPages &&
+    vacSummary.bufferDescDirtyGpaPages.median > 0
+      ? round((1 - cowSummary.bufferDescDirtyGpaPages.median / vacSummary.bufferDescDirtyGpaPages.median) * 100, 1)
+      : undefined;
 
+  const expectedDigest = `${rows}|${rows * 512}`;
+  const allDigestsMatch = trials.every(
+    (t) =>
+      t.unfrozen.queryResultDigest === expectedDigest &&
+      t.vacuumFreeze.queryResultDigest === expectedDigest &&
+      t.vxpgCow.queryResultDigest === expectedDigest,
+  );
+  const allZeroPinUsed = trials.every(
+    (t) =>
+      t.vxpgCow.customPlanProvider === "VxpgZeroPinScan" &&
+      (t.vxpgCow.zeroPinBlocks ?? 0) > 0 &&
+      (t.vxpgCow.zeroPinFallbackBlocks ?? 0) === 0,
+  );
   const allNegativeControlsCaught = skipNegativeControls
     ? true
-    : negativeControls.length === 5 && negativeControls.every((c) => c.caught);
+    : negativeControls.length === 6 && negativeControls.every((c) => c.caught);
   const allPassed =
     dataChecksumsOn &&
     trials.length === trialsRequested &&
+    allDigestsMatch &&
+    allZeroPinUsed &&
     unfSummary.sharedDirtiedBlocks.median >= 5000 &&
     cowSummary.sharedDirtiedBlocks.max === 0 &&
     cowSummary.buffercacheDirtyAfterRead.max === 0 &&
@@ -5945,7 +6064,10 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     (rows > 200_000 || cowSummary.scrubElapsedMs.median < vacSummary.scrubElapsedMs.median) &&
     cowSummary.forkSelectMs.median < unfSummary.forkSelectMs.median &&
     (!gpaHoldsAvailable ||
-      ((unfSummary.mRowsDirtyGpaPages?.median ?? 0) >= 10_000 && (cowSummary.mRowsDirtyGpaPages?.max ?? 1) === 0)) &&
+      ((unfSummary.mRowsDirtyGpaPages?.median ?? 0) >= 10_000 &&
+        (cowSummary.mRowsDirtyGpaPages?.max ?? 1) === 0 &&
+        (vacSummary.bufferDescDirtyGpaPages?.median ?? 0) >= 200 &&
+        (cowSummary.bufferDescDirtyGpaPages?.max ?? 999) < (vacSummary.bufferDescDirtyGpaPages?.median ?? 0) * 0.25)) &&
     allNegativeControlsCaught;
 
   console.log("");
@@ -5987,7 +6109,9 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
       scrubSpeedupVsVacuumMedian,
       forkSelectSpeedupVsUnfrozenMedian,
       ...(privateDirtyReductionPctMedian !== undefined ? { privateDirtyReductionPctMedian } : {}),
+      ...(privateDirtySavingsVsVacuumPctMedian !== undefined ? { privateDirtySavingsVsVacuumPctMedian } : {}),
       ...(bufferBlocksDirtyReductionPctMedian !== undefined ? { bufferBlocksDirtyReductionPctMedian } : {}),
+      ...(bufferDescDirtyReductionVsVacuumPctMedian !== undefined ? { bufferDescDirtyReductionVsVacuumPctMedian } : {}),
       theoreticalBufferDescFloorPct: 0.78125,
     },
     negativeControls,
@@ -6731,6 +6855,7 @@ export interface IncrementalRebranchProofResult {
       forkSelectMs: StatSummary;
       sharedDirtiedBlocks: StatSummary;
       mRowsDirtyGpaPages?: StatSummary;
+      bufferDescDirtyGpaPages?: StatSummary;
       privateDirtyDeltaMiB?: StatSummary;
     };
     vacuumFreeze: {
@@ -6739,6 +6864,7 @@ export interface IncrementalRebranchProofResult {
       forkSelectMs: StatSummary;
       sharedDirtiedBlocks: StatSummary;
       mRowsDirtyGpaPages?: StatSummary;
+      bufferDescDirtyGpaPages?: StatSummary;
       privateDirtyDeltaMiB?: StatSummary;
     };
     vxpgCow: {
@@ -6748,6 +6874,7 @@ export interface IncrementalRebranchProofResult {
       forkSelectMs: StatSummary;
       sharedDirtiedBlocks: StatSummary;
       mRowsDirtyGpaPages?: StatSummary;
+      bufferDescDirtyGpaPages?: StatSummary;
       privateDirtyDeltaMiB?: StatSummary;
       totalHeapSharedBlksReadDuringScrub: number;
       totalAmcheckHeapCorruptions: number;
@@ -7030,11 +7157,15 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     const fkVm = await spawnFromPoint(pt!, `fk-${tag}`);
     try {
       const before = await sampleLargestRunningVmm(workerMemCmd);
+      const incExpSql =
+        arm === "vxpgCow"
+          ? `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;`
+          : `SET vxpg_cow.zero_pin_scan = off; EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;`;
       const rawExp = await execPsqlInVm(
         client,
         fkVm.id,
         DEFAULT_PG_PASSWORD,
-        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;`,
+        incExpSql,
         "postgres",
         180,
       );
@@ -7156,7 +7287,7 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
       const vxpgCow = await runArm(i, "vxpgCow");
       trials.push({ trial: i, unfrozen, vacuumFreeze, vxpgCow });
       console.log(
-        `  [incremental t${i}/${trialsRequested}] unfrozen: dirtied=${unfrozen.sharedDirtiedBlocks} mRowsHOLDS=${unfrozen.mRowsDirtyGpaPages ?? "-"}pg | VACUUM: scrub=${vacuumFreeze.scrubElapsedMs}ms | vxpg_cow: scrub=${vxpgCow.scrubElapsedMs}ms skippedAllVis=${vxpgCow.alreadyAllVisiblePages ?? "-"} dirtied=${vxpgCow.sharedDirtiedBlocks} mRowsHOLDS=${vxpgCow.mRowsDirtyGpaPages ?? "-"}pg`,
+        `  [incremental t${i}/${trialsRequested}] unfrozen: dirtied=${unfrozen.sharedDirtiedBlocks} mRows=${unfrozen.mRowsDirtyGpaPages ?? "-"}pg bufDesc=${unfrozen.bufferDescDirtyGpaPages ?? "-"}pg | VACUUM: scrub=${vacuumFreeze.scrubElapsedMs}ms bufDesc=${vacuumFreeze.bufferDescDirtyGpaPages ?? "-"}pg privDirty=${vacuumFreeze.privateDirtyDeltaMiB ?? "-"}MiB | vxpg_cow+ZP: scrub=${vxpgCow.scrubElapsedMs}ms skippedAllVis=${vxpgCow.alreadyAllVisiblePages ?? "-"} mRows=${vxpgCow.mRowsDirtyGpaPages ?? "-"}pg bufDesc=${vxpgCow.bufferDescDirtyGpaPages ?? "-"}pg privDirty=${vxpgCow.privateDirtyDeltaMiB ?? "-"}MiB`,
       );
     }
   } finally {
@@ -7178,6 +7309,9 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     ...(collect(unfArr, (x) => x.mRowsDirtyGpaPages).length > 0
       ? { mRowsDirtyGpaPages: summarizeNumbers(collect(unfArr, (x) => x.mRowsDirtyGpaPages), 0) }
       : {}),
+    ...(collect(unfArr, (x) => x.bufferDescDirtyGpaPages).length > 0
+      ? { bufferDescDirtyGpaPages: summarizeNumbers(collect(unfArr, (x) => x.bufferDescDirtyGpaPages), 0) }
+      : {}),
     ...(collect(unfArr, (x) => x.privateDirtyDeltaMiB).length > 0
       ? { privateDirtyDeltaMiB: summarizeNumbers(collect(unfArr, (x) => x.privateDirtyDeltaMiB)) }
       : {}),
@@ -7190,6 +7324,9 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     sharedDirtiedBlocks: summarizeNumbers(collect(vacArr, (x) => x.sharedDirtiedBlocks), 0),
     ...(collect(vacArr, (x) => x.mRowsDirtyGpaPages).length > 0
       ? { mRowsDirtyGpaPages: summarizeNumbers(collect(vacArr, (x) => x.mRowsDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(vacArr, (x) => x.bufferDescDirtyGpaPages).length > 0
+      ? { bufferDescDirtyGpaPages: summarizeNumbers(collect(vacArr, (x) => x.bufferDescDirtyGpaPages), 0) }
       : {}),
     ...(collect(vacArr, (x) => x.privateDirtyDeltaMiB).length > 0
       ? { privateDirtyDeltaMiB: summarizeNumbers(collect(vacArr, (x) => x.privateDirtyDeltaMiB)) }
@@ -7208,6 +7345,9 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     sharedDirtiedBlocks: summarizeNumbers(collect(cowArr, (x) => x.sharedDirtiedBlocks), 0),
     ...(collect(cowArr, (x) => x.mRowsDirtyGpaPages).length > 0
       ? { mRowsDirtyGpaPages: summarizeNumbers(collect(cowArr, (x) => x.mRowsDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(cowArr, (x) => x.bufferDescDirtyGpaPages).length > 0
+      ? { bufferDescDirtyGpaPages: summarizeNumbers(collect(cowArr, (x) => x.bufferDescDirtyGpaPages), 0) }
       : {}),
     ...(collect(cowArr, (x) => x.privateDirtyDeltaMiB).length > 0
       ? { privateDirtyDeltaMiB: summarizeNumbers(collect(cowArr, (x) => x.privateDirtyDeltaMiB)) }

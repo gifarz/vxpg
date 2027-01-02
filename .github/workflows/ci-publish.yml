@@ -128,14 +128,35 @@ jobs:
             console.log("MULTI_DB_APPDB_SCRUB_OK", s);
           ' "$APP_SCRUB"
 
-          # Subsequent read-only SELECT on app_items must dirty 0 shared blocks
+          # Subsequent read-only SELECT on app_items must dirty 0 shared blocks; after CHECKPOINT
+          # (which clears BM_DIRTY), VxpgZeroPinScan must execute 100% Zero-Pin blocks with
+          # exact result parity vs standard SeqScan!
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c "CHECKPOINT;"
           EXP=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
             "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM app_items;")
+          ZP_RES=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SELECT count(*)::text || '|' || sum(length(payload))::text FROM app_items;")
+          STD_RES=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -X -q -tA \
+            -c "SET vxpg_cow.zero_pin_scan = off;" \
+            -c "SELECT count(*)::text || '|' || sum(length(payload))::text FROM app_items;" | tail -n 1)
+          echo "Zero-Pin vs Standard SeqScan result parity: zp=$ZP_RES std=$STD_RES"
+          test "$ZP_RES" = "$STD_RES"
+          test "$ZP_RES" = "15000|7680000"
           node -e '
             const j = JSON.parse(process.argv[1])[0].Plan;
             const dirtied = j["Shared Dirtied Blocks"] ?? 0;
             if (dirtied !== 0) throw new Error("expected 0 Shared Dirtied Blocks on appdb after scrub, got " + dirtied);
-            console.log("POST_SCRUB_SCAN_OK", { dirtied, hits: j["Shared Hit Blocks"] });
+            const findZp = (n) => {
+              if (!n) return undefined;
+              if (n["Custom Plan Provider"] === "VxpgZeroPinScan") return n;
+              for (const p of (n.Plans || [])) { const r = findZp(p); if (r) return r; }
+              return undefined;
+            };
+            const zp = findZp(j);
+            if (!zp) throw new Error("expected VxpgZeroPinScan custom plan node, got: " + JSON.stringify(j));
+            if ((zp["Zero-Pin Blocks"] ?? 0) < 1000) throw new Error("expected >=1000 Zero-Pin Blocks, got: " + JSON.stringify(zp));
+            if ((zp["Fallback Blocks"] ?? 0) !== 0) throw new Error("expected 0 Fallback Blocks on clean scrubbed table, got: " + JSON.stringify(zp));
+            console.log("POST_SCRUB_ZERO_PIN_SCAN_OK", { dirtied, hits: j["Shared Hit Blocks"], zeroPinBlocks: zp["Zero-Pin Blocks"], fallbackBlocks: zp["Fallback Blocks"] });
           ' "$EXP"
 
           # Verify Visibility Map settling + in-place pg_class.relallvisible/reltuples update enables natural
@@ -326,7 +347,80 @@ jobs:
           echo "NC4 PRNG oracle: broken=($R_BROKEN_1 == $R_BROKEN_2) healthy=($R_OK_1 != $R_OK_2)"
           test "$R_BROKEN_1" = "$R_BROKEN_2"
           test "$R_OK_1" != "$R_OK_2"
-          echo "ALL_5_NEGATIVE_CONTROLS_CAUGHT_OK"
+          # NC6: fault_disable_zero_pin -> EXPLAIN must revert from VxpgZeroPinScan to standard Seq Scan!
+          NC6_BROKEN=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -X -q -tA \
+            -c "SET vxpg_cow.fault_disable_zero_pin = on;" \
+            -c "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM app_items;" | grep -v '^SET$')
+          NC6_HEALTHY=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -X -q -tA \
+            -c "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM app_items;")
+          node -e '
+            const findZp = (n) => {
+              if (!n) return undefined;
+              if (n["Custom Plan Provider"] === "VxpgZeroPinScan") return n;
+              for (const p of (n.Plans || [])) { const r = findZp(p); if (r) return r; }
+              return undefined;
+            };
+            const bPlan = JSON.parse(process.argv[1])[0].Plan;
+            const hPlan = JSON.parse(process.argv[2])[0].Plan;
+            if (findZp(bPlan)) throw new Error("NC6 failed: VxpgZeroPinScan still ran with fault_disable_zero_pin=on");
+            const hZp = findZp(hPlan);
+            if (!hZp || (hZp["Zero-Pin Blocks"] ?? 0) < 500) throw new Error("NC6 healthy control failed: " + JSON.stringify(hPlan));
+            console.log("NC6_ZERO_PIN_DISABLE_CAUGHT_OK", { brokenNode: bPlan["Node Type"], healthyZeroPinBlocks: hZp["Zero-Pin Blocks"] });
+          ' "$NC6_BROKEN" "$NC6_HEALTHY"
+          echo "ALL_6_NEGATIVE_CONTROLS_CAUGHT_OK"
+
+          # Adversarial Concurrent Writer + Eviction Torture Test against VxpgZeroPinScan:
+          # ci_rows is 44 MiB > 32 MB shared_buffers; hammer concurrent UPDATE/INSERT/DELETE +
+          # VACUUM + CHECKPOINT + vxpg_scrub_shared_buffers() while readers scan via VxpgZeroPinScan
+          # and verify 0 torn reads, 0 crashes, exact non-negative invariants, and pg_amcheck = 0!
+          echo "=== Running adversarial concurrent writer + buffer eviction torture against VxpgZeroPinScan ==="
+          docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -v ON_ERROR_STOP=1 -c "
+            CREATE TABLE zp_torture (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, pad TEXT NOT NULL);
+            INSERT INTO zp_torture SELECT g, g % 100, 100, repeat(md5(g::text), 12) FROM generate_series(1, 25000) g;
+            SELECT vxpg_scrub_shared_buffers();
+            CHECKPOINT;
+          "
+          rm -f /tmp/stop_zp_torture /tmp/zp_torture_err.log
+          (
+            for w in $(seq 1 40); do
+              if [ -f /tmp/stop_zp_torture ]; then break; fi
+              # Atomic zero-sum transfers across pairs so SUM(val) MUST ALWAYS equal 2,500,000!
+              docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -v ON_ERROR_STOP=1 -c "
+                BEGIN;
+                UPDATE zp_torture SET val = val + 7, pad = repeat(md5((id + $w)::text), 12) WHERE id BETWEEN ((($w * 50) % 24000) + 1) AND ((($w * 50) % 24000) + 50);
+                UPDATE zp_torture SET val = val - 7, pad = repeat(md5((id + $w + 1)::text), 12) WHERE id BETWEEN ((($w * 50 + 50) % 24000) + 1) AND ((($w * 50 + 50) % 24000) + 50);
+                COMMIT;
+              " >/dev/null 2>> /tmp/zp_torture_err.log || true
+              if [ $((w % 8)) -eq 0 ]; then
+                docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -c "SELECT vxpg_scrub_shared_buffers(); CHECKPOINT;" >/dev/null 2>&1 || true
+              fi
+              # Eviction pressure on 32 MB shared_buffers using 44 MiB ci_rows!
+              if [ $((w % 5)) -eq 0 ]; then
+                docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -c "SELECT count(*) FROM ci_rows;" >/dev/null 2>&1 || true
+              fi
+            done
+          ) &
+          TORTURE_WRITER_PID=$!
+
+          TORTURE_READS=0
+          for r in $(seq 1 30); do
+            OUT=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc \
+              "SELECT count(*)::text || '|' || sum(val)::text || '|' || sum(length(pad))::text FROM zp_torture;")
+            if [ "$OUT" != "25000|2500000|9600000" ]; then
+              echo "TORN OR INCONSISTENT READ DETECTED on iter $r: got '$OUT' expected '25000|2500000|9600000'" >&2
+              touch /tmp/stop_zp_torture
+              wait "$TORTURE_WRITER_PID" || true
+              exit 1
+            fi
+            TORTURE_READS=$((TORTURE_READS + 1))
+          done
+          touch /tmp/stop_zp_torture
+          wait "$TORTURE_WRITER_PID" || true
+          ZP_STATS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT vxpg_cow_stats()::text;")
+          ZP_CORRUPT=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -tAc "SELECT count(*)::text FROM verify_heapam('zp_torture', true, false);")
+          echo "Adversarial Zero-Pin torture: ${TORTURE_READS}/30 exact zero-sum reads (25000|2500000|9600000), amcheck=${ZP_CORRUPT}, stats=${ZP_STATS}"
+          test "$ZP_CORRUPT" = "0"
+          echo "ADVERSARIAL_ZERO_PIN_CONCURRENT_TORTURE_PASSED"
 
           # External Oracle: Official Upstream PostgreSQL 17 pg_regress core MVCC/heap/vacuum/xact suite
           # + 8-client pgbench OLTP with vxpg_cow.so preloaded AND concurrent vxpg_scrub_shared_buffers()!
