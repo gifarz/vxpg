@@ -6108,7 +6108,7 @@ export async function runPartialResidentProof(params: {
   const hotRows = Math.min(totalRows - 100_000, Math.max(50_000, params.hotRows ?? 260_000));
   const coldRows = totalRows - hotRows;
   const guestCpus = Math.max(1, params.cpus ?? 2);
-  const guestMemoryMiB = Math.max(768, params.memoryMiB ?? 1024);
+  const guestMemoryMiB = Math.max(1024, params.memoryMiB ?? 2048);
   const sharedBuffers = params.sharedBuffers ?? "256MB";
   const dataDiskGiB = Math.max(4, params.dataDiskGiB ?? 6);
   const pgCowImage = params.pgCowImage ?? VXPG_PG17_COW_IMAGE;
@@ -6219,11 +6219,55 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     hotStartBlock = Number(
       (await execPsqlInVm(client, seedVm.id, DEFAULT_PG_PASSWORD, `SELECT (pg_relation_size('m_rows') / 8192)::text;`)).trim() || 0,
     );
+    await execPsqlInVm(client, seedVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`);
+    await client.machine.exec(seedVm.id, ["sync"], { timeout: 30 }).catch(() => undefined);
+    await client.machine.stop(seedVm.id, { wait: true }).catch(() => undefined);
+  } finally {
+    // Detach seedVm WITHOUT { disks: "all" } so seedDataDisk stays intact for cleanVm.
+    await client.machine.stop(seedVm.id as MachineId, { force: true, wait: true }).catch(() => undefined);
+    await client.machine.remove(seedVm.id as MachineId).catch(() => undefined);
+    await client.disk.remove(seedDisk.id).catch(() => undefined);
+  }
+
+  // Re-boot once against the cold 1.03 GiB pgdata disk so ptSeeded starts with a clean
+  // 256MB shared_buffers (no leftover seed-load cold pages in RAM) while all 1.84M cold
+  // rows remain unfrozen on disk — mirroring a real production DB whose cold archive lives
+  // on disk and whose active working set lives in shared_buffers.
+  const cleanName = `pr-clean-${stamp}`;
+  const cleanBootDisk = await withTransientRetry(() => client.disk.copy(extImgOci.disk, { name: `${cleanName}-d` }, { wait: true }));
+  const cleanVm = extractArrived(
+    await client.machine.create(
+      {
+        name: cleanName,
+        from: await client.image.oci(cleanBootDisk.id),
+        ...(profiledWorker ? { on: profiledWorker } : {}),
+        cpus: guestCpus,
+        memory: MiB(guestMemoryMiB),
+        devices: [
+          client.machine.device.net({ name: "eth0", network: net.id, egress: false }),
+          client.machine.device.block({ name: "pgdata", disk: seedDataDisk.id }),
+        ],
+        env: {
+          POSTGRES_PASSWORD: DEFAULT_PG_PASSWORD,
+          PGDATA: "/var/lib/postgresql/data/pgdata",
+        },
+        command: pgdataBootstrapCmd,
+        args: [],
+        services: guestEnabled
+          ? [{ service: GUEST_SERVICE_NAME, config: { password: DEFAULT_PG_PASSWORD, hostServiceUrl: HOST_SERVICE_URL, branchName: cleanName } }]
+          : [],
+      },
+      { wait: true },
+    ),
+  ) as OciMachine;
+  try {
+    await waitForPostgresReady(client, cleanVm.id, DEFAULT_PG_PASSWORD, guestEnabled, 120_000);
     ptSeeded = (await withTransientRetry(() =>
-      client.machine.capture(seedVm.id, { name: `pr-pt-seed-${stamp}` }, { wait: true }),
+      client.machine.capture(cleanVm.id, { name: `pr-pt-seed-${stamp}` }, { wait: true }),
     )) as OciPoint;
   } finally {
-    await removeMachineQuiet(client, seedVm.id);
+    await removeMachineQuiet(client, cleanVm.id);
+    await client.disk.remove(seedDataDisk.id).catch(() => undefined);
   }
 
   const spawnFromPoint = async (pt: OciPoint, tag: string): Promise<OciMachine> => {
@@ -6729,7 +6773,7 @@ export async function runIncrementalRebranchProof(params: {
   const insertCount = deltaRows - updateCount;
   const deltaPct = round((deltaRows / baseRows) * 100, 2);
   const guestCpus = Math.max(1, params.cpus ?? 2);
-  const guestMemoryMiB = Math.max(1280, params.memoryMiB ?? 1536);
+  const guestMemoryMiB = Math.max(1536, params.memoryMiB ?? 2560);
   const sharedBuffers = params.sharedBuffers ?? "1024MB";
   const dataDiskGiB = Math.max(4, params.dataDiskGiB ?? 6);
   const pgCowImage = params.pgCowImage ?? VXPG_PG17_COW_IMAGE;

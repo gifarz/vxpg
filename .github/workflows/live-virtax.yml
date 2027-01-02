@@ -325,7 +325,7 @@ jobs:
             --total-rows 2100000 \
             --hot-rows 260000 \
             --cpus 2 \
-            --memory 1024 \
+            --memory 2048 \
             --shared-buffers 256MB \
             --data-disk-gib 6 \
             --pg-cow-image "ghcr.io/${REPO_LC}/pg17:${IMAGE_TAG}" \
@@ -352,7 +352,7 @@ jobs:
             --base-rows 1000000 \
             --delta-rows 10000 \
             --cpus 2 \
-            --memory 1536 \
+            --memory 2560 \
             --shared-buffers 1024MB \
             --data-disk-gib 4 \
             --pg-cow-image "ghcr.io/${REPO_LC}/pg17:${IMAGE_TAG}" \
