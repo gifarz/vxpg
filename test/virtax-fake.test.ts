@@ -422,4 +422,106 @@ describe("virtax fake control plane integration", () => {
       await fake.close();
     }
   });
+
+  it("defaults captureBranchPoint and forkBranch to auto vxpg_cow scrub and allows --no-freeze / scrubMode=none opt-out", async () => {
+    const { decodeField1String, encodeField1String } = await import("../src/guest-rpc.js");
+    const { captureBranchPoint } = await import("../src/virtax.js");
+    tempDir = mkdtempSync(join(tmpdir(), "vxpg-scrub-default-"));
+    const store = new StateStore(join(tempDir, "state.db"));
+    const now = new Date().toISOString();
+    store.upsertBranch({
+      name: "main",
+      machineId: "mch_main",
+      networkId: "net_1",
+      parentBranch: null,
+      sourcePointId: "pnt_0",
+      cpus: 1,
+      memoryMiB: 512,
+      autoHibernateSec: 0,
+      createdAt: now,
+      lastPhase: "running",
+      lastActivityAt: now,
+      password: "vxpg",
+      guestServiceEnabled: true,
+    });
+
+    const seenPreparePayloads: Array<Record<string, unknown>> = [];
+    let pointSeq = 0;
+    const mockClient = {
+      machine: {
+        service() {
+          return {
+            async unary(method: string, payload: Uint8Array) {
+              if (method === "/vxpg.Guest/PrepareCapture") {
+                const raw = decodeField1String(payload);
+                seenPreparePayloads.push(raw ? (JSON.parse(raw) as Record<string, unknown>) : {});
+                return encodeField1String(
+                  JSON.stringify({ ok: true, machineId: "mch_main", lsn: "0/3000000", durationMs: 12, scrubMode: "extension" }),
+                );
+              }
+              return encodeField1String(JSON.stringify({ ok: true, lsn: "0/3000000" }));
+            },
+          };
+        },
+        async capture() {
+          pointSeq++;
+          return { id: `pnt_${pointSeq}`, disks: { boot: `dsk_${pointSeq}` } };
+        },
+      },
+    } as unknown as Client;
+
+    // Default call with no options -> freeze=true, scrubMode="auto"
+    await captureBranchPoint(mockClient, store, "main");
+    // Explicit freeze: false -> freeze=false, scrubMode="none"
+    await captureBranchPoint(mockClient, store, "main", "raw", { freeze: false });
+    // Explicit scrubMode: "none" -> freeze=false, scrubMode="none"
+    await captureBranchPoint(mockClient, store, "main", "raw2", { freeze: true, scrubMode: "none" });
+
+    expect(seenPreparePayloads[0]).toMatchObject({ freeze: true, scrubMode: "auto" });
+    expect(seenPreparePayloads[1]).toMatchObject({ freeze: false, scrubMode: "none" });
+    expect(seenPreparePayloads[2]).toMatchObject({ freeze: false, scrubMode: "none" });
+  });
+
+  it("runDoctor reports explicit Tier 1 (stock virtax) and Tier 2 (optional eBPF sidecar) status", async () => {
+    const { createServer } = await import("node:http");
+    tempDir = mkdtempSync(join(tmpdir(), "vxpg-doc-tier-"));
+    const store = new StateStore(join(tempDir, "state.db"));
+    const fake = await control();
+    const client = await connect({ endpoint: "fake.local", apiKey: "test-key" });
+    const prevProbeUrl = process.env.VXPG_TAP_PROBE_URL;
+    try {
+      // Point probe URL to an unused port -> Tier 2 must report optional (not installed) and check must stay ok
+      process.env.VXPG_TAP_PROBE_URL = "http://127.0.0.1:1";
+      const docOff = await runDoctor(client, store);
+      expect(docOff.tier2EbpfSidecar).toBe("optional (not installed)");
+      expect(docOff.checks.find((c) => c.name === "ebpf-sidecar")?.ok).toBe(true);
+
+      // Spin up a minimal HTTP /health stub -> Tier 2 reports attached
+      const srv = createServer((req, res) => {
+        if (req.url === "/health") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+      try {
+        const addr = srv.address();
+        const port = typeof addr === "object" && addr ? addr.port : 0;
+        process.env.VXPG_TAP_PROBE_URL = `http://127.0.0.1:${port}`;
+        const docOn = await runDoctor(client, store);
+        expect(docOn.tier2EbpfSidecar).toBe("attached");
+        expect(docOn.checks.find((c) => c.name === "ebpf-sidecar")?.ok).toBe(true);
+      } finally {
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+    } finally {
+      if (prevProbeUrl === undefined) delete process.env.VXPG_TAP_PROBE_URL;
+      else process.env.VXPG_TAP_PROBE_URL = prevProbeUrl;
+      await client.close();
+      await fake.close();
+    }
+  });
 });

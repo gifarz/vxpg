@@ -1,7 +1,7 @@
 {
   "name": "vxpg",
   "version": "0.1.0",
-  "description": "Branchable, scale-to-zero Postgres on Virtax with native guest hooks, host WhoIs telemetry, and wake-on-connect TCP proxying",
+  "description": "CoW-native managed PostgreSQL 17 on unmodified virtax with in-memory shared_buffers hint-bit scrubbing, auth-time CSPRNG reseed, TCX eBPF fencing & sleeping TCP keepalives, and NVMe-oF failover",
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -19,7 +19,7 @@
     "node": ">=22.5.0"
   },
   "dependencies": {
-    "virtax": "0.1.29"
+    "virtax": "0.1.30"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

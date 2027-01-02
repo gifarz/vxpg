@@ -114,6 +114,21 @@ func TestGRPCConfigureAndPrepareCaptureRegistration(t *testing.T) {
 	if parsed["machineId"] != "mch_unit_1" {
 		t.Fatalf("expected machineId=mch_unit_1, got %+v", parsed)
 	}
+
+	// Verify scrubMode="none" explicitly disables scrubbing even if freeze=true is passed.
+	noneResp, err := vxClient.PrepareCapture(context.Background(), &vxpgpb.JsonPayload{
+		Json: `{"freeze":true,"scrubMode":"none","timeoutSec":1}`,
+	})
+	if err != nil {
+		t.Fatalf("PrepareCapture(none) RPC transport error: %v", err)
+	}
+	var parsedNone map[string]any
+	if err := json.Unmarshal([]byte(noneResp.GetJson()), &parsedNone); err != nil {
+		t.Fatalf("invalid PrepareCapture(none) JSON: %s (%v)", noneResp.GetJson(), err)
+	}
+	if parsedNone["scrubMode"] != "none" || parsedNone["freeze"] != false {
+		t.Fatalf("expected scrubMode=none and freeze=false, got %+v", parsedNone)
+	}
 }
 
 func TestBuildPGConfigSpecialPassword(t *testing.T) {

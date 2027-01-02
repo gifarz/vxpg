@@ -15,6 +15,8 @@ export interface DoctorCheck {
 export interface DoctorReport {
   ok: boolean;
   timestamp: string;
+  tier1StockVirtax: "ready" | "degraded";
+  tier2EbpfSidecar: "attached" | "optional (not installed)";
   checks: DoctorCheck[];
 }
 
@@ -136,11 +138,40 @@ export async function runDoctor(client: Client, store: StateStore): Promise<Doct
     });
   }
 
+  // 7. Optional Tier 2 worker sidecar (vxpg-tap-probe: CO-RE TCX eBPF + /dev/virtax-control HOLDS oracle)
+  let tier2EbpfSidecar: "attached" | "optional (not installed)" = "optional (not installed)";
+  const probeUrl = (process.env.VXPG_TAP_PROBE_URL ?? "http://127.0.0.1:9464").replace(/\/$/, "");
+  try {
+    const res = await fetch(`${probeUrl}/health`, { signal: AbortSignal.timeout(800) });
+    if (res.ok) {
+      tier2EbpfSidecar = "attached";
+      checks.push({
+        name: "ebpf-sidecar",
+        ok: true,
+        detail: `Tier 2 optional worker sidecar attached at ${probeUrl} (TCX eBPF + /dev/virtax-control HOLDS oracle)`,
+      });
+    } else {
+      checks.push({
+        name: "ebpf-sidecar",
+        ok: true,
+        detail: `Tier 2 optional worker sidecar not installed (${probeUrl} HTTP ${res.status}); Tier 1 stock virtax core works unprivileged without it`,
+      });
+    }
+  } catch {
+    checks.push({
+      name: "ebpf-sidecar",
+      ok: true,
+      detail: "Tier 2 optional worker sidecar not installed; Tier 1 stock virtax core (vxpg_cow.so, guest/host services, proxy, merge, DR) works unprivileged without it",
+    });
+  }
+
   const critical = new Set(["virtax-api", "workers", "host-service", "guest-service"]);
   const ok = checks.filter((c) => critical.has(c.name)).every((c) => c.ok);
   return {
     ok,
     timestamp: new Date().toISOString(),
+    tier1StockVirtax: ok ? "ready" : "degraded",
+    tier2EbpfSidecar,
     checks,
   };
 }

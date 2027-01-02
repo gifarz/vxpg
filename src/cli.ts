@@ -63,15 +63,30 @@ function parseArgs(argv: string[]): { positional: string[]; flags: Record<string
   return { positional, flags };
 }
 
+function resolveScrubFlags(flags: Record<string, string | boolean>): {
+  freeze: boolean;
+  scrubMode: "auto" | "extension" | "vacuum" | "none";
+} {
+  const rawMode = typeof flags["scrub-mode"] === "string" ? flags["scrub-mode"].trim().toLowerCase() : "";
+  if (rawMode && rawMode !== "auto" && rawMode !== "extension" && rawMode !== "vacuum" && rawMode !== "none") {
+    throw new Error(`Invalid --scrub-mode "${rawMode}" (expected auto, extension, vacuum, or none)`);
+  }
+  if (Boolean(flags["no-freeze"]) || rawMode === "none") {
+    return { freeze: false, scrubMode: "none" };
+  }
+  const scrubMode = (rawMode || "auto") as "auto" | "extension" | "vacuum";
+  return { freeze: true, scrubMode };
+}
+
 function usage(): void {
-  console.log(`vxpg — Branchable, Scale-to-Zero Postgres on Virtax
+  console.log(`vxpg — Branchable, Scale-to-Zero Postgres on stock virtax
 
 Usage:
   vxpg init [--memory 512] [--cpus 1] [--logical] [--force]
   vxpg create <name> [--idle 120] [--shared-network] [--allow-egress] [--rotate-password]
-  vxpg branch <parent> <child> [--idle 120] [--freeze] [--track-delta] [--shared-network] [--allow-egress] [--rotate-password]
+  vxpg branch <parent> <child> [--idle 120] [--scrub-mode auto|extension|vacuum|none] [--no-freeze] [--track-delta] [--shared-network] [--allow-egress] [--rotate-password]
   vxpg merge <source> --into <target> [--db postgres] [--verify "<SQL>"] [--dry-run] [--json]
-  vxpg capture <name> [--note "before migration"] [--freeze]
+  vxpg capture <name> [--note "before migration"] [--scrub-mode auto|extension|vacuum|none] [--no-freeze]
   vxpg list
   vxpg tree
   vxpg status <name>
@@ -87,8 +102,8 @@ Usage:
   vxpg failover <branch> [--to <worker>] [--from-point <pointId>] [--auto-rearm]
   vxpg shadow <source> <candidate> [--port 5432] [--ui-port 7543] [--duration 60] [--max-queue 256] [--json]
   vxpg bisect <branch> --check "<SQL>" [--good <pointId>] [--bad <pointId>] [--expect t] [--max-ms <N>] [--verify-endpoints] [--json]
-  vxpg test-migration <parent> <sql-file-or-sql> [--verify "<SQL>"] [--db postgres] [--freeze] [--keep] [--json]
-  vxpg migrate <branch> --file <sql-file-or-sql> [--shadow-seconds 15] [--max-p95-ratio 1.25] [--max-lock-wait-ms 500] [--promote] [--ui-port 7543] [--json]
+  vxpg test-migration <parent> <sql-file-or-sql> [--verify "<SQL>"] [--db postgres] [--scrub-mode auto|extension|vacuum|none] [--no-freeze] [--keep] [--json]
+  vxpg migrate <branch> --file <sql-file-or-sql> [--scrub-mode auto|extension|vacuum|none] [--no-freeze] [--shadow-seconds 15] [--max-p95-ratio 1.25] [--max-lock-wait-ms 500] [--promote] [--ui-port 7543] [--json]
   vxpg deploy [--image ghcr.io/gifarz/vxpg/controlplane:latest] [--hostname <dns>] [--public-port-range ports] [--wakes] [--json]
   vxpg hibernate <name>
   vxpg wake <name>
@@ -107,6 +122,8 @@ Usage:
   vxpg prove-copy-rescue [--rows 40000] [--out docs/proof-copy-rescue.json]
   vxpg prove-archive-dr [--probe-url http://127.0.0.1:9464] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--out docs/proof-archive-dr.json]
   vxpg prove-headline [--trials 10] [--rows 80000] [--cpus 1] [--memory 384] [--shared-buffers 128MB] [--data-disk-gib 0] [--skip-negative-controls] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--worker-mem-cmd "..."] [--out docs/proof-headline.json]
+  vxpg prove-partial-resident [--trials 3] [--total-rows 2100000] [--hot-rows 260000] [--cpus 2] [--memory 1024] [--shared-buffers 256MB] [--data-disk-gib 4] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--worker-mem-cmd "..."] [--out docs/proof-partial-resident.json]
+  vxpg prove-incremental [--trials 5] [--base-rows 1000000] [--delta-rows 10000] [--cpus 2] [--memory 1536] [--shared-buffers 1024MB] [--data-disk-gib 4] [--pg-cow-image ghcr.io/gifarz/vxpg/pg17:latest] [--worker-mem-cmd "..."] [--out docs/proof-incremental.json]
   vxpg demo [--keep] [--local]
 `);
 }
@@ -156,16 +173,18 @@ async function main(): Promise<void> {
         const child = positional[2];
         if (!parent || !child) throw new Error("Usage: vxpg branch <parent> <child>");
         const autoHibernateSec = flags.idle !== undefined ? Number(flags.idle) : undefined;
+        const { freeze, scrubMode } = resolveScrubFlags(flags);
         const { branch, point } = await forkBranch(client, store, parent, child, {
           autoHibernateSec,
-          freeze: Boolean(flags.freeze),
+          freeze,
+          scrubMode,
           trackDelta: Boolean(flags["track-delta"]),
           isolateNetwork: !Boolean(flags["shared-network"]),
           allowEgress: Boolean(flags["allow-egress"]),
           rotatePassword: Boolean(flags["rotate-password"]),
         });
         console.log(
-          `Forked "${branch.name}" (${branch.machineId}, net=${branch.networkId}, egress=${branch.egressAllowed ? "on" : "off"}${branch.deltaSlotName ? `, slot=${branch.deltaSlotName}` : ""}) from "${parent}" via ${point.id} | capture ${point.captureMs} ms, fork ${branch.forkMs} ms | LSN ${branch.lastLsn ?? "-"}`,
+          `Forked "${branch.name}" (${branch.machineId}, net=${branch.networkId}, egress=${branch.egressAllowed ? "on" : "off"}, scrub=${scrubMode}${branch.deltaSlotName ? `, slot=${branch.deltaSlotName}` : ""}) from "${parent}" via ${point.id} | capture ${point.captureMs} ms, fork ${branch.forkMs} ms | LSN ${branch.lastLsn ?? "-"}`,
         );
         break;
       }
@@ -193,13 +212,20 @@ async function main(): Promise<void> {
 
       case "capture": {
         const name = positional[1];
-        if (!name) throw new Error("Usage: vxpg capture <name> [--freeze]");
+        if (!name) throw new Error("Usage: vxpg capture <name> [--scrub-mode auto|extension|vacuum|none] [--no-freeze]");
         const note = typeof flags.note === "string" ? flags.note : undefined;
-        const { record, frozenTables, freezeMs } = await captureBranchPoint(client, store, name, note, {
-          freeze: Boolean(flags.freeze),
+        const { freeze, scrubMode } = resolveScrubFlags(flags);
+        const { record, frozenTables, freezeMs, scrubMode: usedScrubMode } = await captureBranchPoint(client, store, name, note, {
+          freeze,
+          scrubMode,
         });
-        const freezeInfo = frozenTables ? ` (VACUUM FREEZE ${frozenTables.length} tables in ${freezeMs ?? 0} ms)` : "";
-        console.log(`Captured point ${record.id} for "${name}" in ${record.captureMs} ms${freezeInfo} | LSN ${record.lsn ?? "-"}`);
+        const scrubInfo =
+          usedScrubMode === "extension"
+            ? ` (vxpg_cow.so scrub in ${freezeMs ?? 0} ms)`
+            : frozenTables
+              ? ` (VACUUM FREEZE ${frozenTables.length} tables in ${freezeMs ?? 0} ms)`
+              : "";
+        console.log(`Captured point ${record.id} for "${name}" in ${record.captureMs} ms${scrubInfo} | LSN ${record.lsn ?? "-"}`);
         break;
       }
 
@@ -411,9 +437,12 @@ async function main(): Promise<void> {
         const sqlArg = positional[2];
         if (!parent || !sqlArg) throw new Error('Usage: vxpg test-migration <parent> <sql-file-or-sql> [--verify "<SQL>"] [--keep]');
         const sqlText = existsSync(sqlArg) ? readFileSync(sqlArg, "utf8") : sqlArg;
+        const { freeze, scrubMode } = resolveScrubFlags(flags);
         const res = await testMigrationOnBranch(client, store, parent, sqlText, {
           database: typeof flags.db === "string" ? flags.db : "postgres",
           verifySql: typeof flags.verify === "string" ? flags.verify : undefined,
+          freeze,
+          scrubMode,
           keep: Boolean(flags.keep),
         });
         if (flags.json) {
@@ -769,6 +798,102 @@ async function main(): Promise<void> {
         break;
       }
 
+      case "prove-partial-resident": {
+        const out = typeof flags.out === "string" ? flags.out : "docs/proof-partial-resident.json";
+        const compiled = new URL("../dist-bench/bench/prove-v7.js", import.meta.url).href;
+        const mod = (await import(compiled).catch(() => import(new URL("../bench/prove-v7.ts", import.meta.url).href))) as {
+          runPartialResidentProof: (args: {
+            client: typeof client;
+            trials?: number;
+            totalRows?: number;
+            hotRows?: number;
+            cpus?: number;
+            memoryMiB?: number;
+            sharedBuffers?: string;
+            dataDiskGiB?: number;
+            pgCowImage?: string;
+            workerMemCmd?: string;
+            command?: string;
+          }) => Promise<{ allPassed: boolean }>;
+        };
+        const ver = await client.cluster.version();
+        const provenance = await collectProvenance(client);
+        const res = await mod.runPartialResidentProof({
+          client,
+          trials: flags.trials ? Number(flags.trials) : 3,
+          totalRows: flags["total-rows"] ? Number(flags["total-rows"]) : 2_100_000,
+          hotRows: flags["hot-rows"] ? Number(flags["hot-rows"]) : 260_000,
+          cpus: flags.cpus ? Number(flags.cpus) : 2,
+          memoryMiB: flags.memory ? Number(flags.memory) : 1024,
+          sharedBuffers: typeof flags["shared-buffers"] === "string" ? flags["shared-buffers"] : "256MB",
+          dataDiskGiB: flags["data-disk-gib"] ? Number(flags["data-disk-gib"]) : 6,
+          pgCowImage: typeof flags["pg-cow-image"] === "string" ? flags["pg-cow-image"] : undefined,
+          workerMemCmd: typeof flags["worker-mem-cmd"] === "string" ? flags["worker-mem-cmd"] : undefined,
+          command: `node dist/cli.js ${process.argv.slice(2).join(" ")}`,
+        });
+        const payload = {
+          timestamp: new Date().toISOString(),
+          commit: provenance.commit,
+          serviceImagesTag: provenance.serviceImagesTag,
+          environment: provenance.environment,
+          clusterBuild: ver.build,
+          clusterRules: ver.rules,
+          partialResidentProof: res,
+        };
+        writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", "utf8");
+        console.log(`Saved partial-resident hot working-set proof JSON to ${out}`);
+        if (!res.allPassed) process.exitCode = 1;
+        break;
+      }
+
+      case "prove-incremental": {
+        const out = typeof flags.out === "string" ? flags.out : "docs/proof-incremental.json";
+        const compiled = new URL("../dist-bench/bench/prove-v7.js", import.meta.url).href;
+        const mod = (await import(compiled).catch(() => import(new URL("../bench/prove-v7.ts", import.meta.url).href))) as {
+          runIncrementalRebranchProof: (args: {
+            client: typeof client;
+            trials?: number;
+            baseRows?: number;
+            deltaRows?: number;
+            cpus?: number;
+            memoryMiB?: number;
+            sharedBuffers?: string;
+            dataDiskGiB?: number;
+            pgCowImage?: string;
+            workerMemCmd?: string;
+            command?: string;
+          }) => Promise<{ allPassed: boolean }>;
+        };
+        const ver = await client.cluster.version();
+        const provenance = await collectProvenance(client);
+        const res = await mod.runIncrementalRebranchProof({
+          client,
+          trials: flags.trials ? Number(flags.trials) : 5,
+          baseRows: flags["base-rows"] ? Number(flags["base-rows"]) : 1_000_000,
+          deltaRows: flags["delta-rows"] ? Number(flags["delta-rows"]) : 10_000,
+          cpus: flags.cpus ? Number(flags.cpus) : 2,
+          memoryMiB: flags.memory ? Number(flags.memory) : 1536,
+          sharedBuffers: typeof flags["shared-buffers"] === "string" ? flags["shared-buffers"] : "1024MB",
+          dataDiskGiB: flags["data-disk-gib"] ? Number(flags["data-disk-gib"]) : 6,
+          pgCowImage: typeof flags["pg-cow-image"] === "string" ? flags["pg-cow-image"] : undefined,
+          workerMemCmd: typeof flags["worker-mem-cmd"] === "string" ? flags["worker-mem-cmd"] : undefined,
+          command: `node dist/cli.js ${process.argv.slice(2).join(" ")}`,
+        });
+        const payload = {
+          timestamp: new Date().toISOString(),
+          commit: provenance.commit,
+          serviceImagesTag: provenance.serviceImagesTag,
+          environment: provenance.environment,
+          clusterBuild: ver.build,
+          clusterRules: ver.rules,
+          incrementalRebranchProof: res,
+        };
+        writeFileSync(out, JSON.stringify(payload, null, 2) + "\n", "utf8");
+        console.log(`Saved incremental re-branching proof JSON to ${out}`);
+        if (!res.allPassed) process.exitCode = 1;
+        break;
+      }
+
       case "archive": {
         const sub = positional[1];
         const name = positional[2];
@@ -879,6 +1004,8 @@ async function main(): Promise<void> {
         if (flags.json) {
           console.log(JSON.stringify(report, null, 2));
         } else {
+          console.log(`Tier 1 (unprivileged stock virtax core) : ${report.tier1StockVirtax}`);
+          console.log(`Tier 2 (optional worker eBPF sidecar)   : ${report.tier2EbpfSidecar}`);
           for (const c of report.checks) {
             console.log(`${c.ok ? "[OK]  " : "[FAIL]"} ${c.name.padEnd(15)} ${c.detail}`);
           }
@@ -960,10 +1087,12 @@ async function main(): Promise<void> {
           throw new Error("Usage: vxpg migrate <branch> --file <sql-file-or-sql> [--shadow-seconds 15] [--max-p95-ratio 1.25] [--max-lock-wait-ms 500] [--promote]");
         }
         const sqlText = existsSync(sqlArg) ? readFileSync(sqlArg, "utf8") : sqlArg;
+        const { freeze, scrubMode } = resolveScrubFlags(flags);
         const res = await runShadowGatedMigration(client, store, branchName, sqlText, {
           database: typeof flags.db === "string" ? flags.db : "postgres",
           verifySql: typeof flags.verify === "string" ? flags.verify : undefined,
-          freeze: !Boolean(flags["no-freeze"]),
+          freeze,
+          scrubMode,
           shadowSeconds: flags["shadow-seconds"] !== undefined ? Number(flags["shadow-seconds"]) : 15,
           proxyUiPort: flags["ui-port"] ? Number(flags["ui-port"]) : 7543,
           apiToken: typeof flags["api-token"] === "string" ? flags["api-token"] : process.env.VXPG_API_TOKEN,

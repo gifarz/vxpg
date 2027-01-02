@@ -509,12 +509,14 @@ func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, req *vxpgpb.JsonPa
 	machineID, cfg, _, _ := s.st.snapshotConfig()
 	opts := parsePrepareCaptureReq(req.GetJson())
 	mode := strings.ToLower(strings.TrimSpace(opts.ScrubMode))
-	if mode == "" && opts.Freeze {
+	if mode == "none" {
+		opts.Freeze = false
+	} else if mode == "" && opts.Freeze {
 		mode = "auto"
 	}
 
 	timeout := 30 * time.Second
-	if opts.Freeze || mode == "vacuum" || mode == "auto" {
+	if mode != "none" && (opts.Freeze || mode == "vacuum" || mode == "auto" || mode == "extension") {
 		timeout = 120 * time.Second
 	}
 	if opts.TimeoutSec > 0 {
@@ -533,6 +535,8 @@ func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, req *vxpgpb.JsonPa
 	var freezeErr error
 
 	switch mode {
+	case "none":
+		usedMode = "none"
 	case "extension":
 		fStart := time.Now()
 		cowScrub, freezeErr = runCowExtensionScrub(pctx, cfg.Password)
@@ -585,7 +589,7 @@ func (s *vxpgGuestServer) PrepareCapture(ctx context.Context, req *vxpgpb.JsonPa
 		"machineId":            machineID,
 		"lsn":                  lsn,
 		"durationMs":           durMs,
-		"freeze":               opts.Freeze || usedMode != "",
+		"freeze":               usedMode != "" && usedMode != "none",
 		"scrubMode":            usedMode,
 		"frozenTables":         frozenTables,
 		"freezeDurationMs":     freezeMs,

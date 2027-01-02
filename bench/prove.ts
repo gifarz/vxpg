@@ -1595,7 +1595,11 @@ export async function runWorkloadProof(
           `UPDATE accounts SET balance = balance + 1 WHERE id <= ${dirtyRows};`,
           90_000,
         );
-        const cap = await captureBranchPoint(client, store, mainName, tag, { twoPhase });
+        const cap = await captureBranchPoint(client, store, mainName, tag, {
+          twoPhase,
+          freeze: false,
+          scrubMode: "none",
+        });
         const hookMs = await readLatestBeforeCaptureHookMs();
         try {
           await client.point.remove(cap.point.id);

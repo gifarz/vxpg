@@ -625,9 +625,13 @@ export async function captureBranchPoint(
 ): Promise<{ point: OciPoint; record: PointRecord; prepareMs?: number; frozenTables?: string[]; freezeMs?: number; scrubMode?: string }> {
   const branch = store.requireBranch(branchName);
 
-  // Two-phase capture (default): optionally settle tuple visibility hint bits via vxpg_cow.so
-  // (in-memory shared_buffers scrub) or VACUUM (FREEZE, ANALYZE), then flush bulk dirty
-  // shared_buffers via /vxpg.Guest/PrepareCapture outside Virtax's 5s before-capture hook cap.
+  // Two-phase capture (default): settle resident tuple visibility hint bits via vxpg_cow.so
+  // (in-memory shared_buffers scrub, 0 heap disk reads) or fallback to VACUUM (FREEZE, ANALYZE)
+  // unless explicitly disabled with freeze=false / scrubMode="none", then flush dirty buffers
+  // via /vxpg.Guest/PrepareCapture outside virtax's 5s before-capture hook cap.
+  const effectiveScrubMode: "auto" | "extension" | "vacuum" | "none" =
+    options.scrubMode ?? (options.freeze === false ? "none" : "auto");
+  const effectiveFreeze = effectiveScrubMode !== "none" && options.freeze !== false;
   let prepareMs: number | undefined;
   let frozenTables: string[] | undefined;
   let freezeMs: number | undefined;
@@ -635,8 +639,8 @@ export async function captureBranchPoint(
   if (options.twoPhase !== false && branch.guestServiceEnabled && branch.lastPhase === "running") {
     try {
       const prep = await guestPrepareCapture(client, branch.machineId, {
-        freeze: options.freeze,
-        scrubMode: options.scrubMode,
+        freeze: effectiveFreeze,
+        scrubMode: effectiveScrubMode,
         tables: options.freezeTables,
         timeoutSec: options.timeoutSec,
       });
@@ -799,10 +803,13 @@ export async function forkBranch(
     }
   }
 
-  // Capturing invokes vxpg-guest's PrepareCapture + HOOK_BEFORE_CAPTURE (CHECKPOINT + LSN).
+  // Capturing invokes vxpg-guest's PrepareCapture (defaulting to vxpg_cow.so auto-scrub) + HOOK_BEFORE_CAPTURE.
+  const effectiveScrubMode: "auto" | "extension" | "vacuum" | "none" =
+    options.scrubMode ?? (options.freeze === false ? "none" : "auto");
+  const effectiveFreeze = effectiveScrubMode !== "none" && options.freeze !== false;
   const { point, record } = await captureBranchPoint(client, store, parentName, `fork -> ${childName}`, {
-    freeze: options.freeze,
-    scrubMode: options.scrubMode,
+    freeze: effectiveFreeze,
+    scrubMode: effectiveScrubMode,
   });
   store.updateOp(opId, { step: "copying-disk", createdPointIds: [point.id] });
 

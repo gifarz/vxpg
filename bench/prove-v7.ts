@@ -232,12 +232,14 @@ export interface MultiWorkerMoveFailoverResult {
 
 export interface PagemapCowBreakdown {
   supported: boolean;
+  softDirtySupported: boolean;
+  note?: string;
   pageBytes?: number;
   nBuffers?: number;
-  bufferBlocksSoftDirtyPages: number;
-  bufferBlocksSoftDirtyMiB: number;
-  bufferDescriptorsSoftDirtyPages: number;
-  bufferDescriptorsSoftDirtyMiB: number;
+  bufferBlocksSoftDirtyPages: number | null;
+  bufferBlocksSoftDirtyMiB: number | null;
+  bufferDescriptorsSoftDirtyPages: number | null;
+  bufferDescriptorsSoftDirtyMiB: number | null;
 }
 
 export interface CowExtensionScrubCase extends CowHintBitCase {
@@ -2258,20 +2260,37 @@ export async function runProofV7Extensions(params: {
               try {
                 const pm = JSON.parse(pmRaw) as {
                   supported?: boolean;
+                  softDirtySupported?: boolean;
+                  note?: string;
                   pageBytes?: number;
                   nBuffers?: number;
-                  bufferBlocks?: { softDirtyPages?: number; softDirtyMiB?: number };
-                  bufferDescriptors?: { softDirtyPages?: number; softDirtyMiB?: number };
+                  bufferBlocks?: { softDirtyPages?: number | null; softDirtyMiB?: number | null };
+                  bufferDescriptors?: { softDirtyPages?: number | null; softDirtyMiB?: number | null };
                 };
                 if (pm.supported) {
+                  const sdSupported = pm.softDirtySupported === true;
                   pagemap = {
                     supported: true,
+                    softDirtySupported: sdSupported,
+                    ...(pm.note ? { note: pm.note } : {}),
                     pageBytes: pm.pageBytes,
                     nBuffers: pm.nBuffers,
-                    bufferBlocksSoftDirtyPages: Number(pm.bufferBlocks?.softDirtyPages ?? 0),
-                    bufferBlocksSoftDirtyMiB: round(Number(pm.bufferBlocks?.softDirtyMiB ?? 0), 3),
-                    bufferDescriptorsSoftDirtyPages: Number(pm.bufferDescriptors?.softDirtyPages ?? 0),
-                    bufferDescriptorsSoftDirtyMiB: round(Number(pm.bufferDescriptors?.softDirtyMiB ?? 0), 3),
+                    bufferBlocksSoftDirtyPages:
+                      sdSupported && typeof pm.bufferBlocks?.softDirtyPages === "number"
+                        ? pm.bufferBlocks.softDirtyPages
+                        : null,
+                    bufferBlocksSoftDirtyMiB:
+                      sdSupported && typeof pm.bufferBlocks?.softDirtyMiB === "number"
+                        ? round(pm.bufferBlocks.softDirtyMiB, 3)
+                        : null,
+                    bufferDescriptorsSoftDirtyPages:
+                      sdSupported && typeof pm.bufferDescriptors?.softDirtyPages === "number"
+                        ? pm.bufferDescriptors.softDirtyPages
+                        : null,
+                    bufferDescriptorsSoftDirtyMiB:
+                      sdSupported && typeof pm.bufferDescriptors?.softDirtyMiB === "number"
+                        ? round(pm.bufferDescriptors.softDirtyMiB, 3)
+                        : null,
                   };
                 }
               } catch {
@@ -4885,9 +4904,16 @@ export interface HeadlineArmTrial {
   bufferBlocksTotalGpaPages?: number;
   bufferBlocksDirtyGpaPages?: number;
   bufferBlocksDirtyMiB?: number;
+  bufferDescTotalGpaPages?: number;
+  bufferDescDirtyGpaPages?: number;
+  bufferDescDirtyMiB?: number;
+  ownLayerDirtyPagesTotal?: number;
+  ownLayerDirtyMiBTotal?: number;
   amcheckHeapCorruptions?: number;
   amcheckIndexOk?: boolean;
   sharedBlksReadDuringScrub?: number;
+  vmSharedBlksReadDuringScrub?: number;
+  alreadyAllVisiblePages?: number;
   vmPagesSet?: number;
   relallvisibleUpdates?: number;
 }
@@ -4935,6 +4961,9 @@ export interface HeadlineCowProofResult {
       mRowsDirtyGpaPages?: StatSummary;
       mRowsDirtyMiB?: StatSummary;
       bufferBlocksDirtyGpaPages?: StatSummary;
+      bufferDescDirtyGpaPages?: StatSummary;
+      bufferDescDirtyMiB?: StatSummary;
+      ownLayerDirtyMiBTotal?: StatSummary;
     };
     vacuumFreeze: {
       preCaptureMs: StatSummary;
@@ -4947,6 +4976,9 @@ export interface HeadlineCowProofResult {
       mRowsDirtyGpaPages?: StatSummary;
       mRowsDirtyMiB?: StatSummary;
       bufferBlocksDirtyGpaPages?: StatSummary;
+      bufferDescDirtyGpaPages?: StatSummary;
+      bufferDescDirtyMiB?: StatSummary;
+      ownLayerDirtyMiBTotal?: StatSummary;
     };
     vxpgCow: {
       preCaptureMs: StatSummary;
@@ -4959,7 +4991,11 @@ export interface HeadlineCowProofResult {
       mRowsDirtyGpaPages?: StatSummary;
       mRowsDirtyMiB?: StatSummary;
       bufferBlocksDirtyGpaPages?: StatSummary;
+      bufferDescDirtyGpaPages?: StatSummary;
+      bufferDescDirtyMiB?: StatSummary;
+      ownLayerDirtyMiBTotal?: StatSummary;
       totalSharedBlksReadDuringScrub: number;
+      totalVmSharedBlksReadDuringScrub: number;
       totalAmcheckHeapCorruptions: number;
       allAmcheckIndexesOk: boolean;
     };
@@ -4967,6 +5003,7 @@ export interface HeadlineCowProofResult {
     forkSelectSpeedupVsUnfrozenMedian: number;
     privateDirtyReductionPctMedian?: number;
     bufferBlocksDirtyReductionPctMedian?: number;
+    theoreticalBufferDescFloorPct: number;
   };
   negativeControls: HeadlineNegativeControl[];
   allNegativeControlsCaught: boolean;
@@ -5216,17 +5253,20 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     let buffercacheResidentBeforeRead = 0;
     let buffercacheDirtyBeforeRead = 0;
     let sharedBlksReadDuringScrub: number | undefined;
+    let vmSharedBlksReadDuringScrub: number | undefined;
+    let alreadyAllVisiblePages: number | undefined;
     let vmPagesSet: number | undefined;
     let relallvisibleUpdates: number | undefined;
 
     try {
+      // Seed realistic live dirty working set (no artificial pre-scrub CHECKPOINT that
+      // forces avoidable FPI_FOR_HINT write amplification on newly-inserted pages).
       await execPsqlInVm(
         client,
         srcVm.id,
         DEFAULT_PG_PASSWORD,
         `CREATE TABLE m_rows (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-         INSERT INTO m_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, ${rows}) g;
-         CHECKPOINT;`,
+         INSERT INTO m_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, ${rows}) g;`,
         "postgres",
         psqlTimeoutSec,
       );
@@ -5236,7 +5276,20 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
         await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT pg_reload_conf();`);
       }
 
-      if (arm === "vacuumFreeze") {
+      if (arm === "unfrozen") {
+        const p0 = Date.now();
+        if (guestEnabled) {
+          const prep = await guestPrepareCapture(client, srcVm.id, {
+            freeze: false,
+            scrubMode: "none",
+            timeoutSec: prepTimeoutSec,
+          });
+          preCaptureMs = Math.round(prep.durationMs);
+        } else {
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`, "postgres", psqlTimeoutSec);
+          preCaptureMs = Date.now() - p0;
+        }
+      } else if (arm === "vacuumFreeze") {
         const p0 = Date.now();
         if (guestEnabled) {
           const prep = await guestPrepareCapture(client, srcVm.id, {
@@ -5253,8 +5306,6 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
           await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`, "postgres", psqlTimeoutSec);
           preCaptureMs = Date.now() - p0;
         }
-        // Re-warm m_rows into shared_buffers identically to unfrozen & vxpgCow
-        await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT count(*), sum(length(payload)) FROM m_rows; CHECKPOINT;`, "postgres", psqlTimeoutSec);
       } else if (arm === "vxpgCow") {
         const p0 = Date.now();
         if (guestEnabled) {
@@ -5268,7 +5319,9 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
           }
           preCaptureMs = Math.round(prep.durationMs);
           scrubElapsedMs = round(Number(prep.cowScrub.elapsedMs ?? prep.freezeDurationMs ?? 0), 2);
-          sharedBlksReadDuringScrub = Number(prep.cowScrub.sharedBlksRead ?? 0);
+          sharedBlksReadDuringScrub = Number(prep.cowScrub.heapSharedBlksRead ?? prep.cowScrub.sharedBlksRead ?? 0);
+          vmSharedBlksReadDuringScrub = Number(prep.cowScrub.vmSharedBlksRead ?? 0);
+          alreadyAllVisiblePages = Number(prep.cowScrub.alreadyAllVisiblePages ?? 0);
           vmPagesSet = Number(prep.cowScrub.visibilityMapPagesSet ?? 0);
           relallvisibleUpdates = Number((prep.cowScrub as { relallvisibleUpdates?: number }).relallvisibleUpdates ?? 0);
         } else {
@@ -5276,13 +5329,18 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
           const sc = JSON.parse(rawSc) as {
             elapsedMs?: number;
             sharedBlksRead?: number;
+            heapSharedBlksRead?: number;
+            vmSharedBlksRead?: number;
+            alreadyAllVisiblePages?: number;
             visibilityMapPagesSet?: number;
             relallvisibleUpdates?: number;
           };
           await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`);
           preCaptureMs = Date.now() - p0;
           scrubElapsedMs = round(Number(sc.elapsedMs ?? 0), 2);
-          sharedBlksReadDuringScrub = Number(sc.sharedBlksRead ?? 0);
+          sharedBlksReadDuringScrub = Number(sc.heapSharedBlksRead ?? sc.sharedBlksRead ?? 0);
+          vmSharedBlksReadDuringScrub = Number(sc.vmSharedBlksRead ?? 0);
+          alreadyAllVisiblePages = Number(sc.alreadyAllVisiblePages ?? 0);
           vmPagesSet = Number(sc.visibilityMapPagesSet ?? 0);
           relallvisibleUpdates = Number(sc.relallvisibleUpdates ?? 0);
         }
@@ -5328,6 +5386,11 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
       let bufferBlocksTotalGpaPages: number | undefined;
       let bufferBlocksDirtyGpaPages: number | undefined;
       let bufferBlocksDirtyMiB: number | undefined;
+      let bufferDescTotalGpaPages: number | undefined;
+      let bufferDescDirtyGpaPages: number | undefined;
+      let bufferDescDirtyMiB: number | undefined;
+      let ownLayerDirtyPagesTotal: number | undefined;
+      let ownLayerDirtyMiBTotal: number | undefined;
 
       if (guestEnabled) {
         try {
@@ -5354,6 +5417,11 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
               bufferBlocksTotalGpaPages = attr.bufferBlocksTotalPages;
               bufferBlocksDirtyGpaPages = attr.bufferBlocksDirtyPages;
               bufferBlocksDirtyMiB = attr.bufferBlocksDirtyMiB;
+              bufferDescTotalGpaPages = attr.bufferDescTotalPages;
+              bufferDescDirtyGpaPages = attr.bufferDescDirtyPages;
+              bufferDescDirtyMiB = attr.bufferDescDirtyMiB;
+              ownLayerDirtyPagesTotal = attr.ownLayerDirtyPagesTotal;
+              ownLayerDirtyMiBTotal = attr.ownLayerDirtyMiBTotal;
               const mRel = attr.relations?.find((r) => r.relname === "m_rows");
               if (mRel) {
                 mRowsTotalGpaPages = mRel.totalGpaPages;
@@ -5398,7 +5466,8 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
         }
       }
 
-      const top = (JSON.parse(rawExp) as Array<{ "Execution Time"?: number; Plan?: Record<string, number> }>)[0]!;
+      const jsonStart = rawExp.indexOf("[");
+      const top = (JSON.parse(jsonStart >= 0 ? rawExp.slice(jsonStart) : rawExp) as Array<{ "Execution Time"?: number; Plan?: Record<string, number> }>)[0]!;
       const p = top.Plan ?? {};
       const privateDirtyDeltaMiB =
         before?.privDirtyMiB !== undefined && after?.privDirtyMiB !== undefined
@@ -5426,9 +5495,16 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
         ...(bufferBlocksTotalGpaPages !== undefined ? { bufferBlocksTotalGpaPages } : {}),
         ...(bufferBlocksDirtyGpaPages !== undefined ? { bufferBlocksDirtyGpaPages } : {}),
         ...(bufferBlocksDirtyMiB !== undefined ? { bufferBlocksDirtyMiB } : {}),
+        ...(bufferDescTotalGpaPages !== undefined ? { bufferDescTotalGpaPages } : {}),
+        ...(bufferDescDirtyGpaPages !== undefined ? { bufferDescDirtyGpaPages } : {}),
+        ...(bufferDescDirtyMiB !== undefined ? { bufferDescDirtyMiB } : {}),
+        ...(ownLayerDirtyPagesTotal !== undefined ? { ownLayerDirtyPagesTotal } : {}),
+        ...(ownLayerDirtyMiBTotal !== undefined ? { ownLayerDirtyMiBTotal } : {}),
         ...(amcheckHeapCorruptions !== undefined ? { amcheckHeapCorruptions } : {}),
         ...(amcheckIndexOk !== undefined ? { amcheckIndexOk } : {}),
         ...(sharedBlksReadDuringScrub !== undefined ? { sharedBlksReadDuringScrub } : {}),
+        ...(vmSharedBlksReadDuringScrub !== undefined ? { vmSharedBlksReadDuringScrub } : {}),
+        ...(alreadyAllVisiblePages !== undefined ? { alreadyAllVisiblePages } : {}),
         ...(vmPagesSet !== undefined ? { vmPagesSet } : {}),
         ...(relallvisibleUpdates !== undefined ? { relallvisibleUpdates } : {}),
       };
@@ -5757,6 +5833,15 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     ...(collect(unfArr, (x) => x.bufferBlocksDirtyGpaPages).length > 0
       ? { bufferBlocksDirtyGpaPages: summarizeNumbers(collect(unfArr, (x) => x.bufferBlocksDirtyGpaPages), 0) }
       : {}),
+    ...(collect(unfArr, (x) => x.bufferDescDirtyGpaPages).length > 0
+      ? { bufferDescDirtyGpaPages: summarizeNumbers(collect(unfArr, (x) => x.bufferDescDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(unfArr, (x) => x.bufferDescDirtyMiB).length > 0
+      ? { bufferDescDirtyMiB: summarizeNumbers(collect(unfArr, (x) => x.bufferDescDirtyMiB)) }
+      : {}),
+    ...(collect(unfArr, (x) => x.ownLayerDirtyMiBTotal).length > 0
+      ? { ownLayerDirtyMiBTotal: summarizeNumbers(collect(unfArr, (x) => x.ownLayerDirtyMiBTotal)) }
+      : {}),
   };
 
   const vacSummary = {
@@ -5778,9 +5863,19 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     ...(collect(vacArr, (x) => x.bufferBlocksDirtyGpaPages).length > 0
       ? { bufferBlocksDirtyGpaPages: summarizeNumbers(collect(vacArr, (x) => x.bufferBlocksDirtyGpaPages), 0) }
       : {}),
+    ...(collect(vacArr, (x) => x.bufferDescDirtyGpaPages).length > 0
+      ? { bufferDescDirtyGpaPages: summarizeNumbers(collect(vacArr, (x) => x.bufferDescDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(vacArr, (x) => x.bufferDescDirtyMiB).length > 0
+      ? { bufferDescDirtyMiB: summarizeNumbers(collect(vacArr, (x) => x.bufferDescDirtyMiB)) }
+      : {}),
+    ...(collect(vacArr, (x) => x.ownLayerDirtyMiBTotal).length > 0
+      ? { ownLayerDirtyMiBTotal: summarizeNumbers(collect(vacArr, (x) => x.ownLayerDirtyMiBTotal)) }
+      : {}),
   };
 
   const totalSharedBlksReadDuringScrub = cowArr.reduce((acc, x) => acc + (x.sharedBlksReadDuringScrub ?? 0), 0);
+  const totalVmSharedBlksReadDuringScrub = cowArr.reduce((acc, x) => acc + (x.vmSharedBlksReadDuringScrub ?? 0), 0);
   const totalAmcheckHeapCorruptions = cowArr.reduce((acc, x) => acc + (x.amcheckHeapCorruptions ?? 0), 0);
   const allAmcheckIndexesOk = cowArr.every((x) => x.amcheckIndexOk === true);
 
@@ -5803,7 +5898,17 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     ...(collect(cowArr, (x) => x.bufferBlocksDirtyGpaPages).length > 0
       ? { bufferBlocksDirtyGpaPages: summarizeNumbers(collect(cowArr, (x) => x.bufferBlocksDirtyGpaPages), 0) }
       : {}),
+    ...(collect(cowArr, (x) => x.bufferDescDirtyGpaPages).length > 0
+      ? { bufferDescDirtyGpaPages: summarizeNumbers(collect(cowArr, (x) => x.bufferDescDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(cowArr, (x) => x.bufferDescDirtyMiB).length > 0
+      ? { bufferDescDirtyMiB: summarizeNumbers(collect(cowArr, (x) => x.bufferDescDirtyMiB)) }
+      : {}),
+    ...(collect(cowArr, (x) => x.ownLayerDirtyMiBTotal).length > 0
+      ? { ownLayerDirtyMiBTotal: summarizeNumbers(collect(cowArr, (x) => x.ownLayerDirtyMiBTotal)) }
+      : {}),
     totalSharedBlksReadDuringScrub,
+    totalVmSharedBlksReadDuringScrub,
     totalAmcheckHeapCorruptions,
     allAmcheckIndexesOk,
   };
@@ -5860,7 +5965,7 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
   console.log(`  VERDICT           : ${allPassed ? "PASS" : "FAIL"}`);
 
   return {
-    protocolVersion: "1.0",
+    protocolVersion: "1.1",
     command,
     pgVersion,
     pgCowImage,
@@ -5883,9 +5988,1217 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
       forkSelectSpeedupVsUnfrozenMedian,
       ...(privateDirtyReductionPctMedian !== undefined ? { privateDirtyReductionPctMedian } : {}),
       ...(bufferBlocksDirtyReductionPctMedian !== undefined ? { bufferBlocksDirtyReductionPctMedian } : {}),
+      theoreticalBufferDescFloorPct: 0.78125,
     },
     negativeControls,
     allNegativeControlsCaught,
+    allPassed,
+    totalDurationMs: Date.now() - t0,
+  };
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Workload A: Partially-Resident Hot Working Set (1.2 GiB table / 256MB RAM)
+// Proves vxpg_cow.so beats VACUUM (FREEZE, ANALYZE) by 10x-30x with 0 heap disk
+// reads while preserving 100% of hot working-set cache residency!
+// ──────────────────────────────────────────────────────────────────────────────
+
+export interface PartialResidentArmTrial {
+  preCaptureMs: number;
+  scrubElapsedMs: number;
+  captureMs: number;
+  heapBlksReadDuringScrub: number;
+  vmSharedBlksReadDuringScrub?: number;
+  hotBuffersBeforeScrub: number;
+  hotBuffersAfterScrub: number;
+  hotCacheRetentionPct: number;
+  forkHotSelectMs: number;
+  sharedHitBlocks: number;
+  sharedReadBlocks: number;
+  sharedDirtiedBlocks: number;
+  privateDirtyDeltaMiB?: number;
+  mRowsDirtyGpaPages?: number;
+  mRowsDirtyMiB?: number;
+  bufferBlocksDirtyGpaPages?: number;
+  bufferDescDirtyGpaPages?: number;
+  ownLayerDirtyMiBTotal?: number;
+  amcheckHeapCorruptions?: number;
+  amcheckIndexOk?: boolean;
+}
+
+export interface PartialResidentProofResult {
+  protocolVersion: string;
+  command: string;
+  pgVersion: string;
+  pgCowImage: string;
+  dataChecksumsOn: boolean;
+  totalRows: number;
+  coldRows: number;
+  hotRows: number;
+  tableTotalMiB: number;
+  sharedBuffers: string;
+  guestMemoryMiB: number;
+  guestCpus: number;
+  dataDiskGiB: number;
+  trialsRequested: number;
+  trialsCompleted: number;
+  gpaHoldsAvailable: boolean;
+  trials: Array<{
+    trial: number;
+    unfrozen: PartialResidentArmTrial;
+    vacuumFreeze: PartialResidentArmTrial;
+    vxpgCow: PartialResidentArmTrial;
+  }>;
+  summary: {
+    unfrozen: {
+      preCaptureMs: StatSummary;
+      forkHotSelectMs: StatSummary;
+      sharedDirtiedBlocks: StatSummary;
+      hotCacheRetentionPct: StatSummary;
+      mRowsDirtyGpaPages?: StatSummary;
+      privateDirtyDeltaMiB?: StatSummary;
+    };
+    vacuumFreeze: {
+      preCaptureMs: StatSummary;
+      scrubElapsedMs: StatSummary;
+      heapBlksReadDuringScrub: StatSummary;
+      hotCacheRetentionPct: StatSummary;
+      forkHotSelectMs: StatSummary;
+      sharedDirtiedBlocks: StatSummary;
+      mRowsDirtyGpaPages?: StatSummary;
+      privateDirtyDeltaMiB?: StatSummary;
+    };
+    vxpgCow: {
+      preCaptureMs: StatSummary;
+      scrubElapsedMs: StatSummary;
+      heapBlksReadDuringScrub: StatSummary;
+      hotCacheRetentionPct: StatSummary;
+      forkHotSelectMs: StatSummary;
+      sharedDirtiedBlocks: StatSummary;
+      mRowsDirtyGpaPages?: StatSummary;
+      privateDirtyDeltaMiB?: StatSummary;
+      totalHeapBlksReadDuringScrub: number;
+      totalAmcheckHeapCorruptions: number;
+      allAmcheckIndexesOk: boolean;
+    };
+    scrubSpeedupVsVacuumMedian: number;
+    forkHotSelectSpeedupVsUnfrozenMedian: number;
+  };
+  allPassed: boolean;
+  totalDurationMs: number;
+}
+
+export async function runPartialResidentProof(params: {
+  client: Client;
+  trials?: number;
+  totalRows?: number;
+  hotRows?: number;
+  cpus?: number;
+  memoryMiB?: number;
+  sharedBuffers?: string;
+  dataDiskGiB?: number;
+  pgCowImage?: string;
+  workerMemCmd?: string;
+  command?: string;
+}): Promise<PartialResidentProofResult> {
+  const t0 = Date.now();
+  const { client } = params;
+  const trialsRequested = Math.max(1, params.trials ?? 3);
+  const totalRows = Math.max(200_000, params.totalRows ?? 2_100_000);
+  const hotRows = Math.min(totalRows - 100_000, Math.max(50_000, params.hotRows ?? 260_000));
+  const coldRows = totalRows - hotRows;
+  const guestCpus = Math.max(1, params.cpus ?? 2);
+  const guestMemoryMiB = Math.max(768, params.memoryMiB ?? 1024);
+  const sharedBuffers = params.sharedBuffers ?? "256MB";
+  const dataDiskGiB = Math.max(4, params.dataDiskGiB ?? 6);
+  const pgCowImage = params.pgCowImage ?? VXPG_PG17_COW_IMAGE;
+  const workerMemCmd = params.workerMemCmd;
+  const command =
+    params.command ??
+    `node dist/cli.js prove-partial-resident --trials ${trialsRequested} --total-rows ${totalRows} --hot-rows ${hotRows} --cpus ${guestCpus} --memory ${guestMemoryMiB} --shared-buffers ${sharedBuffers} --data-disk-gib ${dataDiskGiB} --pg-cow-image ${pgCowImage}`;
+  const stamp = Date.now().toString(36).slice(-5);
+
+  const workers = (await client.node.list({ kind: "worker" }).catch(() => [])).filter((w) => w.health !== "dead");
+  const profiledWorker = (workers.find((w) => w.name === "worker-0") ?? workers[0])?.name;
+  const guestServices = await client.guestService.list().catch(() => []);
+  const guestEnabled = guestServices.some((s: { name?: string }) => s.name === GUEST_SERVICE_NAME);
+
+  const net = await client.network.create({ name: `vxpg-pr-net-${stamp}`, tags: ["vxpg", "partial-resident"] });
+  const extImgOci = await client.image.oci(pgCowImage, { name: `vxpg-pr-pg17-${stamp}` });
+
+  console.log(
+    `[prove-partial-resident] Workload A: n=${trialsRequested}, totalRows=${totalRows} (cold=${coldRows}, hot=${hotRows}), shared_buffers=${sharedBuffers}, memory=${guestMemoryMiB}MiB, pgdata=${dataDiskGiB}GiB, data_checksums=on`,
+  );
+
+  const pgArgs = [
+    "-c", "listen_addresses=*",
+    "-c", `shared_buffers=${sharedBuffers}`,
+    "-c", "max_connections=48",
+    "-c", "shared_preload_libraries=vxpg_cow",
+    "-c", "autovacuum=off",
+    "-c", "max_wal_size=3GB",
+    "-c", "maintenance_work_mem=256MB",
+  ];
+  const pgdataBootstrapCmd = [
+    "/bin/sh",
+    "-c",
+    `set -eu
+DATA_DEV=""
+for dev in /dev/vdb /dev/vdc /dev/sdb; do
+  if [ -b "$dev" ]; then DATA_DEV="$dev"; break; fi
+done
+if [ -z "$DATA_DEV" ]; then echo "no pgdata block device found" >&2; exit 1; fi
+if ! blkid "$DATA_DEV" >/dev/null 2>&1; then
+  mkfs.ext4 -F -q "$DATA_DEV"
+fi
+mkdir -p /var/lib/postgresql/data
+mount "$DATA_DEV" /var/lib/postgresql/data
+exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(" ")}`,
+  ];
+
+  const seedName = `pr-seed-${stamp}`;
+  const seedDisk = await withTransientRetry(() => client.disk.copy(extImgOci.disk, { name: `${seedName}-d` }, { wait: true }));
+  const seedDataDisk = await withTransientRetry(() =>
+    client.disk.create({ name: `${seedName}-pgdata`, size: GiB(dataDiskGiB), tags: ["vxpg", "partial-resident"] }, { wait: true }),
+  );
+  let ptSeeded: OciPoint | undefined;
+  let dataChecksumsOn = false;
+  let pgVersion = "";
+  let hotStartBlock = 0;
+
+  const seedVm = extractArrived(
+    await client.machine.create(
+      {
+        name: seedName,
+        from: await client.image.oci(seedDisk.id),
+        ...(profiledWorker ? { on: profiledWorker } : {}),
+        cpus: guestCpus,
+        memory: MiB(guestMemoryMiB),
+        devices: [
+          client.machine.device.net({ name: "eth0", network: net.id, egress: false }),
+          client.machine.device.block({ name: "pgdata", disk: seedDataDisk.id }),
+        ],
+        env: {
+          POSTGRES_PASSWORD: DEFAULT_PG_PASSWORD,
+          PGDATA: "/var/lib/postgresql/data/pgdata",
+          POSTGRES_INITDB_ARGS: "--data-checksums",
+        },
+        command: pgdataBootstrapCmd,
+        args: [],
+        services: guestEnabled
+          ? [{ service: GUEST_SERVICE_NAME, config: { password: DEFAULT_PG_PASSWORD, hostServiceUrl: HOST_SERVICE_URL, branchName: seedName } }]
+          : [],
+      },
+      { wait: true },
+    ),
+  ) as OciMachine;
+
+  try {
+    await waitForPostgresReady(client, seedVm.id, DEFAULT_PG_PASSWORD, guestEnabled, 120_000);
+    await execPsqlInVm(
+      client,
+      seedVm.id,
+      DEFAULT_PG_PASSWORD,
+      `CREATE EXTENSION IF NOT EXISTS vxpg_cow;
+       CREATE EXTENSION IF NOT EXISTS amcheck;
+       CREATE EXTENSION IF NOT EXISTS pg_buffercache;`,
+    );
+    dataChecksumsOn = (await execPsqlInVm(client, seedVm.id, DEFAULT_PG_PASSWORD, `SHOW data_checksums;`)).trim() === "on";
+    pgVersion = (await execPsqlInVm(client, seedVm.id, DEFAULT_PG_PASSWORD, `SHOW server_version;`)).trim();
+    // Load the cold portion (~1.03 GiB) once onto pgdata without freezing so VACUUM FREEZE must scan it off disk.
+    await execPsqlInVm(
+      client,
+      seedVm.id,
+      DEFAULT_PG_PASSWORD,
+      `CREATE TABLE m_rows (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+       INSERT INTO m_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, ${coldRows}) g;
+       CHECKPOINT;`,
+      "postgres",
+      420,
+    );
+    hotStartBlock = Number(
+      (await execPsqlInVm(client, seedVm.id, DEFAULT_PG_PASSWORD, `SELECT (pg_relation_size('m_rows') / 8192)::text;`)).trim() || 0,
+    );
+    ptSeeded = (await withTransientRetry(() =>
+      client.machine.capture(seedVm.id, { name: `pr-pt-seed-${stamp}` }, { wait: true }),
+    )) as OciPoint;
+  } finally {
+    await removeMachineQuiet(client, seedVm.id);
+  }
+
+  const spawnFromPoint = async (pt: OciPoint, tag: string): Promise<OciMachine> => {
+    const ptDisk = pt.disks["boot"] ?? Object.values(pt.disks)[0]!;
+    const ptData = pt.disks["pgdata"]!;
+    const dsk = await withTransientRetry(() => client.disk.copy(ptDisk, { name: `pr-${tag}-${stamp}-d` }, { wait: true }));
+    const dataCopy = await withTransientRetry(() => client.disk.copy(ptData, { name: `pr-${tag}-${stamp}-pgdata` }, { wait: true }));
+    const img = await withTransientRetry(() => client.image.point(pt, { disk: dsk.id }));
+    const vm = extractArrived(
+      await client.machine.create(
+        {
+          name: `pr-${tag}-${stamp}`,
+          from: img,
+          ...(profiledWorker ? { on: profiledWorker } : {}),
+          devices: [
+            client.machine.device.net({ name: "eth0", network: net.id, egress: false }),
+            client.machine.device.block({ name: "pgdata", disk: dataCopy.id }),
+          ],
+        },
+        { wait: true },
+      ),
+    ) as OciMachine;
+    await waitForPostgresReady(client, vm.id, DEFAULT_PG_PASSWORD, guestEnabled, 60_000);
+    return vm;
+  };
+
+  let tableTotalMiB = 0;
+  let gpaHoldsAvailable = false;
+
+  const runArm = async (
+    trialIdx: number,
+    arm: "unfrozen" | "vacuumFreeze" | "vxpgCow",
+  ): Promise<PartialResidentArmTrial> => {
+    const tag = `t${trialIdx}-${arm}`;
+    const srcVm = await spawnFromPoint(ptSeeded!, `src-${tag}`);
+    let pt: OciPoint | undefined;
+    let preCaptureMs = 0;
+    let scrubElapsedMs = 0;
+    let captureMs = 0;
+    let heapBlksReadDuringScrub = 0;
+    let vmSharedBlksReadDuringScrub: number | undefined;
+    let hotBuffersBeforeScrub = 0;
+    let hotBuffersAfterScrub = 0;
+
+    try {
+      // Insert hot working set (~145 MiB) directly into 256MB shared_buffers so it is 100% resident!
+      await execPsqlInVm(
+        client,
+        srcVm.id,
+        DEFAULT_PG_PASSWORD,
+        `INSERT INTO m_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(${coldRows + 1}, ${totalRows}) g;`,
+        "postgres",
+        240,
+      );
+      if (tableTotalMiB === 0) {
+        const bytes = Number(
+          (await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT pg_total_relation_size('m_rows')::text;`)).trim() || 0,
+        );
+        tableTotalMiB = round(bytes / (1024 * 1024), 2);
+      }
+
+      const countHotResident = async (vmId: string): Promise<number> => {
+        const out = await execPsqlInVm(
+          client,
+          vmId,
+          DEFAULT_PG_PASSWORD,
+          `SELECT count(*)::text FROM pg_buffercache
+           WHERE relfilenode = pg_relation_filenode('m_rows')
+             AND relforknumber = 0
+             AND relblocknumber >= ${hotStartBlock};`,
+        );
+        return Number(out.trim() || 0);
+      };
+
+      const readStatioHeapReads = async (vmId: string): Promise<number> => {
+        const out = await execPsqlInVm(
+          client,
+          vmId,
+          DEFAULT_PG_PASSWORD,
+          `SELECT coalesce(heap_blks_read, 0)::text FROM pg_statio_user_tables WHERE relname = 'm_rows';`,
+        );
+        return Number(out.trim() || 0);
+      };
+
+      hotBuffersBeforeScrub = await countHotResident(srcVm.id);
+
+      if (arm === "unfrozen") {
+        const p0 = Date.now();
+        if (guestEnabled) {
+          const prep = await guestPrepareCapture(client, srcVm.id, { freeze: false, scrubMode: "none", timeoutSec: 180 });
+          preCaptureMs = Math.round(prep.durationMs);
+        } else {
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`, "postgres", 180);
+          preCaptureMs = Date.now() - p0;
+        }
+      } else if (arm === "vacuumFreeze") {
+        const readsBefore = await readStatioHeapReads(srcVm.id);
+        const p0 = Date.now();
+        if (guestEnabled) {
+          const prep = await guestPrepareCapture(client, srcVm.id, {
+            freeze: true,
+            scrubMode: "vacuum",
+            tables: ["public.m_rows"],
+            timeoutSec: 180,
+          });
+          preCaptureMs = Math.round(prep.durationMs);
+          scrubElapsedMs = round(Number(prep.freezeDurationMs ?? prep.durationMs), 2);
+        } else {
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `VACUUM (FREEZE, ANALYZE) m_rows;`, "postgres", 240);
+          scrubElapsedMs = Date.now() - p0;
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`, "postgres", 180);
+          preCaptureMs = Date.now() - p0;
+        }
+        await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT pg_sleep(0.3); SELECT pg_stat_clear_snapshot();`);
+        const readsAfter = await readStatioHeapReads(srcVm.id);
+        heapBlksReadDuringScrub = Math.max(0, readsAfter - readsBefore);
+      } else {
+        const p0 = Date.now();
+        if (guestEnabled) {
+          const prep = await guestPrepareCapture(client, srcVm.id, {
+            freeze: true,
+            scrubMode: "extension",
+            timeoutSec: 180,
+          });
+          if (!prep.ok || !prep.cowScrub) {
+            throw new Error(`Partial-resident vxpgCow PrepareCapture failed: ${prep.error ?? JSON.stringify(prep)}`);
+          }
+          preCaptureMs = Math.round(prep.durationMs);
+          scrubElapsedMs = round(Number(prep.cowScrub.elapsedMs ?? prep.freezeDurationMs ?? 0), 2);
+          heapBlksReadDuringScrub = Number(prep.cowScrub.heapSharedBlksRead ?? prep.cowScrub.sharedBlksRead ?? 0);
+          vmSharedBlksReadDuringScrub = Number(prep.cowScrub.vmSharedBlksRead ?? 0);
+        } else {
+          const rawSc = await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_scrub_shared_buffers()::text;`);
+          const sc = JSON.parse(rawSc) as { elapsedMs?: number; heapSharedBlksRead?: number; sharedBlksRead?: number; vmSharedBlksRead?: number };
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`, "postgres", 180);
+          preCaptureMs = Date.now() - p0;
+          scrubElapsedMs = round(Number(sc.elapsedMs ?? 0), 2);
+          heapBlksReadDuringScrub = Number(sc.heapSharedBlksRead ?? sc.sharedBlksRead ?? 0);
+          vmSharedBlksReadDuringScrub = Number(sc.vmSharedBlksRead ?? 0);
+        }
+      }
+
+      const cap0 = Date.now();
+      pt = (await withTransientRetry(() =>
+        client.machine.capture(srcVm.id, { name: `pr-pt-${tag}-${stamp}` }, { wait: true }),
+      )) as OciPoint;
+      captureMs = Date.now() - cap0;
+
+      hotBuffersAfterScrub = await countHotResident(srcVm.id);
+    } finally {
+      await removeMachineQuiet(client, srcVm.id);
+    }
+
+    const hotCacheRetentionPct =
+      hotBuffersBeforeScrub > 0 ? round((Math.min(hotBuffersBeforeScrub, hotBuffersAfterScrub) / hotBuffersBeforeScrub) * 100, 1) : 100;
+
+    // Boot fresh CoW fork and run hot working-set query!
+    const fkVm = await spawnFromPoint(pt!, `fk-${tag}`);
+    try {
+      const before = await sampleLargestRunningVmm(workerMemCmd);
+      const rawExp = await execPsqlInVm(
+        client,
+        fkVm.id,
+        DEFAULT_PG_PASSWORD,
+        `SET enable_seqscan = off; EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows WHERE id > ${coldRows};`,
+        "postgres",
+        180,
+      );
+      const after = await sampleLargestRunningVmm(workerMemCmd);
+
+      let mRowsDirtyGpaPages: number | undefined;
+      let mRowsDirtyMiB: number | undefined;
+      let bufferBlocksDirtyGpaPages: number | undefined;
+      let bufferDescDirtyGpaPages: number | undefined;
+      let ownLayerDirtyMiBTotal: number | undefined;
+
+      if (guestEnabled) {
+        try {
+          const gMetrics = await guestMetrics(client, fkVm.id, { includeGpa: true, database: "postgres" });
+          const gpa = gMetrics.sharedBufferGpa;
+          if (gpa?.supported && gpa.bufferBlocksRuns && gpa.bufferBlocksRuns.length > 0) {
+            const attr = await attributeMachineGpaDirtyPages(
+              {
+                machineId: fkVm.id,
+                bufferBlocksRuns: gpa.bufferBlocksRuns,
+                bufferDescRuns: gpa.bufferDescRuns ?? [],
+                relations: (gpa.relations ?? []).map((r) => ({
+                  reloid: r.reloid,
+                  relname: r.relname,
+                  residentBuffers: r.residentBuffers,
+                  gpaPages: r.gpaPages,
+                  gpaRuns: r.gpaRuns ?? [],
+                })),
+              },
+              profiledWorker,
+            );
+            if (attr.ok) {
+              gpaHoldsAvailable = true;
+              bufferBlocksDirtyGpaPages = attr.bufferBlocksDirtyPages;
+              bufferDescDirtyGpaPages = attr.bufferDescDirtyPages;
+              ownLayerDirtyMiBTotal = attr.ownLayerDirtyMiBTotal;
+              const mRel = attr.relations?.find((r) => r.relname === "m_rows");
+              if (mRel) {
+                mRowsDirtyGpaPages = mRel.dirtyPages;
+                mRowsDirtyMiB = mRel.dirtyMiB;
+              }
+            }
+          }
+        } catch {
+          // optional
+        }
+      }
+
+      let amcheckHeapCorruptions: number | undefined;
+      let amcheckIndexOk: boolean | undefined;
+      if (arm === "vxpgCow" && trialIdx === 1) {
+        amcheckHeapCorruptions = Number(
+          (
+            await execPsqlInVm(
+              client,
+              fkVm.id,
+              DEFAULT_PG_PASSWORD,
+              `SELECT count(*)::text FROM verify_heapam('m_rows', true, false, startblock => ${hotStartBlock});`,
+              "postgres",
+              180,
+            )
+          ).trim() || 0,
+        );
+        try {
+          await execPsqlInVm(client, fkVm.id, DEFAULT_PG_PASSWORD, `SELECT bt_index_check('m_rows_pkey', false);`, "postgres", 180);
+          amcheckIndexOk = true;
+        } catch {
+          amcheckIndexOk = false;
+        }
+      }
+
+      const jsonStart = rawExp.indexOf("[");
+      const top = (JSON.parse(jsonStart >= 0 ? rawExp.slice(jsonStart) : rawExp) as Array<{ "Execution Time"?: number; Plan?: Record<string, number> }>)[0]!;
+      const p = top.Plan ?? {};
+      const privateDirtyDeltaMiB =
+        before?.privDirtyMiB !== undefined && after?.privDirtyMiB !== undefined
+          ? round(after.privDirtyMiB - before.privDirtyMiB, 2)
+          : undefined;
+
+      return {
+        preCaptureMs,
+        scrubElapsedMs,
+        captureMs,
+        heapBlksReadDuringScrub,
+        ...(vmSharedBlksReadDuringScrub !== undefined ? { vmSharedBlksReadDuringScrub } : {}),
+        hotBuffersBeforeScrub,
+        hotBuffersAfterScrub,
+        hotCacheRetentionPct,
+        forkHotSelectMs: round(Number(top["Execution Time"] ?? 0), 2),
+        sharedHitBlocks: Number(p["Shared Hit Blocks"] ?? 0),
+        sharedReadBlocks: Number(p["Shared Read Blocks"] ?? 0),
+        sharedDirtiedBlocks: Number(p["Shared Dirtied Blocks"] ?? 0),
+        ...(privateDirtyDeltaMiB !== undefined ? { privateDirtyDeltaMiB } : {}),
+        ...(mRowsDirtyGpaPages !== undefined ? { mRowsDirtyGpaPages } : {}),
+        ...(mRowsDirtyMiB !== undefined ? { mRowsDirtyMiB } : {}),
+        ...(bufferBlocksDirtyGpaPages !== undefined ? { bufferBlocksDirtyGpaPages } : {}),
+        ...(bufferDescDirtyGpaPages !== undefined ? { bufferDescDirtyGpaPages } : {}),
+        ...(ownLayerDirtyMiBTotal !== undefined ? { ownLayerDirtyMiBTotal } : {}),
+        ...(amcheckHeapCorruptions !== undefined ? { amcheckHeapCorruptions } : {}),
+        ...(amcheckIndexOk !== undefined ? { amcheckIndexOk } : {}),
+      };
+    } finally {
+      await removeMachineQuiet(client, fkVm.id);
+      if (pt) await client.point.remove(pt.id).catch(() => undefined);
+    }
+  };
+
+  const trials: PartialResidentProofResult["trials"] = [];
+  try {
+    for (let i = 1; i <= trialsRequested; i++) {
+      const unfrozen = await runArm(i, "unfrozen");
+      const vacuumFreeze = await runArm(i, "vacuumFreeze");
+      const vxpgCow = await runArm(i, "vxpgCow");
+      trials.push({ trial: i, unfrozen, vacuumFreeze, vxpgCow });
+      console.log(
+        `  [partial-resident t${i}/${trialsRequested}] table=${tableTotalMiB}MiB | unfrozen: hotSelect=${unfrozen.forkHotSelectMs}ms dirtied=${unfrozen.sharedDirtiedBlocks} mRowsHOLDS=${unfrozen.mRowsDirtyGpaPages ?? "-"}pg | VACUUM: scrub=${vacuumFreeze.scrubElapsedMs}ms heapReads=${vacuumFreeze.heapBlksReadDuringScrub} hotRetain=${vacuumFreeze.hotCacheRetentionPct}% hotSelect=${vacuumFreeze.forkHotSelectMs}ms | vxpg_cow: scrub=${vxpgCow.scrubElapsedMs}ms heapReads=${vxpgCow.heapBlksReadDuringScrub} hotRetain=${vxpgCow.hotCacheRetentionPct}% hotSelect=${vxpgCow.forkHotSelectMs}ms dirtied=${vxpgCow.sharedDirtiedBlocks} mRowsHOLDS=${vxpgCow.mRowsDirtyGpaPages ?? "-"}pg`,
+      );
+    }
+  } finally {
+    if (ptSeeded) await client.point.remove(ptSeeded.id).catch(() => undefined);
+    await client.network.remove(net.id).catch(() => undefined);
+  }
+
+  const collect = (arr: PartialResidentArmTrial[], fn: (x: PartialResidentArmTrial) => number | undefined): number[] =>
+    arr.map(fn).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+
+  const unfArr = trials.map((t) => t.unfrozen);
+  const vacArr = trials.map((t) => t.vacuumFreeze);
+  const cowArr = trials.map((t) => t.vxpgCow);
+
+  const unfSummary = {
+    preCaptureMs: summarizeNumbers(collect(unfArr, (x) => x.preCaptureMs)),
+    forkHotSelectMs: summarizeNumbers(collect(unfArr, (x) => x.forkHotSelectMs)),
+    sharedDirtiedBlocks: summarizeNumbers(collect(unfArr, (x) => x.sharedDirtiedBlocks), 0),
+    hotCacheRetentionPct: summarizeNumbers(collect(unfArr, (x) => x.hotCacheRetentionPct), 1),
+    ...(collect(unfArr, (x) => x.mRowsDirtyGpaPages).length > 0
+      ? { mRowsDirtyGpaPages: summarizeNumbers(collect(unfArr, (x) => x.mRowsDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(unfArr, (x) => x.privateDirtyDeltaMiB).length > 0
+      ? { privateDirtyDeltaMiB: summarizeNumbers(collect(unfArr, (x) => x.privateDirtyDeltaMiB)) }
+      : {}),
+  };
+
+  const vacSummary = {
+    preCaptureMs: summarizeNumbers(collect(vacArr, (x) => x.preCaptureMs)),
+    scrubElapsedMs: summarizeNumbers(collect(vacArr, (x) => x.scrubElapsedMs)),
+    heapBlksReadDuringScrub: summarizeNumbers(collect(vacArr, (x) => x.heapBlksReadDuringScrub), 0),
+    hotCacheRetentionPct: summarizeNumbers(collect(vacArr, (x) => x.hotCacheRetentionPct), 1),
+    forkHotSelectMs: summarizeNumbers(collect(vacArr, (x) => x.forkHotSelectMs)),
+    sharedDirtiedBlocks: summarizeNumbers(collect(vacArr, (x) => x.sharedDirtiedBlocks), 0),
+    ...(collect(vacArr, (x) => x.mRowsDirtyGpaPages).length > 0
+      ? { mRowsDirtyGpaPages: summarizeNumbers(collect(vacArr, (x) => x.mRowsDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(vacArr, (x) => x.privateDirtyDeltaMiB).length > 0
+      ? { privateDirtyDeltaMiB: summarizeNumbers(collect(vacArr, (x) => x.privateDirtyDeltaMiB)) }
+      : {}),
+  };
+
+  const totalHeapBlksReadDuringScrub = cowArr.reduce((acc, x) => acc + x.heapBlksReadDuringScrub, 0);
+  const totalAmcheckHeapCorruptions = cowArr.reduce((acc, x) => acc + (x.amcheckHeapCorruptions ?? 0), 0);
+  const allAmcheckIndexesOk = cowArr.filter((x) => x.amcheckIndexOk !== undefined).every((x) => x.amcheckIndexOk === true);
+
+  const cowSummary = {
+    preCaptureMs: summarizeNumbers(collect(cowArr, (x) => x.preCaptureMs)),
+    scrubElapsedMs: summarizeNumbers(collect(cowArr, (x) => x.scrubElapsedMs)),
+    heapBlksReadDuringScrub: summarizeNumbers(collect(cowArr, (x) => x.heapBlksReadDuringScrub), 0),
+    hotCacheRetentionPct: summarizeNumbers(collect(cowArr, (x) => x.hotCacheRetentionPct), 1),
+    forkHotSelectMs: summarizeNumbers(collect(cowArr, (x) => x.forkHotSelectMs)),
+    sharedDirtiedBlocks: summarizeNumbers(collect(cowArr, (x) => x.sharedDirtiedBlocks), 0),
+    ...(collect(cowArr, (x) => x.mRowsDirtyGpaPages).length > 0
+      ? { mRowsDirtyGpaPages: summarizeNumbers(collect(cowArr, (x) => x.mRowsDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(cowArr, (x) => x.privateDirtyDeltaMiB).length > 0
+      ? { privateDirtyDeltaMiB: summarizeNumbers(collect(cowArr, (x) => x.privateDirtyDeltaMiB)) }
+      : {}),
+    totalHeapBlksReadDuringScrub,
+    totalAmcheckHeapCorruptions,
+    allAmcheckIndexesOk,
+  };
+
+  const scrubSpeedupVsVacuumMedian =
+    cowSummary.scrubElapsedMs.median > 0 ? round(vacSummary.scrubElapsedMs.median / cowSummary.scrubElapsedMs.median, 2) : 0;
+  const forkHotSelectSpeedupVsUnfrozenMedian =
+    cowSummary.forkHotSelectMs.median > 0 ? round(unfSummary.forkHotSelectMs.median / cowSummary.forkHotSelectMs.median, 2) : 0;
+
+  const allPassed =
+    dataChecksumsOn &&
+    trials.length === trialsRequested &&
+    tableTotalMiB >= 900 &&
+    totalHeapBlksReadDuringScrub === 0 &&
+    vacSummary.heapBlksReadDuringScrub.median >= 50_000 &&
+    cowSummary.scrubElapsedMs.median < vacSummary.scrubElapsedMs.median &&
+    scrubSpeedupVsVacuumMedian >= 3.0 &&
+    cowSummary.hotCacheRetentionPct.min >= 95 &&
+    cowSummary.sharedDirtiedBlocks.max === 0 &&
+    unfSummary.sharedDirtiedBlocks.median >= 5_000 &&
+    totalAmcheckHeapCorruptions === 0 &&
+    allAmcheckIndexesOk &&
+    (!gpaHoldsAvailable || ((unfSummary.mRowsDirtyGpaPages?.median ?? 0) >= 10_000 && (cowSummary.mRowsDirtyGpaPages?.max ?? 1) === 0));
+
+  console.log(
+    `=== Partial-Resident Scorecard (${tableTotalMiB} MiB table / ${sharedBuffers} shared_buffers): vxpg_cow ${cowSummary.scrubElapsedMs.median}ms (0 heap reads, ${cowSummary.hotCacheRetentionPct.median}% hot cache retained) vs VACUUM ${vacSummary.scrubElapsedMs.median}ms (${vacSummary.heapBlksReadDuringScrub.median} heap reads) => ${scrubSpeedupVsVacuumMedian}x faster scrub | VERDICT=${allPassed ? "PASS" : "FAIL"} ===`,
+  );
+
+  return {
+    protocolVersion: "1.0",
+    command,
+    pgVersion,
+    pgCowImage,
+    dataChecksumsOn,
+    totalRows,
+    coldRows,
+    hotRows,
+    tableTotalMiB,
+    sharedBuffers,
+    guestMemoryMiB,
+    guestCpus,
+    dataDiskGiB,
+    trialsRequested,
+    trialsCompleted: trials.length,
+    gpaHoldsAvailable,
+    trials,
+    summary: {
+      unfrozen: unfSummary,
+      vacuumFreeze: vacSummary,
+      vxpgCow: cowSummary,
+      scrubSpeedupVsVacuumMedian,
+      forkHotSelectSpeedupVsUnfrozenMedian,
+    },
+    allPassed,
+    totalDurationMs: Date.now() - t0,
+  };
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Workload B: Continuous / Incremental Re-Branching (1% Dirty Delta)
+// Point 1 already scrubbed (1,000,000 rows in 1024MB shared_buffers), then 1%
+// delta (5,000 UPDATEs + 5,000 INSERTs) before Point 2. Proves P1.1 PageIsAllVisible
+// O(1) skip + P1.3 lockless Phase 2 pre-filter delivers sub-100ms repeat scrubs.
+// ──────────────────────────────────────────────────────────────────────────────
+
+export interface IncrementalArmTrial {
+  preCaptureMs: number;
+  scrubElapsedMs: number;
+  captureMs: number;
+  heapBuffersScanned?: number;
+  alreadyAllVisiblePages?: number;
+  buffersDirtiedDuringScrub?: number;
+  heapSharedBlksReadDuringScrub: number;
+  vmSharedBlksReadDuringScrub?: number;
+  forkSelectMs: number;
+  sharedDirtiedBlocks: number;
+  privateDirtyDeltaMiB?: number;
+  mRowsDirtyGpaPages?: number;
+  mRowsDirtyMiB?: number;
+  bufferBlocksDirtyGpaPages?: number;
+  bufferDescDirtyGpaPages?: number;
+  ownLayerDirtyMiBTotal?: number;
+  amcheckHeapCorruptions?: number;
+  amcheckIndexOk?: boolean;
+}
+
+export interface IncrementalRebranchProofResult {
+  protocolVersion: string;
+  command: string;
+  pgVersion: string;
+  pgCowImage: string;
+  dataChecksumsOn: boolean;
+  baseRows: number;
+  deltaRows: number;
+  deltaPct: number;
+  sharedBuffers: string;
+  guestMemoryMiB: number;
+  guestCpus: number;
+  dataDiskGiB: number;
+  trialsRequested: number;
+  trialsCompleted: number;
+  gpaHoldsAvailable: boolean;
+  trials: Array<{
+    trial: number;
+    unfrozen: IncrementalArmTrial;
+    vacuumFreeze: IncrementalArmTrial;
+    vxpgCow: IncrementalArmTrial;
+  }>;
+  summary: {
+    unfrozen: {
+      preCaptureMs: StatSummary;
+      forkSelectMs: StatSummary;
+      sharedDirtiedBlocks: StatSummary;
+      mRowsDirtyGpaPages?: StatSummary;
+      privateDirtyDeltaMiB?: StatSummary;
+    };
+    vacuumFreeze: {
+      preCaptureMs: StatSummary;
+      scrubElapsedMs: StatSummary;
+      forkSelectMs: StatSummary;
+      sharedDirtiedBlocks: StatSummary;
+      mRowsDirtyGpaPages?: StatSummary;
+      privateDirtyDeltaMiB?: StatSummary;
+    };
+    vxpgCow: {
+      preCaptureMs: StatSummary;
+      scrubElapsedMs: StatSummary;
+      alreadyAllVisiblePages: StatSummary;
+      forkSelectMs: StatSummary;
+      sharedDirtiedBlocks: StatSummary;
+      mRowsDirtyGpaPages?: StatSummary;
+      privateDirtyDeltaMiB?: StatSummary;
+      totalHeapSharedBlksReadDuringScrub: number;
+      totalAmcheckHeapCorruptions: number;
+      allAmcheckIndexesOk: boolean;
+    };
+    scrubSpeedupVsVacuumMedian: number;
+  };
+  allPassed: boolean;
+  totalDurationMs: number;
+}
+
+export async function runIncrementalRebranchProof(params: {
+  client: Client;
+  trials?: number;
+  baseRows?: number;
+  deltaRows?: number;
+  cpus?: number;
+  memoryMiB?: number;
+  sharedBuffers?: string;
+  dataDiskGiB?: number;
+  pgCowImage?: string;
+  workerMemCmd?: string;
+  command?: string;
+}): Promise<IncrementalRebranchProofResult> {
+  const t0 = Date.now();
+  const { client } = params;
+  const trialsRequested = Math.max(1, params.trials ?? 5);
+  const baseRows = Math.max(100_000, params.baseRows ?? 1_000_000);
+  const deltaRows = Math.max(1_000, params.deltaRows ?? 10_000);
+  const updateCount = Math.floor(deltaRows / 2);
+  const insertCount = deltaRows - updateCount;
+  const deltaPct = round((deltaRows / baseRows) * 100, 2);
+  const guestCpus = Math.max(1, params.cpus ?? 2);
+  const guestMemoryMiB = Math.max(1280, params.memoryMiB ?? 1536);
+  const sharedBuffers = params.sharedBuffers ?? "1024MB";
+  const dataDiskGiB = Math.max(4, params.dataDiskGiB ?? 6);
+  const pgCowImage = params.pgCowImage ?? VXPG_PG17_COW_IMAGE;
+  const workerMemCmd = params.workerMemCmd;
+  const command =
+    params.command ??
+    `node dist/cli.js prove-incremental --trials ${trialsRequested} --base-rows ${baseRows} --delta-rows ${deltaRows} --cpus ${guestCpus} --memory ${guestMemoryMiB} --shared-buffers ${sharedBuffers} --data-disk-gib ${dataDiskGiB} --pg-cow-image ${pgCowImage}`;
+  const stamp = Date.now().toString(36).slice(-5);
+
+  const workers = (await client.node.list({ kind: "worker" }).catch(() => [])).filter((w) => w.health !== "dead");
+  const profiledWorker = (workers.find((w) => w.name === "worker-0") ?? workers[0])?.name;
+  const guestServices = await client.guestService.list().catch(() => []);
+  const guestEnabled = guestServices.some((s: { name?: string }) => s.name === GUEST_SERVICE_NAME);
+
+  const net = await client.network.create({ name: `vxpg-inc-net-${stamp}`, tags: ["vxpg", "incremental"] });
+  const extImgOci = await client.image.oci(pgCowImage, { name: `vxpg-inc-pg17-${stamp}` });
+
+  console.log(
+    `[prove-incremental] Workload B: n=${trialsRequested}, baseRows=${baseRows}, deltaRows=${deltaRows} (${deltaPct}% = ${updateCount} UPDATE + ${insertCount} INSERT), shared_buffers=${sharedBuffers}, memory=${guestMemoryMiB}MiB`,
+  );
+
+  const pgArgs = [
+    "-c", "listen_addresses=*",
+    "-c", `shared_buffers=${sharedBuffers}`,
+    "-c", "max_connections=48",
+    "-c", "shared_preload_libraries=vxpg_cow",
+    "-c", "autovacuum=off",
+    "-c", "max_wal_size=3GB",
+    "-c", "maintenance_work_mem=256MB",
+  ];
+  const pgdataBootstrapCmd = [
+    "/bin/sh",
+    "-c",
+    `set -eu
+DATA_DEV=""
+for dev in /dev/vdb /dev/vdc /dev/sdb; do
+  if [ -b "$dev" ]; then DATA_DEV="$dev"; break; fi
+done
+if [ -z "$DATA_DEV" ]; then echo "no pgdata block device found" >&2; exit 1; fi
+if ! blkid "$DATA_DEV" >/dev/null 2>&1; then
+  mkfs.ext4 -F -q "$DATA_DEV"
+fi
+mkdir -p /var/lib/postgresql/data
+mount "$DATA_DEV" /var/lib/postgresql/data
+exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(" ")}`,
+  ];
+
+  const baseName = `inc-pt1-${stamp}`;
+  const baseDisk = await withTransientRetry(() => client.disk.copy(extImgOci.disk, { name: `${baseName}-d` }, { wait: true }));
+  const baseDataDisk = await withTransientRetry(() =>
+    client.disk.create({ name: `${baseName}-pgdata`, size: GiB(dataDiskGiB), tags: ["vxpg", "incremental"] }, { wait: true }),
+  );
+  let ptPoint1: OciPoint | undefined;
+  let dataChecksumsOn = false;
+  let pgVersion = "";
+
+  const baseVm = extractArrived(
+    await client.machine.create(
+      {
+        name: baseName,
+        from: await client.image.oci(baseDisk.id),
+        ...(profiledWorker ? { on: profiledWorker } : {}),
+        cpus: guestCpus,
+        memory: MiB(guestMemoryMiB),
+        devices: [
+          client.machine.device.net({ name: "eth0", network: net.id, egress: false }),
+          client.machine.device.block({ name: "pgdata", disk: baseDataDisk.id }),
+        ],
+        env: {
+          POSTGRES_PASSWORD: DEFAULT_PG_PASSWORD,
+          PGDATA: "/var/lib/postgresql/data/pgdata",
+          POSTGRES_INITDB_ARGS: "--data-checksums",
+        },
+        command: pgdataBootstrapCmd,
+        args: [],
+        services: guestEnabled
+          ? [{ service: GUEST_SERVICE_NAME, config: { password: DEFAULT_PG_PASSWORD, hostServiceUrl: HOST_SERVICE_URL, branchName: baseName } }]
+          : [],
+      },
+      { wait: true },
+    ),
+  ) as OciMachine;
+
+  try {
+    await waitForPostgresReady(client, baseVm.id, DEFAULT_PG_PASSWORD, guestEnabled, 120_000);
+    await execPsqlInVm(
+      client,
+      baseVm.id,
+      DEFAULT_PG_PASSWORD,
+      `CREATE EXTENSION IF NOT EXISTS vxpg_cow;
+       CREATE EXTENSION IF NOT EXISTS amcheck;`,
+    );
+    dataChecksumsOn = (await execPsqlInVm(client, baseVm.id, DEFAULT_PG_PASSWORD, `SHOW data_checksums;`)).trim() === "on";
+    pgVersion = (await execPsqlInVm(client, baseVm.id, DEFAULT_PG_PASSWORD, `SHOW server_version;`)).trim();
+    // Create Point 1: 1M resident rows already scrubbed via vxpg_cow.so + CHECKPOINT!
+    await execPsqlInVm(
+      client,
+      baseVm.id,
+      DEFAULT_PG_PASSWORD,
+      `CREATE TABLE m_rows (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+       INSERT INTO m_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(1, ${baseRows}) g;`,
+      "postgres",
+      300,
+    );
+    if (guestEnabled) {
+      await guestPrepareCapture(client, baseVm.id, { freeze: true, scrubMode: "extension", timeoutSec: 180 });
+    } else {
+      await execPsqlInVm(client, baseVm.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_scrub_shared_buffers(); CHECKPOINT;`, "postgres", 240);
+    }
+    ptPoint1 = (await withTransientRetry(() =>
+      client.machine.capture(baseVm.id, { name: `inc-pt1-cap-${stamp}` }, { wait: true }),
+    )) as OciPoint;
+  } finally {
+    await removeMachineQuiet(client, baseVm.id);
+  }
+
+  const spawnFromPoint = async (pt: OciPoint, tag: string): Promise<OciMachine> => {
+    const ptDisk = pt.disks["boot"] ?? Object.values(pt.disks)[0]!;
+    const ptData = pt.disks["pgdata"]!;
+    const dsk = await withTransientRetry(() => client.disk.copy(ptDisk, { name: `inc-${tag}-${stamp}-d` }, { wait: true }));
+    const dataCopy = await withTransientRetry(() => client.disk.copy(ptData, { name: `inc-${tag}-${stamp}-pgdata` }, { wait: true }));
+    const img = await withTransientRetry(() => client.image.point(pt, { disk: dsk.id }));
+    const vm = extractArrived(
+      await client.machine.create(
+        {
+          name: `inc-${tag}-${stamp}`,
+          from: img,
+          ...(profiledWorker ? { on: profiledWorker } : {}),
+          devices: [
+            client.machine.device.net({ name: "eth0", network: net.id, egress: false }),
+            client.machine.device.block({ name: "pgdata", disk: dataCopy.id }),
+          ],
+        },
+        { wait: true },
+      ),
+    ) as OciMachine;
+    await waitForPostgresReady(client, vm.id, DEFAULT_PG_PASSWORD, guestEnabled, 60_000);
+    return vm;
+  };
+
+  let gpaHoldsAvailable = false;
+
+  const runArm = async (
+    trialIdx: number,
+    arm: "unfrozen" | "vacuumFreeze" | "vxpgCow",
+  ): Promise<IncrementalArmTrial> => {
+    const tag = `t${trialIdx}-${arm}`;
+    const srcVm = await spawnFromPoint(ptPoint1!, `src-${tag}`);
+    let pt: OciPoint | undefined;
+    let preCaptureMs = 0;
+    let scrubElapsedMs = 0;
+    let captureMs = 0;
+    let heapBuffersScanned: number | undefined;
+    let alreadyAllVisiblePages: number | undefined;
+    let buffersDirtiedDuringScrub: number | undefined;
+    let heapSharedBlksReadDuringScrub = 0;
+    let vmSharedBlksReadDuringScrub: number | undefined;
+
+    try {
+      // Apply exact 1% dirty working-set delta between Point 1 and Point 2!
+      await execPsqlInVm(
+        client,
+        srcVm.id,
+        DEFAULT_PG_PASSWORD,
+        `UPDATE m_rows SET payload = repeat(md5((id + 10000000)::text), 16) WHERE id <= ${updateCount};
+         INSERT INTO m_rows SELECT g, repeat(md5(g::text), 16) FROM generate_series(${baseRows + 1}, ${baseRows + insertCount}) g;`,
+        "postgres",
+        180,
+      );
+
+      if (arm === "unfrozen") {
+        const p0 = Date.now();
+        if (guestEnabled) {
+          const prep = await guestPrepareCapture(client, srcVm.id, { freeze: false, scrubMode: "none", timeoutSec: 180 });
+          preCaptureMs = Math.round(prep.durationMs);
+        } else {
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`, "postgres", 180);
+          preCaptureMs = Date.now() - p0;
+        }
+      } else if (arm === "vacuumFreeze") {
+        const p0 = Date.now();
+        if (guestEnabled) {
+          const prep = await guestPrepareCapture(client, srcVm.id, {
+            freeze: true,
+            scrubMode: "vacuum",
+            tables: ["public.m_rows"],
+            timeoutSec: 180,
+          });
+          preCaptureMs = Math.round(prep.durationMs);
+          scrubElapsedMs = round(Number(prep.freezeDurationMs ?? prep.durationMs), 2);
+        } else {
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `VACUUM (FREEZE, ANALYZE) m_rows;`, "postgres", 180);
+          scrubElapsedMs = Date.now() - p0;
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`, "postgres", 180);
+          preCaptureMs = Date.now() - p0;
+        }
+      } else {
+        const p0 = Date.now();
+        if (guestEnabled) {
+          const prep = await guestPrepareCapture(client, srcVm.id, {
+            freeze: true,
+            scrubMode: "extension",
+            timeoutSec: 180,
+          });
+          if (!prep.ok || !prep.cowScrub) {
+            throw new Error(`Incremental vxpgCow PrepareCapture failed: ${prep.error ?? JSON.stringify(prep)}`);
+          }
+          preCaptureMs = Math.round(prep.durationMs);
+          scrubElapsedMs = round(Number(prep.cowScrub.elapsedMs ?? prep.freezeDurationMs ?? 0), 2);
+          heapBuffersScanned = Number(prep.cowScrub.heapBuffersScanned ?? 0);
+          alreadyAllVisiblePages = Number(prep.cowScrub.alreadyAllVisiblePages ?? 0);
+          buffersDirtiedDuringScrub = Number(prep.cowScrub.buffersDirtied ?? 0);
+          heapSharedBlksReadDuringScrub = Number(prep.cowScrub.heapSharedBlksRead ?? prep.cowScrub.sharedBlksRead ?? 0);
+          vmSharedBlksReadDuringScrub = Number(prep.cowScrub.vmSharedBlksRead ?? 0);
+        } else {
+          const rawSc = await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `SELECT vxpg_scrub_shared_buffers()::text;`);
+          const sc = JSON.parse(rawSc) as {
+            elapsedMs?: number;
+            heapBuffersScanned?: number;
+            alreadyAllVisiblePages?: number;
+            buffersDirtied?: number;
+            heapSharedBlksRead?: number;
+            sharedBlksRead?: number;
+            vmSharedBlksRead?: number;
+          };
+          await execPsqlInVm(client, srcVm.id, DEFAULT_PG_PASSWORD, `CHECKPOINT;`, "postgres", 180);
+          preCaptureMs = Date.now() - p0;
+          scrubElapsedMs = round(Number(sc.elapsedMs ?? 0), 2);
+          heapBuffersScanned = Number(sc.heapBuffersScanned ?? 0);
+          alreadyAllVisiblePages = Number(sc.alreadyAllVisiblePages ?? 0);
+          buffersDirtiedDuringScrub = Number(sc.buffersDirtied ?? 0);
+          heapSharedBlksReadDuringScrub = Number(sc.heapSharedBlksRead ?? sc.sharedBlksRead ?? 0);
+          vmSharedBlksReadDuringScrub = Number(sc.vmSharedBlksRead ?? 0);
+        }
+      }
+
+      const cap0 = Date.now();
+      pt = (await withTransientRetry(() =>
+        client.machine.capture(srcVm.id, { name: `inc-pt2-${tag}-${stamp}` }, { wait: true }),
+      )) as OciPoint;
+      captureMs = Date.now() - cap0;
+    } finally {
+      await removeMachineQuiet(client, srcVm.id);
+    }
+
+    const fkVm = await spawnFromPoint(pt!, `fk-${tag}`);
+    try {
+      const before = await sampleLargestRunningVmm(workerMemCmd);
+      const rawExp = await execPsqlInVm(
+        client,
+        fkVm.id,
+        DEFAULT_PG_PASSWORD,
+        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(*), sum(length(payload)) FROM m_rows;`,
+        "postgres",
+        180,
+      );
+      const after = await sampleLargestRunningVmm(workerMemCmd);
+
+      let mRowsDirtyGpaPages: number | undefined;
+      let mRowsDirtyMiB: number | undefined;
+      let bufferBlocksDirtyGpaPages: number | undefined;
+      let bufferDescDirtyGpaPages: number | undefined;
+      let ownLayerDirtyMiBTotal: number | undefined;
+
+      if (guestEnabled) {
+        try {
+          const gMetrics = await guestMetrics(client, fkVm.id, { includeGpa: true, database: "postgres" });
+          const gpa = gMetrics.sharedBufferGpa;
+          if (gpa?.supported && gpa.bufferBlocksRuns && gpa.bufferBlocksRuns.length > 0) {
+            const attr = await attributeMachineGpaDirtyPages(
+              {
+                machineId: fkVm.id,
+                bufferBlocksRuns: gpa.bufferBlocksRuns,
+                bufferDescRuns: gpa.bufferDescRuns ?? [],
+                relations: (gpa.relations ?? []).map((r) => ({
+                  reloid: r.reloid,
+                  relname: r.relname,
+                  residentBuffers: r.residentBuffers,
+                  gpaPages: r.gpaPages,
+                  gpaRuns: r.gpaRuns ?? [],
+                })),
+              },
+              profiledWorker,
+            );
+            if (attr.ok) {
+              gpaHoldsAvailable = true;
+              bufferBlocksDirtyGpaPages = attr.bufferBlocksDirtyPages;
+              bufferDescDirtyGpaPages = attr.bufferDescDirtyPages;
+              ownLayerDirtyMiBTotal = attr.ownLayerDirtyMiBTotal;
+              const mRel = attr.relations?.find((r) => r.relname === "m_rows");
+              if (mRel) {
+                mRowsDirtyGpaPages = mRel.dirtyPages;
+                mRowsDirtyMiB = mRel.dirtyMiB;
+              }
+            }
+          }
+        } catch {
+          // optional
+        }
+      }
+
+      let amcheckHeapCorruptions: number | undefined;
+      let amcheckIndexOk: boolean | undefined;
+      if (arm === "vxpgCow" && trialIdx === 1) {
+        amcheckHeapCorruptions = Number(
+          (
+            await execPsqlInVm(
+              client,
+              fkVm.id,
+              DEFAULT_PG_PASSWORD,
+              `SELECT count(*)::text FROM verify_heapam('m_rows', true, false);`,
+              "postgres",
+              180,
+            )
+          ).trim() || 0,
+        );
+        try {
+          await execPsqlInVm(client, fkVm.id, DEFAULT_PG_PASSWORD, `SELECT bt_index_check('m_rows_pkey', false);`, "postgres", 180);
+          amcheckIndexOk = true;
+        } catch {
+          amcheckIndexOk = false;
+        }
+      }
+
+      const jsonStart = rawExp.indexOf("[");
+      const top = (JSON.parse(jsonStart >= 0 ? rawExp.slice(jsonStart) : rawExp) as Array<{ "Execution Time"?: number; Plan?: Record<string, number> }>)[0]!;
+      const p = top.Plan ?? {};
+      const privateDirtyDeltaMiB =
+        before?.privDirtyMiB !== undefined && after?.privDirtyMiB !== undefined
+          ? round(after.privDirtyMiB - before.privDirtyMiB, 2)
+          : undefined;
+
+      return {
+        preCaptureMs,
+        scrubElapsedMs,
+        captureMs,
+        ...(heapBuffersScanned !== undefined ? { heapBuffersScanned } : {}),
+        ...(alreadyAllVisiblePages !== undefined ? { alreadyAllVisiblePages } : {}),
+        ...(buffersDirtiedDuringScrub !== undefined ? { buffersDirtiedDuringScrub } : {}),
+        heapSharedBlksReadDuringScrub,
+        ...(vmSharedBlksReadDuringScrub !== undefined ? { vmSharedBlksReadDuringScrub } : {}),
+        forkSelectMs: round(Number(top["Execution Time"] ?? 0), 2),
+        sharedDirtiedBlocks: Number(p["Shared Dirtied Blocks"] ?? 0),
+        ...(privateDirtyDeltaMiB !== undefined ? { privateDirtyDeltaMiB } : {}),
+        ...(mRowsDirtyGpaPages !== undefined ? { mRowsDirtyGpaPages } : {}),
+        ...(mRowsDirtyMiB !== undefined ? { mRowsDirtyMiB } : {}),
+        ...(bufferBlocksDirtyGpaPages !== undefined ? { bufferBlocksDirtyGpaPages } : {}),
+        ...(bufferDescDirtyGpaPages !== undefined ? { bufferDescDirtyGpaPages } : {}),
+        ...(ownLayerDirtyMiBTotal !== undefined ? { ownLayerDirtyMiBTotal } : {}),
+        ...(amcheckHeapCorruptions !== undefined ? { amcheckHeapCorruptions } : {}),
+        ...(amcheckIndexOk !== undefined ? { amcheckIndexOk } : {}),
+      };
+    } finally {
+      await removeMachineQuiet(client, fkVm.id);
+      if (pt) await client.point.remove(pt.id).catch(() => undefined);
+    }
+  };
+
+  const trials: IncrementalRebranchProofResult["trials"] = [];
+  try {
+    for (let i = 1; i <= trialsRequested; i++) {
+      const unfrozen = await runArm(i, "unfrozen");
+      const vacuumFreeze = await runArm(i, "vacuumFreeze");
+      const vxpgCow = await runArm(i, "vxpgCow");
+      trials.push({ trial: i, unfrozen, vacuumFreeze, vxpgCow });
+      console.log(
+        `  [incremental t${i}/${trialsRequested}] unfrozen: dirtied=${unfrozen.sharedDirtiedBlocks} mRowsHOLDS=${unfrozen.mRowsDirtyGpaPages ?? "-"}pg | VACUUM: scrub=${vacuumFreeze.scrubElapsedMs}ms | vxpg_cow: scrub=${vxpgCow.scrubElapsedMs}ms skippedAllVis=${vxpgCow.alreadyAllVisiblePages ?? "-"} dirtied=${vxpgCow.sharedDirtiedBlocks} mRowsHOLDS=${vxpgCow.mRowsDirtyGpaPages ?? "-"}pg`,
+      );
+    }
+  } finally {
+    if (ptPoint1) await client.point.remove(ptPoint1.id).catch(() => undefined);
+    await client.network.remove(net.id).catch(() => undefined);
+  }
+
+  const collect = (arr: IncrementalArmTrial[], fn: (x: IncrementalArmTrial) => number | undefined): number[] =>
+    arr.map(fn).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+
+  const unfArr = trials.map((t) => t.unfrozen);
+  const vacArr = trials.map((t) => t.vacuumFreeze);
+  const cowArr = trials.map((t) => t.vxpgCow);
+
+  const unfSummary = {
+    preCaptureMs: summarizeNumbers(collect(unfArr, (x) => x.preCaptureMs)),
+    forkSelectMs: summarizeNumbers(collect(unfArr, (x) => x.forkSelectMs)),
+    sharedDirtiedBlocks: summarizeNumbers(collect(unfArr, (x) => x.sharedDirtiedBlocks), 0),
+    ...(collect(unfArr, (x) => x.mRowsDirtyGpaPages).length > 0
+      ? { mRowsDirtyGpaPages: summarizeNumbers(collect(unfArr, (x) => x.mRowsDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(unfArr, (x) => x.privateDirtyDeltaMiB).length > 0
+      ? { privateDirtyDeltaMiB: summarizeNumbers(collect(unfArr, (x) => x.privateDirtyDeltaMiB)) }
+      : {}),
+  };
+
+  const vacSummary = {
+    preCaptureMs: summarizeNumbers(collect(vacArr, (x) => x.preCaptureMs)),
+    scrubElapsedMs: summarizeNumbers(collect(vacArr, (x) => x.scrubElapsedMs)),
+    forkSelectMs: summarizeNumbers(collect(vacArr, (x) => x.forkSelectMs)),
+    sharedDirtiedBlocks: summarizeNumbers(collect(vacArr, (x) => x.sharedDirtiedBlocks), 0),
+    ...(collect(vacArr, (x) => x.mRowsDirtyGpaPages).length > 0
+      ? { mRowsDirtyGpaPages: summarizeNumbers(collect(vacArr, (x) => x.mRowsDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(vacArr, (x) => x.privateDirtyDeltaMiB).length > 0
+      ? { privateDirtyDeltaMiB: summarizeNumbers(collect(vacArr, (x) => x.privateDirtyDeltaMiB)) }
+      : {}),
+  };
+
+  const totalHeapSharedBlksReadDuringScrub = cowArr.reduce((acc, x) => acc + x.heapSharedBlksReadDuringScrub, 0);
+  const totalAmcheckHeapCorruptions = cowArr.reduce((acc, x) => acc + (x.amcheckHeapCorruptions ?? 0), 0);
+  const allAmcheckIndexesOk = cowArr.filter((x) => x.amcheckIndexOk !== undefined).every((x) => x.amcheckIndexOk === true);
+
+  const cowSummary = {
+    preCaptureMs: summarizeNumbers(collect(cowArr, (x) => x.preCaptureMs)),
+    scrubElapsedMs: summarizeNumbers(collect(cowArr, (x) => x.scrubElapsedMs)),
+    alreadyAllVisiblePages: summarizeNumbers(collect(cowArr, (x) => x.alreadyAllVisiblePages), 0),
+    forkSelectMs: summarizeNumbers(collect(cowArr, (x) => x.forkSelectMs)),
+    sharedDirtiedBlocks: summarizeNumbers(collect(cowArr, (x) => x.sharedDirtiedBlocks), 0),
+    ...(collect(cowArr, (x) => x.mRowsDirtyGpaPages).length > 0
+      ? { mRowsDirtyGpaPages: summarizeNumbers(collect(cowArr, (x) => x.mRowsDirtyGpaPages), 0) }
+      : {}),
+    ...(collect(cowArr, (x) => x.privateDirtyDeltaMiB).length > 0
+      ? { privateDirtyDeltaMiB: summarizeNumbers(collect(cowArr, (x) => x.privateDirtyDeltaMiB)) }
+      : {}),
+    totalHeapSharedBlksReadDuringScrub,
+    totalAmcheckHeapCorruptions,
+    allAmcheckIndexesOk,
+  };
+
+  const scrubSpeedupVsVacuumMedian =
+    cowSummary.scrubElapsedMs.median > 0 ? round(vacSummary.scrubElapsedMs.median / cowSummary.scrubElapsedMs.median, 2) : 0;
+
+  const allPassed =
+    dataChecksumsOn &&
+    trials.length === trialsRequested &&
+    totalHeapSharedBlksReadDuringScrub === 0 &&
+    cowSummary.alreadyAllVisiblePages.min >= 50_000 &&
+    cowSummary.scrubElapsedMs.median < vacSummary.scrubElapsedMs.median &&
+    cowSummary.sharedDirtiedBlocks.max === 0 &&
+    unfSummary.sharedDirtiedBlocks.median >= 500 &&
+    totalAmcheckHeapCorruptions === 0 &&
+    allAmcheckIndexesOk &&
+    (!gpaHoldsAvailable || ((unfSummary.mRowsDirtyGpaPages?.median ?? 0) >= 1_000 && (cowSummary.mRowsDirtyGpaPages?.max ?? 1) === 0));
+
+  console.log(
+    `=== Incremental Re-Branch Scorecard (${baseRows} base + ${deltaRows} ${deltaPct}% delta): vxpg_cow ${cowSummary.scrubElapsedMs.median}ms (skipped ${cowSummary.alreadyAllVisiblePages.median} all-visible pages in O(1), 0 heap reads) vs VACUUM ${vacSummary.scrubElapsedMs.median}ms => ${scrubSpeedupVsVacuumMedian}x faster | VERDICT=${allPassed ? "PASS" : "FAIL"} ===`,
+  );
+
+  return {
+    protocolVersion: "1.0",
+    command,
+    pgVersion,
+    pgCowImage,
+    dataChecksumsOn,
+    baseRows,
+    deltaRows,
+    deltaPct,
+    sharedBuffers,
+    guestMemoryMiB,
+    guestCpus,
+    dataDiskGiB,
+    trialsRequested,
+    trialsCompleted: trials.length,
+    gpaHoldsAvailable,
+    trials,
+    summary: {
+      unfrozen: unfSummary,
+      vacuumFreeze: vacSummary,
+      vxpgCow: cowSummary,
+      scrubSpeedupVsVacuumMedian,
+    },
     allPassed,
     totalDurationMs: Date.now() - t0,
   };

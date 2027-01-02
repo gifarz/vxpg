@@ -138,10 +138,17 @@ jobs:
             console.log("POST_SCRUB_SCAN_OK", { dirtied, hits: j["Shared Hit Blocks"] });
           ' "$EXP"
 
-          # Verify Visibility Map settling + in-place pg_class.relallvisible update enables natural
+          # Verify Visibility Map settling + in-place pg_class.relallvisible/reltuples update enables natural
           # zero-Heap-Fetch Index-Only Scan WITHOUT VACUUM and WITHOUT post-fork ANALYZE!
           REL_AV=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
             "SELECT relallvisible::text FROM pg_class WHERE relname = 'app_items';")
+          REL_TUPS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SELECT reltuples::bigint::text FROM pg_class WHERE relname = 'app_items';")
+          # Repeat scrub with include_shared=false must skip already-PD_ALL_VISIBLE pages in O(1)
+          # and skip shared global catalogs cleanly.
+          REPEAT_SCRUB=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -tAc \
+            "SELECT vxpg_scrub_shared_buffers(false)::text;")
+          echo "appdb repeat scrub(false): $REPEAT_SCRUB"
           IOS=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -X -q -tA \
             -c "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT count(id) FROM app_items;")
           PM=$(docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -X -q -tA \
@@ -152,8 +159,10 @@ jobs:
           node -e '
             const appScrub = JSON.parse(process.argv[1]);
             const relAllVisible = Number(process.argv[2]);
-            const plan = JSON.parse(process.argv[3])[0].Plan;
-            const pm = JSON.parse(process.argv[4]);
+            const relTuples = Number(process.argv[3]);
+            const repeatScrub = JSON.parse(process.argv[4]);
+            const plan = JSON.parse(process.argv[5])[0].Plan;
+            const pm = JSON.parse(process.argv[6]);
             const findIos = (n) => {
               if (!n) return undefined;
               if (n["Node Type"] === "Index Only Scan") return n;
@@ -164,14 +173,20 @@ jobs:
             const hf = iosNode ? iosNode["Heap Fetches"] : undefined;
             if ((appScrub.visibilityMapPagesSet ?? 0) <= 0) throw new Error("expected visibilityMapPagesSet > 0, got " + appScrub.visibilityMapPagesSet);
             if ((appScrub.relallvisibleUpdates ?? 0) <= 0) throw new Error("expected relallvisibleUpdates > 0, got " + appScrub.relallvisibleUpdates);
+            if (appScrub.heapSharedBlksRead !== 0) throw new Error("expected heapSharedBlksRead === 0, got " + appScrub.heapSharedBlksRead);
+            if (typeof appScrub.vmSharedBlksRead !== "number") throw new Error("expected numeric vmSharedBlksRead");
             if (relAllVisible <= 0) throw new Error("expected pg_class.relallvisible > 0 WITHOUT ANALYZE, got " + relAllVisible);
+            if (relTuples < 10000) throw new Error("expected pg_class.reltuples populated (>=10000) WITHOUT ANALYZE, got " + relTuples);
             if ((appScrub.sharedCatalogBuffersScanned ?? 0) <= 0) throw new Error("expected sharedCatalogBuffersScanned > 0");
+            if ((repeatScrub.alreadyAllVisiblePages ?? 0) <= 0) throw new Error("expected alreadyAllVisiblePages > 0 on repeat scrub");
+            if ((repeatScrub.sharedCatalogBuffersScanned ?? 0) !== 0) throw new Error("expected sharedCatalogBuffersScanned === 0 when include_shared=false");
             if (!iosNode || hf !== 0) throw new Error("expected natural Index Only Scan WITHOUT ANALYZE with Heap Fetches === 0, got plan=" + JSON.stringify(plan));
-            if (pm.supported && pm.bufferBlocks.softDirtyPages !== 0) {
+            if (typeof pm.softDirtySupported !== "boolean") throw new Error("expected boolean softDirtySupported in pagemap breakdown");
+            if (pm.supported && pm.softDirtySupported && pm.bufferBlocks.softDirtyPages !== 0) {
               throw new Error("expected 0 BufferBlocks soft-dirty pages after scrub, got " + pm.bufferBlocks.softDirtyPages);
             }
-            console.log("ZERO_ANALYZE_VM_IOS_AND_PAGEMAP_OK", { vmPagesSet: appScrub.visibilityMapPagesSet, relallvisibleUpdates: appScrub.relallvisibleUpdates, relAllVisible, sharedCat: appScrub.sharedCatalogBuffersScanned, heapFetches: hf, pagemap: pm });
-          ' "$APP_SCRUB" "$REL_AV" "$IOS" "$PM"
+            console.log("ZERO_ANALYZE_VM_IOS_AND_PAGEMAP_OK", { vmPagesSet: appScrub.visibilityMapPagesSet, relallvisibleUpdates: appScrub.relallvisibleUpdates, relAllVisible, relTuples, alreadyAllVisibleOnRepeat: repeatScrub.alreadyAllVisiblePages, vmSharedBlksRead: appScrub.vmSharedBlksRead, sharedCat: appScrub.sharedCatalogBuffersScanned, heapFetches: hf, pagemap: pm });
+          ' "$APP_SCRUB" "$REL_AV" "$REL_TUPS" "$REPEAT_SCRUB" "$IOS" "$PM"
 
           # Verify B-tree leaf + PG17 deduplicated posting-list LP_DEAD hint-bit scrubbing after DELETE without VACUUM
           docker exec -e PGPASSWORD=vxpg vxpg-cow-ci psql -U postgres -d appdb -v ON_ERROR_STOP=1 -c \

@@ -8,7 +8,12 @@ on:
         required: false
         default: "latest"
       run_headline_n10:
-        description: "Run pre-registered n=10 headline proof (Unfrozen vs VACUUM FREEZE vs vxpg_cow.so + 6 external oracles + 5 negative controls)"
+        description: "Run pre-registered n=10 headline proof + 2 GiB scale check"
+        required: false
+        type: boolean
+        default: true
+      run_killer_regimes:
+        description: "Run Workload A (1.2 GiB partial-resident / 256MB RAM) + Workload B (1% incremental re-branching)"
         required: false
         type: boolean
         default: true
@@ -247,6 +252,136 @@ jobs:
             /tmp/ci-headline-n10.log
             /tmp/ci-headline-scale2g.json
             /tmp/ci-headline-scale2g.log
+          if-no-files-found: ignore
+
+  live-killer-regimes:
+    name: "Live Killer Regimes (1.2 GiB Partial-Resident + 1% Incremental Re-Branch)"
+    if: (github.event_name == 'workflow_dispatch' && inputs.run_killer_regimes == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: |
+            services/ebpf/go.sum
+
+      - name: Build vxpg control plane and eBPF + /dev/virtax-control probe
+        run: |
+          npm ci
+          npm run build
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
+          make -C services/ebpf all
+
+      - name: Bootstrap stock virtax 0.1.30 cluster on live KVM runner
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
+        run: |
+          chmod +x scripts/ci-bootstrap-virtax.sh
+          ./scripts/ci-bootstrap-virtax.sh "$IMAGE_TAG" "$HOME/virtax-ci"
+
+      - name: Start /dev/virtax-control + eBPF probe
+        run: |
+          set -a
+          source "$HOME/virtax-ci/env.sh"
+          set +a
+          sudo ./services/ebpf/vxpg-tap-probe \
+            --bpf-obj "$PWD/services/ebpf/vxpg_tap.bpf.o" \
+            --listen 127.0.0.1:9464 \
+            --pin /sys/fs/bpf/vxpg_tap_stats \
+            --stats-file /run/vxpg-tap-stats.json \
+            --virtax-control-file /run/vxpg-virtax-control.json \
+            --admin-token "$VXPG_TAP_ADMIN_TOKEN" \
+            >/tmp/vxpg-tap-probe.log 2>&1 &
+          sleep 1
+          curl -fsS http://127.0.0.1:9464/health
+          echo ""
+
+      - name: Run Workload A (1.2 GiB Partial-Resident / 256MB shared_buffers) + Workload B (1% Incremental Re-Branching)
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
+        run: |
+          set -euo pipefail
+          set -a
+          source "$HOME/virtax-ci/env.sh"
+          set +a
+          export PATH="$HOME/.local/bin:$HOME/.virtax/bin:$PATH"
+          export VXPG_TAP_PROBE_URL="http://127.0.0.1:9464"
+          export VXPG_ENVIRONMENT="GitHub Actions ubuntu-26.04 L1 KVM ($(uname -r), $(nproc) vCPU, $(free -g | awk '/Mem:/{print $2}') GiB RAM)"
+          REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+
+          node dist/cli.js prove-partial-resident \
+            --trials 3 \
+            --total-rows 2100000 \
+            --hot-rows 260000 \
+            --cpus 2 \
+            --memory 1024 \
+            --shared-buffers 256MB \
+            --data-disk-gib 6 \
+            --pg-cow-image "ghcr.io/${REPO_LC}/pg17:${IMAGE_TAG}" \
+            --worker-mem-cmd "cat /proc/meminfo" \
+            --out /tmp/ci-partial-resident.json | tee /tmp/ci-partial-resident.log
+
+          jq -e '
+            .partialResidentProof |
+            .allPassed == true and
+            .dataChecksumsOn == true and
+            .trialsCompleted == 3 and
+            .tableTotalMiB >= 900 and
+            .summary.vxpgCow.totalHeapBlksReadDuringScrub == 0 and
+            .summary.vacuumFreeze.heapBlksReadDuringScrub.median >= 50000 and
+            .summary.vxpgCow.hotCacheRetentionPct.min >= 95 and
+            .summary.vxpgCow.sharedDirtiedBlocks.max == 0 and
+            .summary.vxpgCow.mRowsDirtyGpaPages.max == 0 and
+            .summary.vxpgCow.totalAmcheckHeapCorruptions == 0 and
+            .summary.vxpgCow.allAmcheckIndexesOk == true
+          ' /tmp/ci-partial-resident.json >/dev/null
+
+          node dist/cli.js prove-incremental \
+            --trials 5 \
+            --base-rows 1000000 \
+            --delta-rows 10000 \
+            --cpus 2 \
+            --memory 1536 \
+            --shared-buffers 1024MB \
+            --data-disk-gib 4 \
+            --pg-cow-image "ghcr.io/${REPO_LC}/pg17:${IMAGE_TAG}" \
+            --worker-mem-cmd "cat /proc/meminfo" \
+            --out /tmp/ci-incremental.json | tee /tmp/ci-incremental.log
+
+          jq -e '
+            .incrementalRebranchProof |
+            .allPassed == true and
+            .dataChecksumsOn == true and
+            .trialsCompleted == 5 and
+            .summary.vxpgCow.totalHeapSharedBlksReadDuringScrub == 0 and
+            .summary.vxpgCow.alreadyAllVisiblePages.min >= 50000 and
+            .summary.vxpgCow.sharedDirtiedBlocks.max == 0 and
+            .summary.vxpgCow.mRowsDirtyGpaPages.max == 0 and
+            .summary.vxpgCow.totalAmcheckHeapCorruptions == 0 and
+            .summary.vxpgCow.allAmcheckIndexesOk == true
+          ' /tmp/ci-incremental.json >/dev/null
+
+      - name: Upload killer regimes proof artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-virtax-killer-regimes-${{ github.run_id }}
+          path: |
+            /tmp/ci-partial-resident.json
+            /tmp/ci-partial-resident.log
+            /tmp/ci-incremental.json
+            /tmp/ci-incremental.log
           if-no-files-found: ignore
 
   live-kvm-proof:
@@ -514,7 +649,7 @@ jobs:
           if-no-files-found: ignore
 
   live-density50:
-    name: "Live 50-Branch Warm CoW Density Proof (25.6 GiB Virtual on 16 GiB L1 KVM · 0.1.29 put_away)"
+    name: "Live 50-Branch Warm CoW Density Proof (25.6 GiB Virtual on 16 GiB L1 KVM · 0.1.30 put_away)"
     if: (github.event_name == 'workflow_dispatch' && inputs.run_density50 == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 35
@@ -542,7 +677,7 @@ jobs:
           sudo apt-get install -y -qq clang llvm libbpf-dev linux-libc-dev
           make -C services/ebpf all
 
-      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.29 put_away + keep=2200MiB + overcommit=2.0)
+      - name: Bootstrap stock virtax cluster on live KVM runner (0.1.30 put_away + keep=2200MiB + overcommit=2.0)
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
           VXPG_ENABLE_PUT_AWAY: "1"

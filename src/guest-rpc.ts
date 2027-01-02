@@ -114,14 +114,18 @@ export interface CowScrubResult {
   databasesScrubbed?: string[];
   buffersScanned?: number;
   heapBuffersScanned?: number;
+  alreadyAllVisiblePages?: number;
   sharedCatalogBuffersScanned?: number;
   sharedCatalogBuffersDirtied?: number;
   buffersDirtied?: number;
   buffersSkippedEvicted?: number;
   buffersSkippedRewrite?: number;
   sharedBlksRead?: number;
+  heapSharedBlksRead?: number;
+  vmSharedBlksRead?: number;
   tuplesHinted?: number;
   visibilityMapPagesSet?: number;
+  relallvisibleUpdates?: number;
   indexPagesScanned?: number;
   indexTuplesHinted?: number;
   postingListsHinted?: number;

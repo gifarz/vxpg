@@ -36,12 +36,15 @@ type cowScrubResult struct {
 	DatabasesScrubbed           []string `json:"databasesScrubbed,omitempty"`
 	BuffersScanned              int64    `json:"buffersScanned,omitempty"`
 	HeapBuffersScanned          int64    `json:"heapBuffersScanned,omitempty"`
+	AlreadyAllVisiblePages      int64    `json:"alreadyAllVisiblePages,omitempty"`
 	SharedCatalogBuffersScanned int64    `json:"sharedCatalogBuffersScanned,omitempty"`
 	SharedCatalogBuffersDirtied int64    `json:"sharedCatalogBuffersDirtied,omitempty"`
 	BuffersDirtied              int64    `json:"buffersDirtied,omitempty"`
 	BuffersSkippedEvicted       int64    `json:"buffersSkippedEvicted,omitempty"`
 	BuffersSkippedRewrite       int64    `json:"buffersSkippedRewrite,omitempty"`
 	SharedBlksRead              int64    `json:"sharedBlksRead"`
+	HeapSharedBlksRead          int64    `json:"heapSharedBlksRead"`
+	VmSharedBlksRead            int64    `json:"vmSharedBlksRead,omitempty"`
 	TuplesHinted                int64    `json:"tuplesHinted,omitempty"`
 	VisibilityMapPagesSet       int64    `json:"visibilityMapPagesSet,omitempty"`
 	RelallvisibleUpdates        int64    `json:"relallvisibleUpdates,omitempty"`
@@ -247,9 +250,13 @@ func runCowExtensionScrub(ctx context.Context, password string) (*cowScrubResult
 			}
 
 			var raw string
-			if scrubErr := conn.QueryRow(ctx, "SELECT vxpg_scrub_shared_buffers()::text").Scan(&raw); scrubErr != nil {
-				outcomes[idx] = dbScrubOutcome{db: db, installed: true, err: fmt.Errorf("vxpg_scrub_shared_buffers in db %s: %w", db, scrubErr)}
-				return
+			includeShared := idx == 0
+			if scrubErr := conn.QueryRow(ctx, "SELECT vxpg_scrub_shared_buffers($1)::text", includeShared).Scan(&raw); scrubErr != nil {
+				// Backward-compatible fallback for older 0-arg vxpg_cow--0.1.sql builds.
+				if scrubErr2 := conn.QueryRow(ctx, "SELECT vxpg_scrub_shared_buffers()::text").Scan(&raw); scrubErr2 != nil {
+					outcomes[idx] = dbScrubOutcome{db: db, installed: true, err: fmt.Errorf("vxpg_scrub_shared_buffers in db %s: %w", db, scrubErr)}
+					return
+				}
 			}
 			var one cowScrubResult
 			if decErr := json.Unmarshal([]byte(raw), &one); decErr != nil {
@@ -277,12 +284,15 @@ func runCowExtensionScrub(ctx context.Context, password string) (*cowScrubResult
 			agg.BuffersScanned = one.BuffersScanned
 		}
 		agg.HeapBuffersScanned += one.HeapBuffersScanned
+		agg.AlreadyAllVisiblePages += one.AlreadyAllVisiblePages
 		agg.SharedCatalogBuffersScanned += one.SharedCatalogBuffersScanned
 		agg.SharedCatalogBuffersDirtied += one.SharedCatalogBuffersDirtied
 		agg.BuffersDirtied += one.BuffersDirtied
 		agg.BuffersSkippedEvicted += one.BuffersSkippedEvicted
 		agg.BuffersSkippedRewrite += one.BuffersSkippedRewrite
 		agg.SharedBlksRead += one.SharedBlksRead
+		agg.HeapSharedBlksRead += one.HeapSharedBlksRead
+		agg.VmSharedBlksRead += one.VmSharedBlksRead
 		agg.TuplesHinted += one.TuplesHinted
 		agg.VisibilityMapPagesSet += one.VisibilityMapPagesSet
 		agg.RelallvisibleUpdates += one.RelallvisibleUpdates

@@ -1,7 +1,7 @@
 -- complain if script is sourced in psql, rather than via CREATE EXTENSION
 \echo Use "CREATE EXTENSION vxpg_cow" to load this file. \quit
 
-CREATE FUNCTION vxpg_scrub_shared_buffers()
+CREATE FUNCTION vxpg_scrub_shared_buffers(include_shared boolean DEFAULT true)
 RETURNS json
 AS 'MODULE_PATHNAME', 'vxpg_scrub_shared_buffers'
 LANGUAGE C VOLATILE STRICT;

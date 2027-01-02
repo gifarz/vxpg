@@ -2962,8 +2962,16 @@ export async function startProxy(opts: ProxyOptions): Promise<RunningProxy> {
       }
 
       if (req.method === "POST" && url.pathname === "/api/branch") {
-        const body = JSON.parse(await readBody(req)) as { parent: string; child: string };
-        const result = await forkBranch(client, store, body.parent, body.child);
+        const body = JSON.parse(await readBody(req)) as {
+          parent: string;
+          child: string;
+          freeze?: boolean;
+          scrubMode?: "auto" | "extension" | "vacuum" | "none";
+        };
+        const result = await forkBranch(client, store, body.parent, body.child, {
+          freeze: body.freeze !== false && body.scrubMode !== "none",
+          scrubMode: body.scrubMode ?? (body.freeze === false ? "none" : "auto"),
+        });
         emit({
           type: "branch",
           branch: body.child,

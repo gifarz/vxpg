@@ -128,12 +128,14 @@ typedef struct VxpgCowShmem
 	pg_atomic_uint64 client_auth_reseeds;
 	pg_atomic_uint64 last_buffers_scanned;
 	pg_atomic_uint64 last_heap_buffers_scanned;
+	pg_atomic_uint64 last_already_all_visible_pages;
 	pg_atomic_uint64 last_shared_catalog_buffers_scanned;
 	pg_atomic_uint64 last_shared_catalog_buffers_dirtied;
 	pg_atomic_uint64 last_buffers_dirtied;
 	pg_atomic_uint64 last_buffers_skipped_evicted;
 	pg_atomic_uint64 last_buffers_skipped_rewrite;
 	pg_atomic_uint64 last_shared_blks_read;
+	pg_atomic_uint64 last_vm_shared_blks_read;
 	pg_atomic_uint64 last_tuples_hinted;
 	pg_atomic_uint64 last_vm_pages_set;
 	pg_atomic_uint64 last_vm_skipped_lsn_changed;
@@ -169,6 +171,7 @@ static VxpgCowShmem *vxpg_shmem = NULL;
 static volatile uint64 *vxpg_mmap_epoch = NULL;
 static uint64 local_fork_epoch = 0;
 static uint64 local_crypto_epoch = 0;
+static int	vxpg_soft_dirty_support = -1;	/* -1=untested, 0=unsupported, 1=supported */
 
 /* Test-only fault-injection GUCs (all default false) for negative-control verification. */
 static bool vxpg_fault_skip_hint_scrub = false;
@@ -390,12 +393,14 @@ vxpg_shmem_startup(void)
 		pg_atomic_init_u64(&vxpg_shmem->client_auth_reseeds, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_buffers_scanned, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_heap_buffers_scanned, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_already_all_visible_pages, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_shared_catalog_buffers_scanned, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_shared_catalog_buffers_dirtied, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_buffers_dirtied, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_buffers_skipped_evicted, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_buffers_skipped_rewrite, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_shared_blks_read, 0);
+		pg_atomic_init_u64(&vxpg_shmem->last_vm_shared_blks_read, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_tuples_hinted, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_vm_pages_set, 0);
 		pg_atomic_init_u64(&vxpg_shmem->last_vm_skipped_lsn_changed, 0);
@@ -804,6 +809,7 @@ vxpg_heap_tid_is_resident_dead(Relation heapRel,
 Datum
 vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 {
+	bool		include_shared = (PG_NARGS() >= 1 && !PG_ARGISNULL(0)) ? PG_GETARG_BOOL(0) : true;
 	TimestampTz t0;
 	TimestampTz t1;
 	int64		elapsed_us;
@@ -817,6 +823,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	Size		pages_len = 0;
 	uint64		buffers_scanned = 0;
 	uint64		heap_buffers_scanned = 0;
+	uint64		already_all_visible_pages = 0;
 	uint64		shared_catalog_buffers_scanned = 0;
 	uint64		shared_catalog_buffers_dirtied = 0;
 	uint64		buffers_dirtied = 0;
@@ -831,6 +838,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	uint64		posting_lists_hinted = 0;
 	uint64		relations_visited = 0;
 	uint64		shared_blks_read = 0;
+	uint64		vm_shared_blks_read = 0;
 	Snapshot	snap;
 	Size		idx = 0;
 	StringInfoData out;
@@ -875,6 +883,8 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		uint8		entry_kind = 0;
 
 		if (classForm->relpersistence == RELPERSISTENCE_TEMP)
+			continue;
+		if (classForm->relisshared && !include_shared)
 			continue;
 
 		rfn = classForm->relfilenode;
@@ -940,8 +950,10 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	{
 		BufferDesc *bufHdr;
 #if PG_VERSION_NUM >= 190000
+		uint64		raw_state;
 		uint64		buf_state;
 #else
+		uint32		raw_state;
 		uint32		buf_state;
 #endif
 		BufferTag	tag;
@@ -951,6 +963,22 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 		CHECK_FOR_INTERRUPTS();
 
 		bufHdr = GetBufferDescriptor(i);
+		buffers_scanned++;
+
+		/* Lockless pre-filter: skip empty, in-I/O, or other-DB descriptors before taking LockBufHdr. */
+#if PG_VERSION_NUM >= 190000
+		raw_state = pg_atomic_read_u64(&bufHdr->state);
+#else
+		raw_state = pg_atomic_read_u32(&bufHdr->state);
+#endif
+		if ((raw_state & (BM_VALID | BM_TAG_VALID | BM_IO_IN_PROGRESS)) !=
+			(BM_VALID | BM_TAG_VALID))
+			continue;
+		pg_read_barrier();
+		if (bufHdr->tag.dbOid != MyDatabaseId &&
+			!(include_shared && bufHdr->tag.dbOid == InvalidOid))
+			continue;
+
 		buf_state = LockBufHdr(bufHdr);
 		tag = bufHdr->tag;
 #if PG_VERSION_NUM >= 190000
@@ -958,13 +986,12 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 #else
 		UnlockBufHdr(bufHdr, buf_state);
 #endif
-		buffers_scanned++;
 
 		if ((buf_state & (BM_VALID | BM_TAG_VALID | BM_IO_IN_PROGRESS)) !=
 			(BM_VALID | BM_TAG_VALID))
 			continue;
 		if (tag.dbOid != MyDatabaseId &&
-			!(tag.dbOid == InvalidOid && tag.spcOid == GLOBALTABLESPACE_OID))
+			!(include_shared && tag.dbOid == InvalidOid && tag.spcOid == GLOBALTABLESPACE_OID))
 			continue;
 		if (BufTagGetForkNum(&tag) != MAIN_FORKNUM)
 			continue;
@@ -1050,9 +1077,12 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 									  !RecoveryInProgress() &&
 									  (rel->rd_rel->relkind == RELKIND_RELATION ||
 									   rel->rd_rel->relkind == RELKIND_MATVIEW));
+			bool		rel_needs_wal = RelationNeedsWAL(rel);
 			TransactionId oldestXmin = can_set_vm ? GetOldestNonRemovableTransactionId(rel) : InvalidTransactionId;
 			Buffer		vmbuf = InvalidBuffer;
 			uint64		rel_vm_pages_set = 0;
+			uint64		rel_live_tuples = 0;
+			uint64		rel_sampled_blocks = 0;
 
 			if (rel->rd_rel->relam != HEAP_TABLE_AM_OID ||
 				(rel->rd_rel->relkind != RELKIND_RELATION &&
@@ -1075,6 +1105,7 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 				Page		page;
 				bool		vm_candidate = false;
 				XLogRecPtr	saved_lsn = InvalidXLogRecPtr;
+				TransactionId saved_cutoff_xid = InvalidTransactionId;
 
 				CHECK_FOR_INTERRUPTS();
 
@@ -1094,58 +1125,72 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 				page = BufferGetPage(buf);
 				if (!PageIsNew(page) && PageGetSpecialSize(page) == 0)
 				{
-					OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
-					bool		page_hinted = false;
-
 					heap_buffers_scanned++;
 					if (is_shared)
 						shared_catalog_buffers_scanned++;
 
-					if (!vxpg_fault_skip_hint_scrub)
+					/*
+					 * O(1) incremental fast-path: pages already marked PD_ALL_VISIBLE
+					 * skip per-tuple visibility checks during sequential and index-only
+					 * scans and cannot fault hint bits on CoW forks.
+					 */
+					if (!vxpg_fault_skip_hint_scrub && PageIsAllVisible(page))
 					{
-						for (OffsetNumber off = FirstOffsetNumber;
-							 off <= maxoff;
-							 off = OffsetNumberNext(off))
+						already_all_visible_pages++;
+						UnlockReleaseBuffer(buf);
+						continue;
+					}
+
+					{
+						OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+						bool		page_hinted = false;
+
+						if (!vxpg_fault_skip_hint_scrub)
 						{
-							ItemId		lp = PageGetItemId(page, off);
-							HeapTupleData htup;
-							uint16		before_mask;
-							uint16		after_mask;
-
-							if (!ItemIdIsNormal(lp))
-								continue;
-
-							htup.t_data = (HeapTupleHeader) PageGetItem(page, lp);
-							htup.t_len = ItemIdGetLength(lp);
-							htup.t_tableOid = relid;
-							ItemPointerSet(&htup.t_self, blkno, off);
-
-							before_mask = htup.t_data->t_infomask;
-							(void) HeapTupleSatisfiesVisibility(&htup, snap, buf);
-							after_mask = htup.t_data->t_infomask;
-
-							if (after_mask != before_mask)
+							rel_sampled_blocks++;
+							for (OffsetNumber off = FirstOffsetNumber;
+								 off <= maxoff;
+								 off = OffsetNumberNext(off))
 							{
-								tuples_hinted++;
-								page_hinted = true;
+								ItemId		lp = PageGetItemId(page, off);
+								HeapTupleData htup;
+								uint16		before_mask;
+								uint16		after_mask;
+
+								if (!ItemIdIsNormal(lp))
+									continue;
+
+								htup.t_data = (HeapTupleHeader) PageGetItem(page, lp);
+								htup.t_len = ItemIdGetLength(lp);
+								htup.t_tableOid = relid;
+								ItemPointerSet(&htup.t_self, blkno, off);
+
+								before_mask = htup.t_data->t_infomask;
+								if (HeapTupleSatisfiesVisibility(&htup, snap, buf))
+									rel_live_tuples++;
+								after_mask = htup.t_data->t_infomask;
+
+								if (after_mask != before_mask)
+								{
+									tuples_hinted++;
+									page_hinted = true;
+								}
 							}
 						}
-					}
-					if (page_hinted)
-					{
-						buffers_dirtied++;
-						if (is_shared)
-							shared_catalog_buffers_dirtied++;
-					}
-
-					if (can_set_vm && !PageIsAllVisible(page) && maxoff >= FirstOffsetNumber)
-					{
-						TransactionId dummy_cutoff = InvalidTransactionId;
-
-						if (vxpg_heap_page_all_visible(page, buf, relid, blkno, oldestXmin, &dummy_cutoff))
+						if (page_hinted)
 						{
-							saved_lsn = PageGetLSN(page);
-							vm_candidate = true;
+							buffers_dirtied++;
+							if (is_shared)
+								shared_catalog_buffers_dirtied++;
+						}
+
+						if (can_set_vm && !PageIsAllVisible(page) && maxoff >= FirstOffsetNumber)
+						{
+							if (vxpg_heap_page_all_visible(page, buf, relid, blkno, oldestXmin, &saved_cutoff_xid))
+							{
+								saved_lsn = PageGetLSN(page);
+								vm_candidate = true;
+							}
 						}
 					}
 				}
@@ -1159,11 +1204,19 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 				 * Re-verify !PageIsAllVisible(page) and PageGetLSN(page) == saved_lsn
 				 * under BUFFER_LOCK_EXCLUSIVE so concurrent writes or VACUUM during the
 				 * share->exclusive lock-upgrade window never produce stale VM bits or
-				 * redundant XLOG_HEAP2_VISIBLE WAL records.
+				 * redundant XLOG_HEAP2_VISIBLE WAL records. On WAL-logged relations, an
+				 * unchanged PageGetLSN guarantees no tuple modification occurred, so we
+				 * reuse saved_cutoff_xid directly without rescanning every tuple.
 				 */
 				if (vm_candidate)
 				{
-					visibilitymap_pin(rel, blkno, &vmbuf);
+					{
+						int64		vm_before = pgBufferUsage.shared_blks_read;
+
+						visibilitymap_pin(rel, blkno, &vmbuf);
+						if (pgBufferUsage.shared_blks_read > vm_before)
+							vm_shared_blks_read += (uint64) (pgBufferUsage.shared_blks_read - vm_before);
+					}
 					if (ConditionalLockBuffer(buf))
 					{
 						TransactionId cutoff_xid = InvalidTransactionId;
@@ -1179,15 +1232,19 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 							{
 								vm_skipped_lsn_changed++;
 							}
+							else if (rel_needs_wal && !vxpg_fault_skip_lsn_recheck)
+							{
+								START_CRIT_SECTION();
+								PageSetAllVisible(page);
+								MarkBufferDirty(buf);
+								visibilitymap_set(rel, blkno, buf, InvalidXLogRecPtr,
+												  vmbuf, saved_cutoff_xid, VISIBILITYMAP_ALL_VISIBLE);
+								END_CRIT_SECTION();
+								vm_pages_set++;
+								rel_vm_pages_set++;
+							}
 							else if (vxpg_heap_page_all_visible(page, buf, relid, blkno, oldestXmin, &cutoff_xid))
 							{
-								/*
-								 * PostgreSQL 17 visibilitymap_set() contract (src/backend/access/heap/visibilitymap.c):
-								 * outside recovery, callers MUST pass recptr = InvalidXLogRecPtr; when
-								 * RelationNeedsWAL(rel) is true, visibilitymap_set() internally emits
-								 * log_heap_visible() (XLOG_HEAP2_VISIBLE) and updates heap PageSetLSN()
-								 * whenever XLogHintBitIsNeeded() (data_checksums=on / wal_log_hints=on).
-								 */
 								START_CRIT_SECTION();
 								PageSetAllVisible(page);
 								MarkBufferDirty(buf);
@@ -1209,10 +1266,9 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 				ReleaseBuffer(vmbuf);
 
 			/*
-			 * Update pg_class.relallvisible (and stale relpages) in-place using PostgreSQL's
-			 * canonical systable_inplace_update_* path so forked branches choose Index Only
-			 * Scan (Heap Fetches: 0) natively without running VACUUM or post-fork ANALYZE
-			 * (eliminating post-fork pg_class catalog CoW writes).
+			 * Update pg_class.relallvisible, stale relpages, and uninitialized reltuples (< 0)
+			 * in-place via systable_inplace_update_* so forked branches choose Index Only Scan
+			 * (Heap Fetches: 0) and calibrated Parallel/Seq Scan costs without VACUUM or ANALYZE.
 			 */
 			if (can_set_vm && rel_vm_pages_set > 0)
 			{
@@ -1223,7 +1279,13 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 				HeapTuple	ctup = NULL;
 				void	   *inplace_state = NULL;
 
-				visibilitymap_count(rel, &all_visible, &all_frozen);
+				{
+					int64		vm_before = pgBufferUsage.shared_blks_read;
+
+					visibilitymap_count(rel, &all_visible, &all_frozen);
+					if (pgBufferUsage.shared_blks_read > vm_before)
+						vm_shared_blks_read += (uint64) (pgBufferUsage.shared_blks_read - vm_before);
+				}
 				pg_class_rel = table_open(RelationRelationId, RowExclusiveLock);
 				ScanKeyInit(&key[0],
 							Anum_pg_class_oid,
@@ -1245,6 +1307,13 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					if (pgcform->relpages < (int32) nblocks)
 					{
 						pgcform->relpages = (int32) nblocks;
+						cat_dirty = true;
+					}
+					if (pgcform->reltuples < 0 && rel_sampled_blocks > 0 && nblocks > 0)
+					{
+						double		density = (double) rel_live_tuples / (double) rel_sampled_blocks;
+
+						pgcform->reltuples = (float4) rint(density * (double) nblocks);
 						cat_dirty = true;
 					}
 					if (cat_dirty)
@@ -1405,12 +1474,14 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	{
 		pg_atomic_write_u64(&vxpg_shmem->last_buffers_scanned, buffers_scanned);
 		pg_atomic_write_u64(&vxpg_shmem->last_heap_buffers_scanned, heap_buffers_scanned);
+		pg_atomic_write_u64(&vxpg_shmem->last_already_all_visible_pages, already_all_visible_pages);
 		pg_atomic_write_u64(&vxpg_shmem->last_shared_catalog_buffers_scanned, shared_catalog_buffers_scanned);
 		pg_atomic_write_u64(&vxpg_shmem->last_shared_catalog_buffers_dirtied, shared_catalog_buffers_dirtied);
 		pg_atomic_write_u64(&vxpg_shmem->last_buffers_dirtied, buffers_dirtied);
 		pg_atomic_write_u64(&vxpg_shmem->last_buffers_skipped_evicted, buffers_skipped_evicted);
 		pg_atomic_write_u64(&vxpg_shmem->last_buffers_skipped_rewrite, buffers_skipped_rewrite);
 		pg_atomic_write_u64(&vxpg_shmem->last_shared_blks_read, shared_blks_read);
+		pg_atomic_write_u64(&vxpg_shmem->last_vm_shared_blks_read, vm_shared_blks_read);
 		pg_atomic_write_u64(&vxpg_shmem->last_tuples_hinted, tuples_hinted);
 		pg_atomic_write_u64(&vxpg_shmem->last_vm_pages_set, vm_pages_set);
 		pg_atomic_write_u64(&vxpg_shmem->last_vm_skipped_lsn_changed, vm_skipped_lsn_changed);
@@ -1426,12 +1497,15 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 	appendStringInfo(&out,
 					 "{\"buffersScanned\":" UINT64_FORMAT
 					 ",\"heapBuffersScanned\":" UINT64_FORMAT
+					 ",\"alreadyAllVisiblePages\":" UINT64_FORMAT
 					 ",\"sharedCatalogBuffersScanned\":" UINT64_FORMAT
 					 ",\"sharedCatalogBuffersDirtied\":" UINT64_FORMAT
 					 ",\"buffersDirtied\":" UINT64_FORMAT
 					 ",\"buffersSkippedEvicted\":" UINT64_FORMAT
 					 ",\"buffersSkippedRewrite\":" UINT64_FORMAT
 					 ",\"sharedBlksRead\":" UINT64_FORMAT
+					 ",\"heapSharedBlksRead\":" UINT64_FORMAT
+					 ",\"vmSharedBlksRead\":" UINT64_FORMAT
 					 ",\"tuplesHinted\":" UINT64_FORMAT
 					 ",\"visibilityMapPagesSet\":" UINT64_FORMAT
 					 ",\"vmSkippedLsnChanged\":" UINT64_FORMAT
@@ -1444,12 +1518,15 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 					 ",\"shmemActive\":%s}",
 					 buffers_scanned,
 					 heap_buffers_scanned,
+					 already_all_visible_pages,
 					 shared_catalog_buffers_scanned,
 					 shared_catalog_buffers_dirtied,
 					 buffers_dirtied,
 					 buffers_skipped_evicted,
 					 buffers_skipped_rewrite,
 					 shared_blks_read,
+					 shared_blks_read,
+					 vm_shared_blks_read,
 					 tuples_hinted,
 					 vm_pages_set,
 					 vm_skipped_lsn_changed,
@@ -1468,6 +1545,8 @@ Datum
 vxpg_bump_fork_epoch(PG_FUNCTION_ARGS)
 {
 	uint64		next_epoch = 0;
+
+	(void) fcinfo;
 
 	if (!superuser())
 		ereport(ERROR,
@@ -1503,7 +1582,10 @@ vxpg_bump_fork_epoch(PG_FUNCTION_ARGS)
 Datum
 vxpg_reseed_prng(PG_FUNCTION_ARGS)
 {
-	bool		ok = vxpg_reseed_current_backend();
+	bool		ok;
+
+	(void) fcinfo;
+	ok = vxpg_reseed_current_backend();
 
 	if (ok && vxpg_shmem != NULL)
 	{
@@ -1521,18 +1603,52 @@ vxpg_pagemap_reset(PG_FUNCTION_ARGS)
 {
 	int			fd;
 	ssize_t		n;
+	long		ps = sysconf(_SC_PAGESIZE);
+	size_t		page_size = (ps > 0) ? (size_t) ps : 4096;
+	void	   *probe = MAP_FAILED;
+
+	(void) fcinfo;
 
 	if (!superuser())
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("must be superuser to call vxpg_pagemap_reset")));
 
+	/* Fault a private probe page before clear_refs("4"), then write it after to detect CONFIG_MEM_SOFT_DIRTY. */
+	probe = mmap(NULL, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (probe != MAP_FAILED)
+		((volatile unsigned char *) probe)[0] = 1;
+
 	fd = open("/proc/self/clear_refs", O_WRONLY);
 	if (fd < 0)
+	{
+		if (probe != MAP_FAILED)
+			munmap(probe, page_size);
 		PG_RETURN_BOOL(false);
+	}
 
 	n = write(fd, "4\n", 2);
 	close(fd);
+
+	if (n == 2 && probe != MAP_FAILED)
+	{
+		int			pm_fd;
+
+		((volatile unsigned char *) probe)[0] = 2;
+		pm_fd = open("/proc/self/pagemap", O_RDONLY);
+		if (pm_fd >= 0)
+		{
+			uint64		entry = 0;
+			off_t		off = (off_t) (((uintptr_t) probe / page_size) * sizeof(uint64));
+
+			if (pread(pm_fd, &entry, sizeof(entry), off) == (ssize_t) sizeof(entry))
+				vxpg_soft_dirty_support = (entry & VXPG_PM_SOFT_DIRTY) ? 1 : 0;
+			close(pm_fd);
+		}
+	}
+	if (probe != MAP_FAILED)
+		munmap(probe, page_size);
+
 	PG_RETURN_BOOL(n == 2);
 }
 
@@ -1594,6 +1710,9 @@ vxpg_pagemap_breakdown(PG_FUNCTION_ARGS)
 	uint64		blk_pages = 0, blk_present = 0, blk_dirty = 0;
 	uint64		desc_pages = 0, desc_present = 0, desc_dirty = 0;
 	bool		ok = false;
+	bool		soft_dirty_supported = false;
+
+	(void) fcinfo;
 
 	if (!superuser())
 		ereport(ERROR,
@@ -1616,20 +1735,43 @@ vxpg_pagemap_breakdown(PG_FUNCTION_ARGS)
 		close(pm_fd);
 	}
 
+	if (vxpg_soft_dirty_support == 1 || (vxpg_soft_dirty_support < 0 && (blk_dirty > 0 || desc_dirty > 0)))
+		soft_dirty_supported = true;
+
 	initStringInfo(&out);
-	appendStringInfo(&out,
-					 "{\"supported\":%s"
-					 ",\"pageBytes\":%zu"
-					 ",\"nBuffers\":%d"
-					 ",\"bufferBlocks\":{\"bytes\":%zu,\"pages\":" UINT64_FORMAT ",\"presentPages\":" UINT64_FORMAT ",\"softDirtyPages\":" UINT64_FORMAT ",\"softDirtyMiB\":%.3f}"
-					 ",\"bufferDescriptors\":{\"bytes\":%zu,\"pages\":" UINT64_FORMAT ",\"presentPages\":" UINT64_FORMAT ",\"softDirtyPages\":" UINT64_FORMAT ",\"softDirtyMiB\":%.3f}}",
-					 ok ? "true" : "false",
-					 page_size,
-					 NBuffers,
-					 blocks_bytes, blk_pages, blk_present, blk_dirty,
-					 (double) (blk_dirty * page_size) / (1024.0 * 1024.0),
-					 descs_bytes, desc_pages, desc_present, desc_dirty,
-					 (double) (desc_dirty * page_size) / (1024.0 * 1024.0));
+	if (soft_dirty_supported)
+	{
+		appendStringInfo(&out,
+						 "{\"supported\":%s"
+						 ",\"softDirtySupported\":true"
+						 ",\"pageBytes\":%zu"
+						 ",\"nBuffers\":%d"
+						 ",\"bufferBlocks\":{\"bytes\":%zu,\"pages\":" UINT64_FORMAT ",\"presentPages\":" UINT64_FORMAT ",\"softDirtyPages\":" UINT64_FORMAT ",\"softDirtyMiB\":%.3f}"
+						 ",\"bufferDescriptors\":{\"bytes\":%zu,\"pages\":" UINT64_FORMAT ",\"presentPages\":" UINT64_FORMAT ",\"softDirtyPages\":" UINT64_FORMAT ",\"softDirtyMiB\":%.3f}}",
+						 ok ? "true" : "false",
+						 page_size,
+						 NBuffers,
+						 blocks_bytes, blk_pages, blk_present, blk_dirty,
+						 (double) (blk_dirty * page_size) / (1024.0 * 1024.0),
+						 descs_bytes, desc_pages, desc_present, desc_dirty,
+						 (double) (desc_dirty * page_size) / (1024.0 * 1024.0));
+	}
+	else
+	{
+		appendStringInfo(&out,
+						 "{\"supported\":%s"
+						 ",\"softDirtySupported\":false"
+						 ",\"note\":\"guest kernel lacks CONFIG_MEM_SOFT_DIRTY; use /dev/virtax-control HOLDS GPA attribution\""
+						 ",\"pageBytes\":%zu"
+						 ",\"nBuffers\":%d"
+						 ",\"bufferBlocks\":{\"bytes\":%zu,\"pages\":" UINT64_FORMAT ",\"presentPages\":" UINT64_FORMAT ",\"softDirtyPages\":null,\"softDirtyMiB\":null}"
+						 ",\"bufferDescriptors\":{\"bytes\":%zu,\"pages\":" UINT64_FORMAT ",\"presentPages\":" UINT64_FORMAT ",\"softDirtyPages\":null,\"softDirtyMiB\":null}}",
+						 ok ? "true" : "false",
+						 page_size,
+						 NBuffers,
+						 blocks_bytes, blk_pages, blk_present,
+						 descs_bytes, desc_pages, desc_present);
+	}
 
 	PG_RETURN_DATUM(DirectFunctionCall1(json_in, CStringGetDatum(out.data)));
 }
@@ -1709,6 +1851,8 @@ vxpg_shared_buffer_vaddrs(PG_FUNCTION_ARGS)
 	int			list_cap = 0;
 	int			emit_max = 24;
 
+	(void) fcinfo;
+
 	if (!superuser())
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
@@ -1758,17 +1902,34 @@ vxpg_shared_buffer_vaddrs(PG_FUNCTION_ARGS)
 	{
 		BufferDesc *bufHdr = GetBufferDescriptor(i);
 #if PG_VERSION_NUM >= 190000
+		uint64		raw_state;
 		uint64		buf_state;
 #else
+		uint32		raw_state;
 		uint32		buf_state;
 #endif
 		BufferTag	tag;
 		RelFileLocator key_loc;
 
 		CHECK_FOR_INTERRUPTS();
+#if PG_VERSION_NUM >= 190000
+		raw_state = pg_atomic_read_u64(&bufHdr->state);
+#else
+		raw_state = pg_atomic_read_u32(&bufHdr->state);
+#endif
+		if ((raw_state & (BM_VALID | BM_TAG_VALID)) != (BM_VALID | BM_TAG_VALID))
+			continue;
+		pg_read_barrier();
+		if (bufHdr->tag.dbOid != MyDatabaseId)
+			continue;
+
 		buf_state = LockBufHdr(bufHdr);
 		tag = bufHdr->tag;
+#if PG_VERSION_NUM >= 190000
+		UnlockBufHdr(bufHdr);
+#else
 		UnlockBufHdr(bufHdr, buf_state);
+#endif
 
 		if (!(buf_state & BM_VALID) || !(buf_state & BM_TAG_VALID))
 			continue;
@@ -1879,12 +2040,14 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 	uint64		client_auth_reseeds = 0;
 	uint64		scanned = 0;
 	uint64		heap_scanned = 0;
+	uint64		already_all_vis = 0;
 	uint64		shared_cat_scanned = 0;
 	uint64		shared_cat_dirtied = 0;
 	uint64		dirtied = 0;
 	uint64		skipped_evicted = 0;
 	uint64		skipped_rewrite = 0;
 	uint64		blks_read = 0;
+	uint64		vm_blks_read = 0;
 	uint64		hinted = 0;
 	uint64		vm_set = 0;
 	uint64		vm_skipped_lsn = 0;
@@ -1895,6 +2058,8 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 	uint64		rels = 0;
 	uint64		elapsed_us = 0;
 
+	(void) fcinfo;
+
 	if (vxpg_shmem != NULL)
 	{
 		reseeded = pg_atomic_read_u64(&vxpg_shmem->backends_reseeded);
@@ -1903,12 +2068,14 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 		client_auth_reseeds = pg_atomic_read_u64(&vxpg_shmem->client_auth_reseeds);
 		scanned = pg_atomic_read_u64(&vxpg_shmem->last_buffers_scanned);
 		heap_scanned = pg_atomic_read_u64(&vxpg_shmem->last_heap_buffers_scanned);
+		already_all_vis = pg_atomic_read_u64(&vxpg_shmem->last_already_all_visible_pages);
 		shared_cat_scanned = pg_atomic_read_u64(&vxpg_shmem->last_shared_catalog_buffers_scanned);
 		shared_cat_dirtied = pg_atomic_read_u64(&vxpg_shmem->last_shared_catalog_buffers_dirtied);
 		dirtied = pg_atomic_read_u64(&vxpg_shmem->last_buffers_dirtied);
 		skipped_evicted = pg_atomic_read_u64(&vxpg_shmem->last_buffers_skipped_evicted);
 		skipped_rewrite = pg_atomic_read_u64(&vxpg_shmem->last_buffers_skipped_rewrite);
 		blks_read = pg_atomic_read_u64(&vxpg_shmem->last_shared_blks_read);
+		vm_blks_read = pg_atomic_read_u64(&vxpg_shmem->last_vm_shared_blks_read);
 		hinted = pg_atomic_read_u64(&vxpg_shmem->last_tuples_hinted);
 		vm_set = pg_atomic_read_u64(&vxpg_shmem->last_vm_pages_set);
 		vm_skipped_lsn = pg_atomic_read_u64(&vxpg_shmem->last_vm_skipped_lsn_changed);
@@ -1933,12 +2100,14 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 ",\"clientAuthReseeds\":" UINT64_FORMAT
 					 ",\"lastBuffersScanned\":" UINT64_FORMAT
 					 ",\"lastHeapBuffersScanned\":" UINT64_FORMAT
+					 ",\"lastAlreadyAllVisiblePages\":" UINT64_FORMAT
 					 ",\"lastSharedCatalogBuffersScanned\":" UINT64_FORMAT
 					 ",\"lastSharedCatalogBuffersDirtied\":" UINT64_FORMAT
 					 ",\"lastBuffersDirtied\":" UINT64_FORMAT
 					 ",\"lastBuffersSkippedEvicted\":" UINT64_FORMAT
 					 ",\"lastBuffersSkippedRewrite\":" UINT64_FORMAT
 					 ",\"lastSharedBlksRead\":" UINT64_FORMAT
+					 ",\"lastVmSharedBlksRead\":" UINT64_FORMAT
 					 ",\"lastTuplesHinted\":" UINT64_FORMAT
 					 ",\"lastVisibilityMapPagesSet\":" UINT64_FORMAT
 					 ",\"lastVmSkippedLsnChanged\":" UINT64_FORMAT
@@ -1959,12 +2128,14 @@ vxpg_cow_stats(PG_FUNCTION_ARGS)
 					 client_auth_reseeds,
 					 scanned,
 					 heap_scanned,
+					 already_all_vis,
 					 shared_cat_scanned,
 					 shared_cat_dirtied,
 					 dirtied,
 					 skipped_evicted,
 					 skipped_rewrite,
 					 blks_read,
+					 vm_blks_read,
 					 hinted,
 					 vm_set,
 					 vm_skipped_lsn,

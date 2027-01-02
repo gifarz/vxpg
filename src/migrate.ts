@@ -10,6 +10,7 @@ export interface MigrationTestOptions {
   verifySql?: string;
   keep?: boolean;
   freeze?: boolean;
+  scrubMode?: "auto" | "extension" | "vacuum" | "none";
 }
 
 export interface MigrationTestResult {
@@ -37,6 +38,7 @@ export async function testMigrationOnBranch(
   const { branch, point } = await forkBranch(client, store, parentName, tempName, {
     autoHibernateSec: 0,
     freeze: options.freeze,
+    scrubMode: options.scrubMode,
   });
 
   let error: string | undefined;
@@ -85,6 +87,7 @@ export interface ShadowGatedMigrateOptions {
   database?: string;
   verifySql?: string;
   freeze?: boolean;
+  scrubMode?: "auto" | "extension" | "vacuum" | "none";
   shadowSeconds?: number;
   proxyUiPort?: number;
   apiToken?: string;
@@ -133,7 +136,8 @@ export async function runShadowGatedMigration(
 
   const { branch: candidate, point } = await forkBranch(client, store, sourceBranch, candidateName, {
     autoHibernateSec: 0,
-    freeze: options.freeze !== false,
+    freeze: options.freeze !== false && options.scrubMode !== "none",
+    scrubMode: options.scrubMode,
   });
 
   let migrationDurationMs = 0;
