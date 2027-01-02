@@ -6474,10 +6474,18 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
                 mRowsDirtyGpaPages = mRel.dirtyPages;
                 mRowsDirtyMiB = mRel.dirtyMiB;
               }
+            } else {
+              console.warn(`  [prove-gpa] GPA HOLDS attribute failed (${tag}): ${attr.error ?? "unknown"}`);
             }
+          } else {
+            console.warn(
+              `  [prove-gpa] guestMetrics GPA unsupported (${tag}): supported=${gpa?.supported} runs=${gpa?.bufferBlocksRuns?.length ?? 0} err=${gpa?.error ?? "-"}`,
+            );
           }
-        } catch {
-          // optional
+        } catch (gpaErr) {
+          console.warn(
+            `  [prove-gpa] GPA attribution error (${tag}): ${gpaErr instanceof Error ? gpaErr.message : String(gpaErr)}`,
+          );
         }
       }
 
@@ -7068,10 +7076,18 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
                 mRowsDirtyGpaPages = mRel.dirtyPages;
                 mRowsDirtyMiB = mRel.dirtyMiB;
               }
+            } else {
+              console.warn(`  [prove-gpa] GPA HOLDS attribute failed (${tag}): ${attr.error ?? "unknown"}`);
             }
+          } else {
+            console.warn(
+              `  [prove-gpa] guestMetrics GPA unsupported (${tag}): supported=${gpa?.supported} runs=${gpa?.bufferBlocksRuns?.length ?? 0} err=${gpa?.error ?? "-"}`,
+            );
           }
-        } catch {
-          // optional
+        } catch (gpaErr) {
+          console.warn(
+            `  [prove-gpa] GPA attribution error (${tag}): ${gpaErr instanceof Error ? gpaErr.message : String(gpaErr)}`,
+          );
         }
       }
 

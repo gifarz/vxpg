@@ -122,7 +122,14 @@ func resolveSharedBufferGPAsOS(va *pgSharedBufferVaddrs, blkStart, descStart uin
 		BlockBytes:    va.BlockBytes,
 		NBuffers:      va.NBuffers,
 	}
-	pid := resolvePostgresPID(va.PostmasterPID, blkStart)
+	// Prefer the still-open backend PID (which just faulted clean read-only PTEs for every
+	// resident shared buffer in vxpg_shared_buffer_vaddrs) over postmaster, falling back to
+	// PostmasterPID if the backend PID is unavailable.
+	hintPID := va.BackendPID
+	if hintPID <= 0 || !pidMapsContainVA(hintPID, blkStart) {
+		hintPID = va.PostmasterPID
+	}
+	pid := resolvePostgresPID(hintPID, blkStart)
 	rep.ResolvedPID = pid
 	f, err := os.Open(fmt.Sprintf("/proc/%d/pagemap", pid))
 	if err != nil {

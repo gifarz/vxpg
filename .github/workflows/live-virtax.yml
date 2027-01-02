@@ -382,6 +382,7 @@ jobs:
             /tmp/ci-partial-resident.log
             /tmp/ci-incremental.json
             /tmp/ci-incremental.log
+            /tmp/vxpg-tap-probe.log
           if-no-files-found: ignore
 
   live-kvm-proof:

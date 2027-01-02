@@ -1904,57 +1904,75 @@ vxpg_shared_buffer_vaddrs(PG_FUNCTION_ARGS)
 	table_endscan(scan);
 	table_close(classRel, AccessShareLock);
 
-	for (int i = 0; i < NBuffers; i++)
 	{
-		BufferDesc *bufHdr = GetBufferDescriptor(i);
-#if PG_VERSION_NUM >= 190000
-		uint64		raw_state;
-		uint64		buf_state;
-#else
-		uint32		raw_state;
-		uint32		buf_state;
-#endif
-		BufferTag	tag;
-		RelFileLocator key_loc;
+		volatile unsigned char pte_sink = 0;
 
-		CHECK_FOR_INTERRUPTS();
-#if PG_VERSION_NUM >= 190000
-		raw_state = pg_atomic_read_u64(&bufHdr->state);
-#else
-		raw_state = pg_atomic_read_u32(&bufHdr->state);
-#endif
-		if ((raw_state & (BM_VALID | BM_TAG_VALID)) != (BM_VALID | BM_TAG_VALID))
-			continue;
-		pg_read_barrier();
-		if (bufHdr->tag.dbOid != MyDatabaseId)
-			continue;
-
-		buf_state = LockBufHdr(bufHdr);
-		tag = bufHdr->tag;
-#if PG_VERSION_NUM >= 190000
-		UnlockBufHdr(bufHdr);
-#else
-		UnlockBufHdr(bufHdr, buf_state);
-#endif
-
-		if (!(buf_state & BM_VALID) || !(buf_state & BM_TAG_VALID))
-			continue;
-		if (BufTagGetForkNum(&tag) != MAIN_FORKNUM || tag.dbOid != MyDatabaseId)
-			continue;
-
-		key_loc = BufTagGetRelFileLocator(&tag);
-		entry = (RelBufEntry *) hash_search(rel_htab, &key_loc, HASH_FIND, NULL);
-		if (entry == NULL)
-			continue;
-		if (entry->count >= entry->cap)
+		for (int i = 0; i < NBuffers; i++)
 		{
-			int new_cap = (entry->cap == 0) ? 64 : (entry->cap * 2);
-			entry->buf_indices = (entry->buf_indices == NULL)
-				? (int *) palloc(sizeof(int) * new_cap)
-				: (int *) repalloc(entry->buf_indices, sizeof(int) * new_cap);
-			entry->cap = new_cap;
+			BufferDesc *bufHdr = GetBufferDescriptor(i);
+#if PG_VERSION_NUM >= 190000
+			uint64		raw_state;
+			uint64		buf_state;
+#else
+			uint32		raw_state;
+			uint32		buf_state;
+#endif
+			BufferTag	tag;
+			RelFileLocator key_loc;
+			const volatile unsigned char *blk_ptr;
+
+			CHECK_FOR_INTERRUPTS();
+#if PG_VERSION_NUM >= 190000
+			raw_state = pg_atomic_read_u64(&bufHdr->state);
+#else
+			raw_state = pg_atomic_read_u32(&bufHdr->state);
+#endif
+			if ((raw_state & (BM_VALID | BM_TAG_VALID)) != (BM_VALID | BM_TAG_VALID))
+				continue;
+			pg_read_barrier();
+
+			/*
+			 * Read-only 1-byte load per 4 KiB page of each resident buffer faults
+			 * clean read-only PTEs into this backend's page table (0 writes, 0 CoW
+			 * faults) so /proc/<BackendPID>/pagemap resolves every resident GPA even
+			 * when postmaster never accessed BufferBlocks after a clean restart.
+			 */
+			blk_ptr = (const volatile unsigned char *) BufferBlocks + ((size_t) i * (size_t) BLCKSZ);
+			for (size_t po = 0; po < (size_t) BLCKSZ; po += page_size)
+				pte_sink ^= blk_ptr[po];
+
+			if (bufHdr->tag.dbOid != MyDatabaseId)
+				continue;
+
+			buf_state = LockBufHdr(bufHdr);
+			tag = bufHdr->tag;
+#if PG_VERSION_NUM >= 190000
+			UnlockBufHdr(bufHdr);
+#else
+			UnlockBufHdr(bufHdr, buf_state);
+#endif
+
+			if (!(buf_state & BM_VALID) || !(buf_state & BM_TAG_VALID))
+				continue;
+			if (BufTagGetForkNum(&tag) != MAIN_FORKNUM || tag.dbOid != MyDatabaseId)
+				continue;
+
+			key_loc = BufTagGetRelFileLocator(&tag);
+			entry = (RelBufEntry *) hash_search(rel_htab, &key_loc, HASH_FIND, NULL);
+			if (entry == NULL)
+				continue;
+			if (entry->count >= entry->cap)
+			{
+				int			new_cap = (entry->cap == 0) ? 64 : (entry->cap * 2);
+
+				entry->buf_indices = (entry->buf_indices == NULL)
+					? (int *) palloc(sizeof(int) * new_cap)
+					: (int *) repalloc(entry->buf_indices, sizeof(int) * new_cap);
+				entry->cap = new_cap;
+			}
+			entry->buf_indices[entry->count++] = i;
 		}
-		entry->buf_indices[entry->count++] = i;
+		(void) pte_sink;
 	}
 
 	hash_seq_init(&hseq, rel_htab);
