@@ -42,6 +42,8 @@
  *    and reseed pg_global_prng_state + SQL setseed().
  */
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
 #include "postgres.h"
 
 #include <fcntl.h>
@@ -101,6 +103,7 @@
 #include "utils/relmapper.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
+#pragma GCC diagnostic pop
 
 PG_MODULE_MAGIC;
 
@@ -1407,6 +1410,9 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 							itup = (IndexTuple) PageGetItem(ipage, iid);
 							if (BTreeTupleIsPosting(itup))
 							{
+								uint16		nposting;
+								bool		all_dead;
+
 								if (vxpg_fault_skip_posting_lists)
 									continue;
 								/*
@@ -1414,8 +1420,8 @@ vxpg_scrub_shared_buffers(PG_FUNCTION_ARGS)
 								 * on the index ItemId ONLY when EVERY TID in the posting list
 								 * is already resident in shared_buffers and globally dead.
 								 */
-								uint16		nposting = BTreeTupleGetNPosting(itup);
-								bool		all_dead = (nposting > 0);
+								nposting = BTreeTupleGetNPosting(itup);
+								all_dead = (nposting > 0);
 
 								for (uint16 p = 0; p < nposting && all_dead; p++)
 								{
@@ -1992,16 +1998,15 @@ vxpg_shared_buffer_vaddrs(PG_FUNCTION_ARGS)
 	for (int r = 0; r < list_len && r < emit_max; r++)
 	{
 		RelBufEntry *re = list[r];
+		int			run_start = re->buf_indices[0];
+		int			run_len = 1;
+		bool		first_run = true;
 
 		if (r > 0)
 			appendStringInfoChar(&out, ',');
 		appendStringInfo(&out, "{\"reloid\":%u,\"relname\":", (unsigned int) re->relid);
 		vxpg_append_json_escaped(&out, re->relname);
 		appendStringInfo(&out, ",\"residentBuffers\":%d,\"bufferRuns\":[", re->count);
-
-		int run_start = re->buf_indices[0];
-		int run_len = 1;
-		bool first_run = true;
 
 		for (int k = 1; k < re->count; k++)
 		{
