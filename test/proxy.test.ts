@@ -114,6 +114,7 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
   const activeTunnels = new Set<Duplex>();
   let primaryCopyLocks = 0;
   let ddlSawZeroCopyLocks = true;
+  let copyRowsEmitted = 0;
 
   const client = {
     node: {
@@ -281,8 +282,9 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
                   primaryCopyLocks++;
                   void (async () => {
                     for (let r = 1; r <= totalRows; r++) {
-                      await new Promise((res) => setTimeout(res, 35));
+                      await new Promise((res) => setTimeout(res, 50));
                       if (copyAborted) return;
+                      copyRowsEmitted = r;
                       reply(encodePgFrame("d", Buffer.from(`row_${String(r).padStart(2, "0")}\n`, "utf8")));
                     }
                     if (copyAborted) return;
@@ -414,6 +416,7 @@ function makeMockClient(initialPhases: Record<string, BranchPhase>, password = "
     getHibernateCalls: () => hibernateCalls,
     getMoveCalls: () => moveCalls,
     getDdlSawZeroCopyLocks: () => ddlSawZeroCopyLocks,
+    getCopyRowsEmitted: () => copyRowsEmitted,
     receivedStartups,
     receivedQueries,
     receivedCancels,
@@ -1472,8 +1475,13 @@ describe("Multiplexed TLS PostgreSQL v3 Proxy", () => {
       // Client A begins a slow COPY big_table TO STDOUT (20 rows @ 35 ms/row = 700 ms).
       const copyPromise = copyClient.query("COPY big_table TO STDOUT");
 
-      // Wait until ~4-5 rows have been delivered to Client A while AccessShareLock is held.
-      await new Promise((r) => setTimeout(r, 175));
+      // Wait deterministically until >= 5 rows have been emitted to Client A while AccessShareLock is held
+      // (rows 1..3 have already been flushed through the proxy, leaving >= 13 rows to splice from the fork).
+      const waitDeadline = Date.now() + 5_000;
+      while (mock.getCopyRowsEmitted() < 5 && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 50));
 
       // Client B sends ALTER TABLE -> proxy pauses Client A at exact row N, forks warm Point,
       // terminates primary COPY backend so ALTER TABLE commits immediately, and splices rows N+1..20!
