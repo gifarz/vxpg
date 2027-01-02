@@ -57,7 +57,7 @@
       <p class="body-3 hero-sub">On an unfrozen PostgreSQL 17 fork, the first read mutates <code class="ic">HEAP_XMIN_COMMITTED</code> hint bits (copying 44.65 to 558.04 MiB), and even after <code class="ic">VACUUM FREEZE</code>, <code class="ic">PinBuffer()</code> still dirties every scanned <code class="ic">BufferDesc</code> page. <code class="ic">vxpg_cow.so</code> and <code class="ic">VxpgZeroPinScan</code> run on unmodified stock <code class="ic">virtax 0.1.30</code> (<code class="ic">rules 16</code>) and unmodified PostgreSQL 17.12, eliminating 100% of table copy ups and 84.5% to 93.0% of <code class="ic">BufferDesc</code> CoW faults.</p>
       <div class="hero-actions">
         <a class="btn btn-primary button-md" href="https://github.com/gifarz/vxpg/actions/runs/53271545056" target="_blank" rel="noopener">Inspect 5/5 green 0.1.30 CI</a>
-        <a class="btn btn-ghost button-md" href="#demo-video">Watch 2:41 demo video</a>
+        <a class="btn btn-ghost button-md" href="#demo-video">Watch 2:46 demo video</a>
         <a class="btn btn-ghost button-md" href="/docs">Read the docs</a>
       </div>
       <p class="caption-4 hero-proof">21/21 trials at 0 table GPAs · -89.1% BufferDesc at 2 GiB · 101.5x partial resident · 98.4x incremental · 6/6 controls · 15/15 PG17 pg_regress · Run 53271545056 (@ 577ff5a)</p>
@@ -305,15 +305,15 @@ Incremental 1% Delta (n=5)  <span class="t-warn">36,163 ms</span>      <span cla
 
     <section class="container section section-sep reveal" id="demo-video">
       <div class="section-head">
-        <span class="caption-3 badge badge-accent">Engineering walkthrough · 2:41 · 1080p</span>
+        <span class="caption-3 badge badge-accent">Engineering walkthrough · 2:46 · 1080p</span>
         <h2 class="heading-2">Watch vxpg on stock virtax 0.1.30</h2>
-        <p class="body-3 section-sub">Narrated 1080p walkthrough (<code class="ic">v1.8.0</code> release video on unmodified stock <code class="ic">virtax 0.1.30</code> <code class="ic">rules 16</code>): default <code class="ic">vxpg branch</code> vs <code class="ic">--no-freeze</code>, 4-regime CoW proofs, auth CSPRNG + S3 WAL fencing + sleeping eBPF keepalives, 2 worker <code class="ic">kill -9</code> RPO 0 failover, Tier 1 vs Tier 2 privileges, and <code class="ic">./try --judge</code>. All live numbers above reflect the latest <code class="ic">VxpgZeroPinScan</code> 5/5 green Run <code class="ic">53271545056</code> (<code class="ic">577ff5a</code>).</p>
+        <p class="body-3 section-sub">Narrated 1080p walkthrough (<code class="ic">v1.9.0</code> on unmodified stock <code class="ic">virtax 0.1.30</code> <code class="ic">rules 16</code>): MVCC hint-bit CoW storm (<code class="ic">44.65–558.04 MiB</code>), the <code class="ic">PinBuffer()</code> <code class="ic">BufferDesc</code> wall, <code class="ic">vxpg_cow.so</code> + lock-free <code class="ic">VxpgZeroPinScan</code> (<code class="ic">0</code> table GPAs, <code class="ic">-84.5%</code> to <code class="ic">-93.0%</code> <code class="ic">BufferDesc</code>, faster &amp; leaner than <code class="ic">VACUUM FREEZE</code>), <code class="ic">6/6</code> negative controls, <code class="ic">50</code>-branch <code class="ic">put_away</code> density, <code class="ic">815 ms</code> mid-write <code class="ic">kill -9</code> failover, eBPF keepalives, <code class="ic">xmin</code>-CAS merge, and <code class="ic">./try --judge</code>.</p>
       </div>
       <div class="card" style="padding:12px">
-        <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg engineering demo video on stock virtax 0.1.30">
+        <video controls preload="metadata" playsinline style="width:100%;border-radius:10px;display:block;background:#09090B" aria-label="vxpg v1.9.0 VxpgZeroPinScan demo video on stock virtax 0.1.30">
           <source src="vxpg-demo.mp4" type="video/mp4" />
-          <source src="https://github.com/gifarz/vxpg/releases/download/v1.8.0/vxpg-demo.mp4" type="video/mp4" />
-          Your browser does not support embedded MP4 playback. <a class="doc-link" href="https://github.com/gifarz/vxpg/releases/download/v1.8.0/vxpg-demo.mp4" target="_blank" rel="noopener">Download vxpg-demo.mp4</a>.
+          <source src="https://github.com/gifarz/vxpg/releases/download/v1.9.0/vxpg-demo.mp4" type="video/mp4" />
+          Your browser does not support embedded MP4 playback. <a class="doc-link" href="https://github.com/gifarz/vxpg/releases/download/v1.9.0/vxpg-demo.mp4" target="_blank" rel="noopener">Download vxpg-demo.mp4</a>.
         </video>
       </div>
     </section>

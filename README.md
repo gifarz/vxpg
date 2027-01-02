@@ -2,7 +2,7 @@
 
 **CoW-native managed PostgreSQL 17 on unmodified stock `virtax 0.1.30` (`rules 16`) — fork a running database VM, copy 0 table pages, and break PostgreSQL's `PinBuffer()` `BufferDesc` CoW wall by 84.5–93.0% without patching PostgreSQL or `virtax`.**
 
-**5/5 Green `0.1.30` Live KVM CI:** [`53271545056`](https://github.com/gifarz/vxpg/actions/runs/53271545056) (`577ff5a`) · **Unit + Adversarial Zero-Pin + PG17 `pg_regress` CI:** [`53271168125`](https://github.com/gifarz/vxpg/actions/runs/53271168125) · **Demo Video (`2:41`, `v1.8.0` `0.1.30` walkthrough):** [`vxpg-demo.mp4`](https://vxpg.pages.dev/vxpg-demo.mp4) ([Release `v1.8.0`](https://github.com/gifarz/vxpg/releases/tag/v1.8.0)) · **Full Ledger:** [`docs/EVIDENCE.md`](docs/EVIDENCE.md) · **Live Docs:** [`vxpg.pages.dev`](https://vxpg.pages.dev) · **CLI:** [`docs/CLI.md`](docs/CLI.md)
+**5/5 Green `0.1.30` Live KVM CI:** [`53271545056`](https://github.com/gifarz/vxpg/actions/runs/53271545056) (`577ff5a`) · [`53279197956`](https://github.com/gifarz/vxpg/actions/runs/53279197956) (`386efe0`) · **Unit + Adversarial Zero-Pin + PG17 `pg_regress` CI:** [`53271168125`](https://github.com/gifarz/vxpg/actions/runs/53271168125) · **Demo Video (`2:46`, `v1.9.0` `VxpgZeroPinScan` 1080p):** [`vxpg-demo.mp4`](https://vxpg.pages.dev/vxpg-demo.mp4) ([Release `v1.9.0`](https://github.com/gifarz/vxpg/releases/tag/v1.9.0)) · **Full Ledger:** [`docs/EVIDENCE.md`](docs/EVIDENCE.md) · **Live Docs:** [`vxpg.pages.dev`](https://vxpg.pages.dev) · **CLI:** [`docs/CLI.md`](docs/CLI.md)
 
 ---
 
