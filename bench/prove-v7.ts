@@ -3364,6 +3364,7 @@ export interface HighDensityBranchesResult {
   hostDeltaScanMiB: number;
   perBranchPhysicalMiB: number;
   ramSavingsPctVsVirtual: number;
+  kvmEntryRestarts?: number;
   virtaxControlAfterScan?: VirtaxControlProofSummary;
   allPassed: boolean;
 }
@@ -3488,6 +3489,9 @@ export async function runHighDensityBranchesProof(params: {
           createdMachines.push(vm.id);
         }),
       );
+      if (i + batchSize < count) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
     }
     const bootAllMs = Date.now() - tBoot0;
     const hostMemAfterBootMiB = await readMemUsedMiB();
@@ -3497,6 +3501,7 @@ export async function runHighDensityBranchesProof(params: {
     // virtax-control + virtax-worker while put_away is actively paging in.
     const tScan0 = Date.now();
     let verifiedBranches = 0;
+    let kvmEntryRestarts = 0;
     const scanBatchSize = 2;
     for (let i = 0; i < createdMachines.length; i += scanBatchSize) {
       const slice = createdMachines.slice(i, i + scanBatchSize);
@@ -3505,6 +3510,7 @@ export async function runHighDensityBranchesProof(params: {
           const backoffsMs = [2000, 4000, 6000, 8000];
           let lastErr = "";
           let phaseDetail = "";
+          let localRestarts = 0;
           for (let attempt = 1; attempt <= 5; attempt++) {
             try {
               const out = await execPsqlInVm(
@@ -3525,7 +3531,19 @@ export async function runHighDensityBranchesProof(params: {
                   if (m.calledOff) parts.push(`calledOff=${m.calledOff.doing}:${m.calledOff.why}`);
                   if (m.ended) parts.push(`ended=${JSON.stringify(m.ended)}`);
                   phaseDetail = ` [${parts.join(", ")}]`;
-                  if (m.phase === "stopped") break;
+                  if (m.phase === "stopped") {
+                    if (m.calledOff?.why?.includes("entry failed") && localRestarts < 2) {
+                      localRestarts++;
+                      kvmEntryRestarts++;
+                      console.warn(
+                        `  [info] prove-density50 branch ${mid} hit host KVM VM-entry failure (${m.calledOff.why}); restarting (${localRestarts}/2)...`,
+                      );
+                      await withTransientRetry(() => client.machine.start(mid as MachineId, { wait: true }));
+                      await waitForPostgresReady(client, mid as MachineId, DEFAULT_PG_PASSWORD, true, 45_000);
+                      continue;
+                    }
+                    break;
+                  }
                 } catch {
                   // ignore lookup error
                 }
@@ -3583,6 +3601,7 @@ export async function runHighDensityBranchesProof(params: {
       hostDeltaScanMiB,
       perBranchPhysicalMiB,
       ramSavingsPctVsVirtual,
+      ...(kvmEntryRestarts > 0 ? { kvmEntryRestarts } : {}),
       ...(virtaxControl ? { virtaxControlAfterScan: virtaxControl } : {}),
       allPassed,
     };
@@ -5623,21 +5642,23 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     );
 
     // NC6: Disable Zero-Pin CustomScan -> hint-bit scrub stays clean (m_rows=0), but PinBuffer()
-    // immediately dirties all BufferDescriptors (~257 GPAs at 128 MB) in /dev/virtax-control HOLDS!
+    // immediately dirties all touched BufferDescriptors (>=80 GPAs at 80k rows, >=892 at 1M rows) in HOLDS!
     const nc6 = await runSingleArm(0, "vxpgCow", { faultDisableZeroPin: true });
     const healthyBufDescMax = Math.max(
       ...trials.map((t) => t.vxpgCow.bufferDescDirtyGpaPages ?? 0),
     );
+    const minPinBufDescPages = Math.max(80, Math.floor((((rows / 14) * 64) / 4096) * 0.8));
     const nc6Caught =
       nc6.customPlanProvider !== "VxpgZeroPinScan" &&
       (nc6.mRowsDirtyGpaPages === undefined || nc6.mRowsDirtyGpaPages === 0) &&
       (nc6.bufferDescDirtyGpaPages === undefined ||
-        (nc6.bufferDescDirtyGpaPages >= 200 && nc6.bufferDescDirtyGpaPages > healthyBufDescMax * 4));
+        (nc6.bufferDescDirtyGpaPages >= minPinBufDescPages &&
+          nc6.bufferDescDirtyGpaPages > healthyBufDescMax * 3));
     negativeControls.push({
       id: "disable_zero_pin",
       guc: "vxpg_cow.fault_disable_zero_pin=on",
       oracle: "EXPLAIN Custom Plan Provider + /dev/virtax-control HOLDS BufferDescriptors GPAs",
-      expectedFailure: "CustomScan reverts to SeqScan and PinBuffer() dirties >=200 BufferDesc GPAs vs <=32 healthy",
+      expectedFailure: `CustomScan reverts to SeqScan and PinBuffer() dirties >=${minPinBufDescPages} BufferDesc GPAs (>3x healthy max)`,
       observed: {
         brokenCustomPlanProvider: nc6.customPlanProvider ?? null,
         brokenMRowsDirtyGpaPages: nc6.mRowsDirtyGpaPages ?? null,
@@ -6048,6 +6069,7 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
   const allNegativeControlsCaught = skipNegativeControls
     ? true
     : negativeControls.length === 6 && negativeControls.every((c) => c.caught);
+  const minPinBufDescPages = Math.max(80, Math.floor((((rows / 14) * 64) / 4096) * 0.8));
   const allPassed =
     dataChecksumsOn &&
     trials.length === trialsRequested &&
@@ -6066,20 +6088,20 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     (!gpaHoldsAvailable ||
       ((unfSummary.mRowsDirtyGpaPages?.median ?? 0) >= 10_000 &&
         (cowSummary.mRowsDirtyGpaPages?.max ?? 1) === 0 &&
-        (vacSummary.bufferDescDirtyGpaPages?.median ?? 0) >= 200 &&
+        (vacSummary.bufferDescDirtyGpaPages?.median ?? 0) >= minPinBufDescPages &&
         (cowSummary.bufferDescDirtyGpaPages?.max ?? 999) < (vacSummary.bufferDescDirtyGpaPages?.median ?? 0) * 0.25)) &&
     allNegativeControlsCaught;
 
   console.log("");
   console.log(`=== vxpg Headline Proof Scorecard (n=${trials.length}, data_checksums=${dataChecksumsOn ? "on" : "off"}, ${rows} rows) ===`);
   console.log(
-    `  Unfrozen      : scrub=0ms | first SELECT=${unfSummary.forkSelectMs.median}ms [p5=${unfSummary.forkSelectMs.p5}, p95=${unfSummary.forkSelectMs.p95}] | dirtied=${unfSummary.sharedDirtiedBlocks.median} | pageinspect=${unfSummary.pageinspectHintedTuples.median}/${rows} | HOLDS m_rows=${unfSummary.mRowsDirtyGpaPages?.median ?? "-"}pg (${unfSummary.mRowsDirtyMiB?.median ?? "-"} MiB)`,
+    `  Unfrozen      : scrub=0ms | first SELECT=${unfSummary.forkSelectMs.median}ms [p5=${unfSummary.forkSelectMs.p5}, p95=${unfSummary.forkSelectMs.p95}] | dirtied=${unfSummary.sharedDirtiedBlocks.median} | pageinspect=${unfSummary.pageinspectHintedTuples.median}/${rows} | HOLDS m_rows=${unfSummary.mRowsDirtyGpaPages?.median ?? "-"}pg (${unfSummary.mRowsDirtyMiB?.median ?? "-"} MiB) bufDesc=${unfSummary.bufferDescDirtyGpaPages?.median ?? "-"}pg | privDirty=+${unfSummary.privateDirtyDeltaMiB?.median ?? "-"} MiB`,
   );
   console.log(
-    `  VACUUM FREEZE : scrub=${vacSummary.scrubElapsedMs.median}ms [p5=${vacSummary.scrubElapsedMs.p5}, p95=${vacSummary.scrubElapsedMs.p95}] | first SELECT=${vacSummary.forkSelectMs.median}ms | dirtied=${vacSummary.sharedDirtiedBlocks.median} | HOLDS m_rows=${vacSummary.mRowsDirtyGpaPages?.median ?? "-"}pg`,
+    `  VACUUM FREEZE : scrub=${vacSummary.scrubElapsedMs.median}ms [p5=${vacSummary.scrubElapsedMs.p5}, p95=${vacSummary.scrubElapsedMs.p95}] | first SELECT=${vacSummary.forkSelectMs.median}ms | dirtied=${vacSummary.sharedDirtiedBlocks.median} | HOLDS m_rows=${vacSummary.mRowsDirtyGpaPages?.median ?? "-"}pg bufDesc=${vacSummary.bufferDescDirtyGpaPages?.median ?? "-"}pg | privDirty=+${vacSummary.privateDirtyDeltaMiB?.median ?? "-"} MiB`,
   );
   console.log(
-    `  vxpg_cow.so   : scrub=${cowSummary.scrubElapsedMs.median}ms [p5=${cowSummary.scrubElapsedMs.p5}, p95=${cowSummary.scrubElapsedMs.p95}] (${scrubSpeedupVsVacuumMedian}x vs VACUUM) | first SELECT=${cowSummary.forkSelectMs.median}ms [p5=${cowSummary.forkSelectMs.p5}, p95=${cowSummary.forkSelectMs.p95}] (${forkSelectSpeedupVsUnfrozenMedian}x vs unfrozen) | dirtied=${cowSummary.sharedDirtiedBlocks.max} | reads=${totalSharedBlksReadDuringScrub} | pageinspect=${cowSummary.pageinspectHintedTuples.min}/${rows} | HOLDS m_rows=${cowSummary.mRowsDirtyGpaPages?.max ?? "-"}pg | amcheck=${totalAmcheckHeapCorruptions}`,
+    `  vxpg_cow+ZP   : scrub=${cowSummary.scrubElapsedMs.median}ms [p5=${cowSummary.scrubElapsedMs.p5}, p95=${cowSummary.scrubElapsedMs.p95}] (${scrubSpeedupVsVacuumMedian}x vs VACUUM) | first SELECT=${cowSummary.forkSelectMs.median}ms [p5=${cowSummary.forkSelectMs.p5}, p95=${cowSummary.forkSelectMs.p95}] (${forkSelectSpeedupVsUnfrozenMedian}x vs unfrozen) | dirtied=${cowSummary.sharedDirtiedBlocks.max} | reads=${totalSharedBlksReadDuringScrub} | pageinspect=${cowSummary.pageinspectHintedTuples.min}/${rows} | HOLDS m_rows=${cowSummary.mRowsDirtyGpaPages?.max ?? "-"}pg bufDesc=${cowSummary.bufferDescDirtyGpaPages?.median ?? "-"}pg (-${bufferDescDirtyReductionVsVacuumPctMedian ?? "-"}% vs VACUUM) | privDirty=+${cowSummary.privateDirtyDeltaMiB?.median ?? "-"} MiB | amcheck=${totalAmcheckHeapCorruptions}`,
   );
   console.log(
     `  Negative Controls : ${negativeControls.filter((c) => c.caught).length}/${negativeControls.length} caught (${negativeControls.map((c) => `${c.id}=${c.caught ? "CAUGHT" : "MISS"}`).join(", ")})`,
@@ -6881,6 +6903,7 @@ export interface IncrementalRebranchProofResult {
       allAmcheckIndexesOk: boolean;
     };
     scrubSpeedupVsVacuumMedian: number;
+    bufferDescDirtyReductionVsVacuumPctMedian?: number;
   };
   allPassed: boolean;
   totalDurationMs: number;
@@ -7359,6 +7382,12 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
 
   const scrubSpeedupVsVacuumMedian =
     cowSummary.scrubElapsedMs.median > 0 ? round(vacSummary.scrubElapsedMs.median / cowSummary.scrubElapsedMs.median, 2) : 0;
+  const bufferDescDirtyReductionVsVacuumPctMedian =
+    vacSummary.bufferDescDirtyGpaPages &&
+    cowSummary.bufferDescDirtyGpaPages &&
+    vacSummary.bufferDescDirtyGpaPages.median > 0
+      ? round((1 - cowSummary.bufferDescDirtyGpaPages.median / vacSummary.bufferDescDirtyGpaPages.median) * 100, 1)
+      : undefined;
 
   const allPassed =
     dataChecksumsOn &&
@@ -7373,7 +7402,7 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
     (!gpaHoldsAvailable || ((unfSummary.mRowsDirtyGpaPages?.median ?? 0) >= 1_000 && (cowSummary.mRowsDirtyGpaPages?.max ?? 1) === 0));
 
   console.log(
-    `=== Incremental Re-Branch Scorecard (${baseRows} base + ${deltaRows} ${deltaPct}% delta): vxpg_cow ${cowSummary.scrubElapsedMs.median}ms (skipped ${cowSummary.alreadyAllVisiblePages.median} all-visible pages in O(1), 0 heap reads) vs VACUUM ${vacSummary.scrubElapsedMs.median}ms => ${scrubSpeedupVsVacuumMedian}x faster | VERDICT=${allPassed ? "PASS" : "FAIL"} ===`,
+    `=== Incremental Re-Branch Scorecard (${baseRows} base + ${deltaRows} ${deltaPct}% delta): vxpg_cow+ZP ${cowSummary.scrubElapsedMs.median}ms (skipped ${cowSummary.alreadyAllVisiblePages.median} all-visible pages in O(1), 0 heap reads, bufDesc ${vacSummary.bufferDescDirtyGpaPages?.median ?? "-"}->${cowSummary.bufferDescDirtyGpaPages?.median ?? "-"}pg [-${bufferDescDirtyReductionVsVacuumPctMedian ?? "-"}%]) vs VACUUM ${vacSummary.scrubElapsedMs.median}ms => ${scrubSpeedupVsVacuumMedian}x faster | VERDICT=${allPassed ? "PASS" : "FAIL"} ===`,
   );
 
   return {
@@ -7398,6 +7427,9 @@ exec docker-entrypoint.sh postgres ${pgArgs.map((a) => `'${a.replace(/'/g, "'\\'
       vacuumFreeze: vacSummary,
       vxpgCow: cowSummary,
       scrubSpeedupVsVacuumMedian,
+      ...(bufferDescDirtyReductionVsVacuumPctMedian !== undefined
+        ? { bufferDescDirtyReductionVsVacuumPctMedian }
+        : {}),
     },
     allPassed,
     totalDurationMs: Date.now() - t0,

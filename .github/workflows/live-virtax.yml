@@ -63,7 +63,7 @@ concurrency:
 
 jobs:
   live-headline-n10:
-    name: "Live Headline Proof (n=10 + 6 External Oracles + 5 Negative Controls)"
+    name: "Live Headline Proof (n=10 + 6 External Oracles + 6 Negative Controls)"
     if: (github.event_name == 'workflow_dispatch' && inputs.run_headline_n10 == true) || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-26.04
     timeout-minutes: 25
@@ -115,7 +115,7 @@ jobs:
           curl -fsS http://127.0.0.1:9464/health
           echo ""
 
-      - name: Run pre-registered n=10 headline proof + 5 live negative controls
+      - name: Run pre-registered n=10 headline proof + 6 live negative controls
         env:
           IMAGE_TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || 'latest' }}
           HEADLINE_TRIALS: ${{ inputs.headline_trials || '10' }}
@@ -147,13 +147,15 @@ jobs:
             .gpaHoldsAvailable == true and
             .summary.unfrozen.mRowsDirtyGpaPages.median >= 10000 and
             .summary.vxpgCow.mRowsDirtyGpaPages.max == 0 and
+            .summary.vacuumFreeze.bufferDescDirtyGpaPages.median >= 80 and
+            .summary.vxpgCow.bufferDescDirtyGpaPages.max < (.summary.vacuumFreeze.bufferDescDirtyGpaPages.median * 0.25) and
             .summary.vxpgCow.sharedDirtiedBlocks.max == 0 and
             .summary.vxpgCow.buffercacheDirtyAfterRead.max == 0 and
             .summary.vxpgCow.totalSharedBlksReadDuringScrub == 0 and
             .summary.vxpgCow.totalAmcheckHeapCorruptions == 0 and
             .summary.vxpgCow.allAmcheckIndexesOk == true and
             .allNegativeControlsCaught == true and
-            (.negativeControls | length) == 5 and
+            (.negativeControls | length) == 6 and
             (.negativeControls | all(.caught == true))
           ' /tmp/ci-headline-n10.json >/dev/null
 
@@ -166,11 +168,11 @@ jobs:
             const lines = [
               `## Live Headline Proof (n=${h.trialsCompleted}, stock virtax ${d.clusterBuild}, data_checksums=on, ${h.rows.toLocaleString()} rows)`,
               "",
-              "| Mode | Pre-Capture Scrub (med, p5/p95) | Fork 1st SELECT (med, p5/p95) | `pageinspect` Hinted Before Fork | `EXPLAIN` / `pg_buffercache` Dirtied | Host `HOLDS` `m_rows` Dirty GPAs | VMM `Private_Dirty` Delta | `pg_amcheck` |",
-              "|---|---:|---:|---:|---:|---:|---:|---:|",
-              `| Unfrozen baseline | 0 ms | ${fmt(s.unfrozen.forkSelectMs, " ms")} | ${s.unfrozen.pageinspectHintedTuples.median} / ${h.rows} | ${s.unfrozen.sharedDirtiedBlocks.median} / ${s.unfrozen.buffercacheDirtyAfterRead.median} | ${s.unfrozen.mRowsDirtyGpaPages ? fmt(s.unfrozen.mRowsDirtyGpaPages, " pg") : "-"} (${s.unfrozen.mRowsDirtyMiB?.median ?? "-"} MiB) | ${s.unfrozen.privateDirtyDeltaMiB ? fmt(s.unfrozen.privateDirtyDeltaMiB, " MiB") : "-"} | - |`,
-              `| \`VACUUM (FREEZE, ANALYZE)\` | ${fmt(s.vacuumFreeze.scrubElapsedMs, " ms")} | ${fmt(s.vacuumFreeze.forkSelectMs, " ms")} | ${s.vacuumFreeze.pageinspectHintedTuples.median} / ${h.rows} | ${s.vacuumFreeze.sharedDirtiedBlocks.median} / ${s.vacuumFreeze.buffercacheDirtyAfterRead.median} | ${s.vacuumFreeze.mRowsDirtyGpaPages ? fmt(s.vacuumFreeze.mRowsDirtyGpaPages, " pg") : "-"} | ${s.vacuumFreeze.privateDirtyDeltaMiB ? fmt(s.vacuumFreeze.privateDirtyDeltaMiB, " MiB") : "-"} | - |`,
-              `| **\`vxpg_cow.so\`** | **${fmt(s.vxpgCow.scrubElapsedMs, " ms")}** (${s.scrubSpeedupVsVacuumMedian}x vs VACUUM) | **${fmt(s.vxpgCow.forkSelectMs, " ms")}** (${s.forkSelectSpeedupVsUnfrozenMedian}x vs unfrozen) | **${s.vxpgCow.pageinspectHintedTuples.min} / ${h.rows}** (0 disk reads) | **${s.vxpgCow.sharedDirtiedBlocks.max} / ${s.vxpgCow.buffercacheDirtyAfterRead.max}** | **${s.vxpgCow.mRowsDirtyGpaPages ? s.vxpgCow.mRowsDirtyGpaPages.max + " pg (0.00 MiB)" : "-"}** | **${s.vxpgCow.privateDirtyDeltaMiB ? fmt(s.vxpgCow.privateDirtyDeltaMiB, " MiB") : "-"}** | **${s.vxpgCow.totalAmcheckHeapCorruptions} errors** |`,
+              "| Mode | Pre-Capture Scrub (med, p5/p95) | Fork 1st SELECT (med, p5/p95) | `pageinspect` Hinted | `EXPLAIN` / `pg_buffercache` Dirtied | Host `HOLDS` `m_rows` GPAs | Host `HOLDS` `BufferDesc` GPAs | VMM `Private_Dirty` | `pg_amcheck` |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+              `| Unfrozen baseline | 0 ms | ${fmt(s.unfrozen.forkSelectMs, " ms")} | ${s.unfrozen.pageinspectHintedTuples.median} / ${h.rows} | ${s.unfrozen.sharedDirtiedBlocks.median} / ${s.unfrozen.buffercacheDirtyAfterRead.median} | ${s.unfrozen.mRowsDirtyGpaPages ? fmt(s.unfrozen.mRowsDirtyGpaPages, " pg") : "-"} (${s.unfrozen.mRowsDirtyMiB?.median ?? "-"} MiB) | ${s.unfrozen.bufferDescDirtyGpaPages ? fmt(s.unfrozen.bufferDescDirtyGpaPages, " pg") : "-"} | ${s.unfrozen.privateDirtyDeltaMiB ? fmt(s.unfrozen.privateDirtyDeltaMiB, " MiB") : "-"} | - |`,
+              `| \`VACUUM (FREEZE, ANALYZE)\` | ${fmt(s.vacuumFreeze.scrubElapsedMs, " ms")} | ${fmt(s.vacuumFreeze.forkSelectMs, " ms")} | ${s.vacuumFreeze.pageinspectHintedTuples.median} / ${h.rows} | ${s.vacuumFreeze.sharedDirtiedBlocks.median} / ${s.vacuumFreeze.buffercacheDirtyAfterRead.median} | ${s.vacuumFreeze.mRowsDirtyGpaPages ? fmt(s.vacuumFreeze.mRowsDirtyGpaPages, " pg") : "-"} | ${s.vacuumFreeze.bufferDescDirtyGpaPages ? fmt(s.vacuumFreeze.bufferDescDirtyGpaPages, " pg") : "-"} | ${s.vacuumFreeze.privateDirtyDeltaMiB ? fmt(s.vacuumFreeze.privateDirtyDeltaMiB, " MiB") : "-"} | - |`,
+              `| **\`vxpg_cow.so\` + \`VxpgZeroPinScan\`** | **${fmt(s.vxpgCow.scrubElapsedMs, " ms")}** (${s.scrubSpeedupVsVacuumMedian}x vs VACUUM) | **${fmt(s.vxpgCow.forkSelectMs, " ms")}** (${s.forkSelectSpeedupVsUnfrozenMedian}x vs unfrozen) | **${s.vxpgCow.pageinspectHintedTuples.min} / ${h.rows}** (0 reads) | **${s.vxpgCow.sharedDirtiedBlocks.max} / ${s.vxpgCow.buffercacheDirtyAfterRead.max}** | **${s.vxpgCow.mRowsDirtyGpaPages ? s.vxpgCow.mRowsDirtyGpaPages.max + " pg (0.00 MiB)" : "-"}** | **${s.vxpgCow.bufferDescDirtyGpaPages ? fmt(s.vxpgCow.bufferDescDirtyGpaPages, " pg") : "-"}** (-${s.bufferDescDirtyReductionVsVacuumPctMedian ?? "-"}% vs VACUUM) | **${s.vxpgCow.privateDirtyDeltaMiB ? fmt(s.vxpgCow.privateDirtyDeltaMiB, " MiB") : "-"}** | **${s.vxpgCow.totalAmcheckHeapCorruptions} errors** |`,
               "",
               `### Negative Controls (${h.negativeControls.filter((c) => c.caught).length}/${h.negativeControls.length} Caught)`,
               "",
@@ -217,6 +219,8 @@ jobs:
             .summary.unfrozen.mRowsDirtyGpaPages.median >= 50000 and
             .summary.unfrozen.privateDirtyDeltaMiB.median >= 500 and
             .summary.vxpgCow.mRowsDirtyGpaPages.max == 0 and
+            .summary.vacuumFreeze.bufferDescDirtyGpaPages.median >= 800 and
+            .summary.vxpgCow.bufferDescDirtyGpaPages.max < (.summary.vacuumFreeze.bufferDescDirtyGpaPages.median * 0.25) and
             .summary.vxpgCow.sharedDirtiedBlocks.max == 0 and
             .summary.vxpgCow.buffercacheDirtyAfterRead.max == 0 and
             .summary.vxpgCow.totalSharedBlksReadDuringScrub == 0 and
@@ -233,11 +237,11 @@ jobs:
               "",
               `### Large-Scale Check (n=${h.trialsCompleted}, ${h.rows.toLocaleString()} rows, ${h.sharedBuffers} shared_buffers, ${h.guestMemoryMiB} MiB RAM, ${h.guestCpus} vCPU, ${h.dataDiskGiB} GiB pgdata Disk, data_checksums=on)`,
               "",
-              "| Mode | Scrub (med) | Fork 1st SELECT (med) | `pageinspect` Hinted | `EXPLAIN` / `pg_buffercache` Dirtied | Host `HOLDS` `m_rows` Dirty GPAs | VMM `Private_Dirty` | `pg_amcheck` |",
-              "|---|---:|---:|---:|---:|---:|---:|---:|",
-              `| Unfrozen baseline | 0 ms | ${s.unfrozen.forkSelectMs.median} ms | ${s.unfrozen.pageinspectHintedTuples.median} / ${h.rows} | ${s.unfrozen.sharedDirtiedBlocks.median} / ${s.unfrozen.buffercacheDirtyAfterRead.median} | ${s.unfrozen.mRowsDirtyGpaPages?.median ?? "-"} pg (${s.unfrozen.mRowsDirtyMiB?.median ?? "-"} MiB) | +${s.unfrozen.privateDirtyDeltaMiB?.median ?? "-"} MiB | - |`,
-              `| \`VACUUM (FREEZE, ANALYZE)\` | ${s.vacuumFreeze.scrubElapsedMs.median} ms | ${s.vacuumFreeze.forkSelectMs.median} ms | ${s.vacuumFreeze.pageinspectHintedTuples.median} / ${h.rows} | ${s.vacuumFreeze.sharedDirtiedBlocks.median} / ${s.vacuumFreeze.buffercacheDirtyAfterRead.median} | ${s.vacuumFreeze.mRowsDirtyGpaPages?.median ?? "-"} pg (${s.vacuumFreeze.mRowsDirtyMiB?.median ?? "-"} MiB) | +${s.vacuumFreeze.privateDirtyDeltaMiB?.median ?? "-"} MiB | - |`,
-              `| **\`vxpg_cow.so\`** | **${s.vxpgCow.scrubElapsedMs.median} ms** (${s.scrubSpeedupVsVacuumMedian}x vs VACUUM, 0 reads) | **${s.vxpgCow.forkSelectMs.median} ms** (${s.forkSelectSpeedupVsUnfrozenMedian}x vs unfrozen) | **${s.vxpgCow.pageinspectHintedTuples.min} / ${h.rows}** | **${s.vxpgCow.sharedDirtiedBlocks.max} / ${s.vxpgCow.buffercacheDirtyAfterRead.max}** | **${s.vxpgCow.mRowsDirtyGpaPages?.max ?? "-"} pg (0.00 MiB)** | **+${s.vxpgCow.privateDirtyDeltaMiB?.median ?? "-"} MiB** | **${s.vxpgCow.totalAmcheckHeapCorruptions} errors** |`,
+              "| Mode | Scrub (med) | Fork 1st SELECT (med) | `pageinspect` Hinted | `EXPLAIN` / `pg_buffercache` Dirtied | Host `HOLDS` `m_rows` GPAs | Host `HOLDS` `BufferDesc` GPAs | VMM `Private_Dirty` | `pg_amcheck` |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+              `| Unfrozen baseline | 0 ms | ${s.unfrozen.forkSelectMs.median} ms | ${s.unfrozen.pageinspectHintedTuples.median} / ${h.rows} | ${s.unfrozen.sharedDirtiedBlocks.median} / ${s.unfrozen.buffercacheDirtyAfterRead.median} | ${s.unfrozen.mRowsDirtyGpaPages?.median ?? "-"} pg (${s.unfrozen.mRowsDirtyMiB?.median ?? "-"} MiB) | ${s.unfrozen.bufferDescDirtyGpaPages?.median ?? "-"} pg (${s.unfrozen.bufferDescDirtyMiB?.median ?? "-"} MiB) | +${s.unfrozen.privateDirtyDeltaMiB?.median ?? "-"} MiB | - |`,
+              `| \`VACUUM (FREEZE, ANALYZE)\` | ${s.vacuumFreeze.scrubElapsedMs.median} ms | ${s.vacuumFreeze.forkSelectMs.median} ms | ${s.vacuumFreeze.pageinspectHintedTuples.median} / ${h.rows} | ${s.vacuumFreeze.sharedDirtiedBlocks.median} / ${s.vacuumFreeze.buffercacheDirtyAfterRead.median} | ${s.vacuumFreeze.mRowsDirtyGpaPages?.median ?? "-"} pg (${s.vacuumFreeze.mRowsDirtyMiB?.median ?? "-"} MiB) | ${s.vacuumFreeze.bufferDescDirtyGpaPages?.median ?? "-"} pg (${s.vacuumFreeze.bufferDescDirtyMiB?.median ?? "-"} MiB) | +${s.vacuumFreeze.privateDirtyDeltaMiB?.median ?? "-"} MiB | - |`,
+              `| **\`vxpg_cow.so\` + \`VxpgZeroPinScan\`** | **${s.vxpgCow.scrubElapsedMs.median} ms** (${s.scrubSpeedupVsVacuumMedian}x vs VACUUM, 0 reads) | **${s.vxpgCow.forkSelectMs.median} ms** (${s.forkSelectSpeedupVsUnfrozenMedian}x vs unfrozen) | **${s.vxpgCow.pageinspectHintedTuples.min} / ${h.rows}** | **${s.vxpgCow.sharedDirtiedBlocks.max} / ${s.vxpgCow.buffercacheDirtyAfterRead.max}** | **${s.vxpgCow.mRowsDirtyGpaPages?.max ?? "-"} pg (0.00 MiB)** | **${s.vxpgCow.bufferDescDirtyGpaPages?.median ?? "-"} pg (-${s.bufferDescDirtyReductionVsVacuumPctMedian ?? "-"}% vs VACUUM)** | **+${s.vxpgCow.privateDirtyDeltaMiB?.median ?? "-"} MiB** | **${s.vxpgCow.totalAmcheckHeapCorruptions} errors** |`,
             ];
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
           '
