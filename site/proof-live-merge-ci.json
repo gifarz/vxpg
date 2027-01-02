@@ -1,7 +1,7 @@
 {
-  "timestamp": "2027-01-02T05:34:14.774Z",
-  "commit": "86f9221125b7b398bf18541420ea3f6771099c2f",
-  "serviceImagesTag": "86f9221125b7b398bf18541420ea3f6771099c2f",
+  "timestamp": "2027-01-02T08:31:09.595Z",
+  "commit": "577ff5afad5142730e8eb592155b8c0c5bfde055",
+  "serviceImagesTag": "577ff5afad5142730e8eb592155b8c0c5bfde055",
   "environment": "GitHub Actions ubuntu-26.04 L1 KVM (7.0.0-1024-azure, 4 vCPU, 15 GiB RAM)",
   "clusterBuild": "dba406df9d07b3d9",
   "clusterRules": 16,
@@ -17,8 +17,8 @@
     ],
     "conflictZeroMutationsOnTarget": true,
     "rehearsalPassed": true,
-    "rehearsalForkMs": 977,
-    "rehearsalApplyMs": 97,
+    "rehearsalForkMs": 967,
+    "rehearsalApplyMs": 115,
     "rehearsalAmcheckSupported": true,
     "rehearsalAmcheckCorruptions": 0,
     "rehearsalAmcheckIndexesChecked": 2,
@@ -36,7 +36,7 @@
     "xminCasRaceAborted40001": true,
     "xminCasRacePreservedMainValue": true,
     "leakedRehearsalMachines": 0,
-    "applyMs": 133,
-    "totalDurationMs": 11140
+    "applyMs": 138,
+    "totalDurationMs": 13153
   }
 }

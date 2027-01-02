@@ -1,15 +1,15 @@
 {
-  "timestamp": "2027-01-02T05:37:21.703Z",
-  "commit": "86f9221125b7b398bf18541420ea3f6771099c2f",
-  "serviceImagesTag": "86f9221125b7b398bf18541420ea3f6771099c2f",
+  "timestamp": "2027-01-02T08:36:54.954Z",
+  "commit": "577ff5afad5142730e8eb592155b8c0c5bfde055",
+  "serviceImagesTag": "577ff5afad5142730e8eb592155b8c0c5bfde055",
   "environment": "GitHub Actions ubuntu-26.04 L1 KVM (7.0.0-1024-azure, 4 vCPU, 15 GiB RAM)",
   "clusterBuild": "dba406df9d07b3d9",
   "clusterRules": 16,
   "incrementalRebranchProof": {
     "protocolVersion": "1.0",
-    "command": "node dist/cli.js prove-incremental --trials 5 --base-rows 1000000 --delta-rows 10000 --cpus 2 --memory 2560 --shared-buffers 1024MB --data-disk-gib 4 --pg-cow-image ghcr.io/gifarz/vxpg/pg17:86f9221125b7b398bf18541420ea3f6771099c2f --worker-mem-cmd cat /proc/meminfo --out /tmp/ci-incremental.json",
+    "command": "node dist/cli.js prove-incremental --trials 5 --base-rows 1000000 --delta-rows 10000 --cpus 2 --memory 2560 --shared-buffers 1024MB --data-disk-gib 4 --pg-cow-image ghcr.io/gifarz/vxpg/pg17:577ff5afad5142730e8eb592155b8c0c5bfde055 --worker-mem-cmd cat /proc/meminfo --out /tmp/ci-incremental.json",
     "pgVersion": "17.12",
-    "pgCowImage": "ghcr.io/gifarz/vxpg/pg17:86f9221125b7b398bf18541420ea3f6771099c2f",
+    "pgCowImage": "ghcr.io/gifarz/vxpg/pg17:577ff5afad5142730e8eb592155b8c0c5bfde055",
     "dataChecksumsOn": true,
     "baseRows": 1000000,
     "deltaRows": 10000,
@@ -25,50 +25,50 @@
       {
         "trial": 1,
         "unfrozen": {
-          "preCaptureMs": 165,
+          "preCaptureMs": 215,
           "scrubElapsedMs": 0,
-          "captureMs": 522,
+          "captureMs": 566,
           "heapSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2319.26,
+          "forkSelectMs": 3328.37,
           "sharedDirtiedBlocks": 1073,
-          "privateDirtyDeltaMiB": 50.51,
+          "privateDirtyDeltaMiB": 49.15,
           "mRowsDirtyGpaPages": 2145,
           "mRowsDirtyMiB": 8.379,
-          "bufferBlocksDirtyGpaPages": 2251,
-          "bufferDescDirtyGpaPages": 1233,
-          "ownLayerDirtyMiBTotal": 98.625
+          "bufferBlocksDirtyGpaPages": 2241,
+          "bufferDescDirtyGpaPages": 1255,
+          "ownLayerDirtyMiBTotal": 97.801
         },
         "vacuumFreeze": {
-          "preCaptureMs": 27319,
-          "scrubElapsedMs": 23239.87,
-          "captureMs": 8038,
+          "preCaptureMs": 38874,
+          "scrubElapsedMs": 33390.71,
+          "captureMs": 8320,
           "heapSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2044.85,
+          "forkSelectMs": 2989.34,
           "sharedDirtiedBlocks": 0,
-          "privateDirtyDeltaMiB": 30.26,
+          "privateDirtyDeltaMiB": 28.69,
           "mRowsDirtyGpaPages": 0,
           "mRowsDirtyMiB": 0,
-          "bufferBlocksDirtyGpaPages": 92,
-          "bufferDescDirtyGpaPages": 1230,
-          "ownLayerDirtyMiBTotal": 76.223
+          "bufferBlocksDirtyGpaPages": 102,
+          "bufferDescDirtyGpaPages": 1178,
+          "ownLayerDirtyMiBTotal": 69.277
         },
         "vxpgCow": {
-          "preCaptureMs": 468,
-          "scrubElapsedMs": 280.12,
-          "captureMs": 550,
-          "heapBuffersScanned": 72268,
-          "alreadyAllVisiblePages": 71171,
+          "preCaptureMs": 616,
+          "scrubElapsedMs": 364.26,
+          "captureMs": 622,
+          "heapBuffersScanned": 72267,
+          "alreadyAllVisiblePages": 71170,
           "buffersDirtiedDuringScrub": 1109,
           "heapSharedBlksReadDuringScrub": 0,
           "vmSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2051.25,
+          "forkSelectMs": 2569.06,
           "sharedDirtiedBlocks": 0,
-          "privateDirtyDeltaMiB": 31.3,
+          "privateDirtyDeltaMiB": 27.47,
           "mRowsDirtyGpaPages": 0,
           "mRowsDirtyMiB": 0,
-          "bufferBlocksDirtyGpaPages": 94,
-          "bufferDescDirtyGpaPages": 1230,
-          "ownLayerDirtyMiBTotal": 68.484,
+          "bufferBlocksDirtyGpaPages": 104,
+          "bufferDescDirtyGpaPages": 83,
+          "ownLayerDirtyMiBTotal": 66.941,
           "amcheckHeapCorruptions": 0,
           "amcheckIndexOk": true
         }
@@ -76,197 +76,197 @@
       {
         "trial": 2,
         "unfrozen": {
-          "preCaptureMs": 169,
+          "preCaptureMs": 220,
           "scrubElapsedMs": 0,
-          "captureMs": 569,
+          "captureMs": 584,
           "heapSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2380.61,
+          "forkSelectMs": 3423.35,
           "sharedDirtiedBlocks": 1073,
-          "privateDirtyDeltaMiB": 50.31,
+          "privateDirtyDeltaMiB": 52.12,
           "mRowsDirtyGpaPages": 2145,
           "mRowsDirtyMiB": 8.379,
           "bufferBlocksDirtyGpaPages": 2241,
-          "bufferDescDirtyGpaPages": 1240,
-          "ownLayerDirtyMiBTotal": 98.809
+          "bufferDescDirtyGpaPages": 1261,
+          "ownLayerDirtyMiBTotal": 97.527
         },
         "vacuumFreeze": {
-          "preCaptureMs": 29820,
-          "scrubElapsedMs": 25836.3,
-          "captureMs": 8322,
+          "preCaptureMs": 44812,
+          "scrubElapsedMs": 39156.3,
+          "captureMs": 8324,
           "heapSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2076.16,
+          "forkSelectMs": 3068.43,
           "sharedDirtiedBlocks": 0,
-          "privateDirtyDeltaMiB": 30.2,
+          "privateDirtyDeltaMiB": 30.38,
           "mRowsDirtyGpaPages": 0,
           "mRowsDirtyMiB": 0,
           "bufferBlocksDirtyGpaPages": 92,
-          "bufferDescDirtyGpaPages": 1230,
-          "ownLayerDirtyMiBTotal": 72.695
+          "bufferDescDirtyGpaPages": 1178,
+          "ownLayerDirtyMiBTotal": 73.543
         },
         "vxpgCow": {
-          "preCaptureMs": 481,
-          "scrubElapsedMs": 286.74,
-          "captureMs": 551,
+          "preCaptureMs": 642,
+          "scrubElapsedMs": 397.97,
+          "captureMs": 592,
           "heapBuffersScanned": 72268,
           "alreadyAllVisiblePages": 71171,
           "buffersDirtiedDuringScrub": 1109,
           "heapSharedBlksReadDuringScrub": 0,
           "vmSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2046.63,
+          "forkSelectMs": 2608.02,
           "sharedDirtiedBlocks": 0,
-          "privateDirtyDeltaMiB": 30.88,
+          "privateDirtyDeltaMiB": 27.22,
           "mRowsDirtyGpaPages": 0,
           "mRowsDirtyMiB": 0,
           "bufferBlocksDirtyGpaPages": 94,
-          "bufferDescDirtyGpaPages": 1230,
-          "ownLayerDirtyMiBTotal": 67.379
+          "bufferDescDirtyGpaPages": 80,
+          "ownLayerDirtyMiBTotal": 64.266
         }
       },
       {
         "trial": 3,
         "unfrozen": {
-          "preCaptureMs": 166,
+          "preCaptureMs": 222,
           "scrubElapsedMs": 0,
-          "captureMs": 525,
+          "captureMs": 557,
           "heapSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2286.53,
+          "forkSelectMs": 3487.84,
           "sharedDirtiedBlocks": 1073,
-          "privateDirtyDeltaMiB": 47.12,
+          "privateDirtyDeltaMiB": 50.68,
           "mRowsDirtyGpaPages": 2145,
           "mRowsDirtyMiB": 8.379,
           "bufferBlocksDirtyGpaPages": 2251,
-          "bufferDescDirtyGpaPages": 1233,
-          "ownLayerDirtyMiBTotal": 95.953
+          "bufferDescDirtyGpaPages": 1261,
+          "ownLayerDirtyMiBTotal": 97.352
         },
         "vacuumFreeze": {
-          "preCaptureMs": 25509,
-          "scrubElapsedMs": 21494.08,
-          "captureMs": 8199,
+          "preCaptureMs": 40686,
+          "scrubElapsedMs": 35176.35,
+          "captureMs": 8373,
           "heapSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2034.86,
+          "forkSelectMs": 3002.66,
           "sharedDirtiedBlocks": 0,
-          "privateDirtyDeltaMiB": 30.48,
+          "privateDirtyDeltaMiB": 30.69,
           "mRowsDirtyGpaPages": 0,
           "mRowsDirtyMiB": 0,
           "bufferBlocksDirtyGpaPages": 92,
-          "bufferDescDirtyGpaPages": 1230,
-          "ownLayerDirtyMiBTotal": 68.59
+          "bufferDescDirtyGpaPages": 1178,
+          "ownLayerDirtyMiBTotal": 72.973
         },
         "vxpgCow": {
-          "preCaptureMs": 488,
-          "scrubElapsedMs": 290.82,
-          "captureMs": 556,
+          "preCaptureMs": 632,
+          "scrubElapsedMs": 387.65,
+          "captureMs": 587,
           "heapBuffersScanned": 72268,
           "alreadyAllVisiblePages": 71171,
           "buffersDirtiedDuringScrub": 1109,
           "heapSharedBlksReadDuringScrub": 0,
           "vmSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 1992.97,
+          "forkSelectMs": 2618.45,
           "sharedDirtiedBlocks": 0,
-          "privateDirtyDeltaMiB": 29.99,
+          "privateDirtyDeltaMiB": 26.66,
           "mRowsDirtyGpaPages": 0,
           "mRowsDirtyMiB": 0,
           "bufferBlocksDirtyGpaPages": 94,
-          "bufferDescDirtyGpaPages": 1230,
-          "ownLayerDirtyMiBTotal": 69.102
+          "bufferDescDirtyGpaPages": 83,
+          "ownLayerDirtyMiBTotal": 64.527
         }
       },
       {
         "trial": 4,
         "unfrozen": {
-          "preCaptureMs": 162,
+          "preCaptureMs": 226,
           "scrubElapsedMs": 0,
-          "captureMs": 538,
+          "captureMs": 565,
           "heapSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2335.84,
+          "forkSelectMs": 3425.31,
           "sharedDirtiedBlocks": 1073,
-          "privateDirtyDeltaMiB": 50,
+          "privateDirtyDeltaMiB": 50.48,
           "mRowsDirtyGpaPages": 2145,
           "mRowsDirtyMiB": 8.379,
-          "bufferBlocksDirtyGpaPages": 2241,
-          "bufferDescDirtyGpaPages": 1237,
-          "ownLayerDirtyMiBTotal": 99.301
+          "bufferBlocksDirtyGpaPages": 2251,
+          "bufferDescDirtyGpaPages": 1257,
+          "ownLayerDirtyMiBTotal": 97.719
         },
         "vacuumFreeze": {
-          "preCaptureMs": 29902,
-          "scrubElapsedMs": 25740.36,
-          "captureMs": 8036,
+          "preCaptureMs": 41612,
+          "scrubElapsedMs": 36163.26,
+          "captureMs": 8405,
           "heapSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2054.67,
+          "forkSelectMs": 3015.31,
           "sharedDirtiedBlocks": 0,
-          "privateDirtyDeltaMiB": 30.57,
+          "privateDirtyDeltaMiB": 31.23,
           "mRowsDirtyGpaPages": 0,
           "mRowsDirtyMiB": 0,
-          "bufferBlocksDirtyGpaPages": 92,
-          "bufferDescDirtyGpaPages": 1230,
-          "ownLayerDirtyMiBTotal": 69.406
+          "bufferBlocksDirtyGpaPages": 102,
+          "bufferDescDirtyGpaPages": 1178,
+          "ownLayerDirtyMiBTotal": 69.977
         },
         "vxpgCow": {
-          "preCaptureMs": 491,
-          "scrubElapsedMs": 290.85,
-          "captureMs": 567,
+          "preCaptureMs": 500,
+          "scrubElapsedMs": 352.48,
+          "captureMs": 604,
           "heapBuffersScanned": 72267,
           "alreadyAllVisiblePages": 71170,
           "buffersDirtiedDuringScrub": 1109,
           "heapSharedBlksReadDuringScrub": 0,
           "vmSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2019.43,
+          "forkSelectMs": 2613.28,
           "sharedDirtiedBlocks": 0,
-          "privateDirtyDeltaMiB": 29.86,
+          "privateDirtyDeltaMiB": 27.08,
           "mRowsDirtyGpaPages": 0,
           "mRowsDirtyMiB": 0,
           "bufferBlocksDirtyGpaPages": 104,
-          "bufferDescDirtyGpaPages": 1230,
-          "ownLayerDirtyMiBTotal": 70.359
+          "bufferDescDirtyGpaPages": 79,
+          "ownLayerDirtyMiBTotal": 65.871
         }
       },
       {
         "trial": 5,
         "unfrozen": {
-          "preCaptureMs": 160,
+          "preCaptureMs": 102,
           "scrubElapsedMs": 0,
-          "captureMs": 523,
+          "captureMs": 612,
           "heapSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2282.87,
+          "forkSelectMs": 3272.19,
           "sharedDirtiedBlocks": 1073,
-          "privateDirtyDeltaMiB": 49.7,
+          "privateDirtyDeltaMiB": 50.21,
           "mRowsDirtyGpaPages": 2145,
           "mRowsDirtyMiB": 8.379,
           "bufferBlocksDirtyGpaPages": 2241,
-          "bufferDescDirtyGpaPages": 1234,
-          "ownLayerDirtyMiBTotal": 96.445
+          "bufferDescDirtyGpaPages": 1257,
+          "ownLayerDirtyMiBTotal": 98.188
         },
         "vacuumFreeze": {
-          "preCaptureMs": 26956,
-          "scrubElapsedMs": 22964.67,
-          "captureMs": 8016,
+          "preCaptureMs": 42562,
+          "scrubElapsedMs": 37127.71,
+          "captureMs": 8384,
           "heapSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2044.9,
+          "forkSelectMs": 3043.12,
           "sharedDirtiedBlocks": 0,
-          "privateDirtyDeltaMiB": 30.53,
+          "privateDirtyDeltaMiB": 29.46,
           "mRowsDirtyGpaPages": 0,
           "mRowsDirtyMiB": 0,
           "bufferBlocksDirtyGpaPages": 102,
-          "bufferDescDirtyGpaPages": 1230,
-          "ownLayerDirtyMiBTotal": 68.73
+          "bufferDescDirtyGpaPages": 1178,
+          "ownLayerDirtyMiBTotal": 70.219
         },
         "vxpgCow": {
-          "preCaptureMs": 366,
-          "scrubElapsedMs": 276.19,
-          "captureMs": 558,
+          "preCaptureMs": 498,
+          "scrubElapsedMs": 367.7,
+          "captureMs": 566,
           "heapBuffersScanned": 72267,
           "alreadyAllVisiblePages": 71170,
           "buffersDirtiedDuringScrub": 1109,
           "heapSharedBlksReadDuringScrub": 0,
           "vmSharedBlksReadDuringScrub": 0,
-          "forkSelectMs": 2047.28,
+          "forkSelectMs": 2636.97,
           "sharedDirtiedBlocks": 0,
-          "privateDirtyDeltaMiB": 30.9,
+          "privateDirtyDeltaMiB": 27.42,
           "mRowsDirtyGpaPages": 0,
           "mRowsDirtyMiB": 0,
           "bufferBlocksDirtyGpaPages": 104,
-          "bufferDescDirtyGpaPages": 1230,
-          "ownLayerDirtyMiBTotal": 75.031
+          "bufferDescDirtyGpaPages": 83,
+          "ownLayerDirtyMiBTotal": 69.918
         }
       }
     ],
@@ -274,21 +274,21 @@
       "unfrozen": {
         "preCaptureMs": {
           "n": 5,
-          "min": 160,
-          "p5": 160.4,
-          "median": 165,
-          "mean": 164.4,
-          "p95": 168.4,
-          "max": 169
+          "min": 102,
+          "p5": 124.6,
+          "median": 220,
+          "mean": 197,
+          "p95": 225.2,
+          "max": 226
         },
         "forkSelectMs": {
           "n": 5,
-          "min": 2282.87,
-          "p5": 2283.6,
-          "median": 2319.26,
-          "mean": 2321.02,
-          "p95": 2371.66,
-          "max": 2380.61
+          "min": 3272.19,
+          "p5": 3283.43,
+          "median": 3423.35,
+          "mean": 3387.41,
+          "p95": 3475.33,
+          "max": 3487.84
         },
         "sharedDirtiedBlocks": {
           "n": 5,
@@ -308,43 +308,52 @@
           "p95": 2145,
           "max": 2145
         },
+        "bufferDescDirtyGpaPages": {
+          "n": 5,
+          "min": 1255,
+          "p5": 1255,
+          "median": 1257,
+          "mean": 1258,
+          "p95": 1261,
+          "max": 1261
+        },
         "privateDirtyDeltaMiB": {
           "n": 5,
-          "min": 47.12,
-          "p5": 47.64,
-          "median": 50,
-          "mean": 49.53,
-          "p95": 50.47,
-          "max": 50.51
+          "min": 49.15,
+          "p5": 49.36,
+          "median": 50.48,
+          "mean": 50.53,
+          "p95": 51.83,
+          "max": 52.12
         }
       },
       "vacuumFreeze": {
         "preCaptureMs": {
           "n": 5,
-          "min": 25509,
-          "p5": 25798.4,
-          "median": 27319,
-          "mean": 27901.2,
-          "p95": 29885.6,
-          "max": 29902
+          "min": 38874,
+          "p5": 39236.4,
+          "median": 41612,
+          "mean": 41709.2,
+          "p95": 44362,
+          "max": 44812
         },
         "scrubElapsedMs": {
           "n": 5,
-          "min": 21494.08,
-          "p5": 21788.2,
-          "median": 23239.87,
-          "mean": 23855.06,
-          "p95": 25817.11,
-          "max": 25836.3
+          "min": 33390.71,
+          "p5": 33747.84,
+          "median": 36163.26,
+          "mean": 36202.87,
+          "p95": 38750.58,
+          "max": 39156.3
         },
         "forkSelectMs": {
           "n": 5,
-          "min": 2034.86,
-          "p5": 2036.86,
-          "median": 2044.9,
-          "mean": 2051.09,
-          "p95": 2071.86,
-          "max": 2076.16
+          "min": 2989.34,
+          "p5": 2992,
+          "median": 3015.31,
+          "mean": 3023.77,
+          "p95": 3063.37,
+          "max": 3068.43
         },
         "sharedDirtiedBlocks": {
           "n": 5,
@@ -364,52 +373,61 @@
           "p95": 0,
           "max": 0
         },
+        "bufferDescDirtyGpaPages": {
+          "n": 5,
+          "min": 1178,
+          "p5": 1178,
+          "median": 1178,
+          "mean": 1178,
+          "p95": 1178,
+          "max": 1178
+        },
         "privateDirtyDeltaMiB": {
           "n": 5,
-          "min": 30.2,
-          "p5": 30.21,
-          "median": 30.48,
-          "mean": 30.41,
-          "p95": 30.56,
-          "max": 30.57
+          "min": 28.69,
+          "p5": 28.84,
+          "median": 30.38,
+          "mean": 30.09,
+          "p95": 31.12,
+          "max": 31.23
         }
       },
       "vxpgCow": {
         "preCaptureMs": {
           "n": 5,
-          "min": 366,
-          "p5": 386.4,
-          "median": 481,
-          "mean": 458.8,
-          "p95": 490.4,
-          "max": 491
+          "min": 498,
+          "p5": 498.4,
+          "median": 616,
+          "mean": 577.6,
+          "p95": 640,
+          "max": 642
         },
         "scrubElapsedMs": {
           "n": 5,
-          "min": 276.19,
-          "p5": 276.98,
-          "median": 286.74,
-          "mean": 284.94,
-          "p95": 290.84,
-          "max": 290.85
+          "min": 352.48,
+          "p5": 354.84,
+          "median": 367.7,
+          "mean": 374.01,
+          "p95": 395.91,
+          "max": 397.97
         },
         "alreadyAllVisiblePages": {
           "n": 5,
           "min": 71170,
           "p5": 71170,
-          "median": 71171,
-          "mean": 71171,
+          "median": 71170,
+          "mean": 71170,
           "p95": 71171,
           "max": 71171
         },
         "forkSelectMs": {
           "n": 5,
-          "min": 1992.97,
-          "p5": 1998.26,
-          "median": 2046.63,
-          "mean": 2031.51,
-          "p95": 2050.46,
-          "max": 2051.25
+          "min": 2569.06,
+          "p5": 2576.85,
+          "median": 2613.28,
+          "mean": 2609.16,
+          "p95": 2633.27,
+          "max": 2636.97
         },
         "sharedDirtiedBlocks": {
           "n": 5,
@@ -429,22 +447,32 @@
           "p95": 0,
           "max": 0
         },
+        "bufferDescDirtyGpaPages": {
+          "n": 5,
+          "min": 79,
+          "p5": 79,
+          "median": 83,
+          "mean": 82,
+          "p95": 83,
+          "max": 83
+        },
         "privateDirtyDeltaMiB": {
           "n": 5,
-          "min": 29.86,
-          "p5": 29.89,
-          "median": 30.88,
-          "mean": 30.59,
-          "p95": 31.22,
-          "max": 31.3
+          "min": 26.66,
+          "p5": 26.74,
+          "median": 27.22,
+          "mean": 27.17,
+          "p95": 27.46,
+          "max": 27.47
         },
         "totalHeapSharedBlksReadDuringScrub": 0,
         "totalAmcheckHeapCorruptions": 0,
         "allAmcheckIndexesOk": true
       },
-      "scrubSpeedupVsVacuumMedian": 81.05
+      "scrubSpeedupVsVacuumMedian": 98.35,
+      "bufferDescDirtyReductionVsVacuumPctMedian": 93
     },
     "allPassed": true,
-    "totalDurationMs": 348485
+    "totalDurationMs": 476533
   }
 }

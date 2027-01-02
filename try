@@ -9,7 +9,7 @@ set -euo pipefail
 #
 # Optional flags:
 #   ./try                 # run full local bootstrap + live demo
-#   ./try --judge         # run pre-registered n=10 headline proof + 6 external oracles + 5 negative controls (PASS/FAIL)
+#   ./try --judge         # run pre-registered n=10 headline proof + 6 external oracles + 6 negative controls (PASS/FAIL)
 #   ./try --prove         # also run full live KVM proof suite (Exp A-K + Exp M v5)
 #   ./try --keep          # keep demo branches running after completion
 
@@ -105,7 +105,7 @@ fi
 
 echo "=== [5/5] Run live vxpg verification ==="
 if [ "$RUN_JUDGE" = "1" ]; then
-  echo "=== Judge Mode: Pre-registered n=${JUDGE_TRIALS} Headline Proof + 6 External Oracles + 5 Negative Controls ==="
+  echo "=== Judge Mode: Pre-registered n=${JUDGE_TRIALS} Headline Proof + 6 External Oracles + 6 Negative Controls ==="
   export VXPG_TAP_PROBE_URL="http://127.0.0.1:9464"
   node dist/cli.js doctor
   node dist/cli.js prove-headline \

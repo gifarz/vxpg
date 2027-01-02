@@ -908,7 +908,16 @@ function verifyStatSummary(label, actual, rawValues, digits = 2) {
   assert(actual.max === expMax, `${label}: max ${actual.max} != ${expMax}`);
 }
 
-function verifyHeadlineCowProof(path, { expectedTrials = 10, requireNegativeControls = true, minHoldsGpa = 10000 } = {}) {
+function verifyHeadlineCowProof(
+  path,
+  {
+    expectedTrials = 10,
+    requireNegativeControls = true,
+    expectedNegativeControls = 5,
+    requireZeroPin = false,
+    minHoldsGpa = 10000,
+  } = {},
+) {
   assert(existsSync(path), `${path}: required headline proof artifact is missing`);
   if (!existsSync(path)) return "";
   const raw = readFileSync(path, "utf8");
@@ -947,8 +956,32 @@ function verifyHeadlineCowProof(path, { expectedTrials = 10, requireNegativeCont
   assert(h.summary.vxpgCow.totalAmcheckHeapCorruptions === 0 && h.summary.vxpgCow.allAmcheckIndexesOk === true, `${path}: expected amcheck=0 across all forks`);
   if (h.summary.vxpgCow.bufferDescDirtyGpaPages) {
     verifyStatSummary(`${path} vxpgCow.bufferDescDirtyGpaPages`, h.summary.vxpgCow.bufferDescDirtyGpaPages, cow.map((x) => x.bufferDescDirtyGpaPages), 0);
-    assert(h.summary.vxpgCow.bufferDescDirtyGpaPages.min >= 256, `${path}: expected bufferDescDirtyGpaPages >= 256 (0.78125% PinBuffer floor)`);
     assert(h.summary.theoreticalBufferDescFloorPct === 0.78125, `${path}: expected theoreticalBufferDescFloorPct === 0.78125`);
+    if (requireZeroPin) {
+      verifyStatSummary(`${path} vacuum.bufferDescDirtyGpaPages`, h.summary.vacuumFreeze.bufferDescDirtyGpaPages, vac.map((x) => x.bufferDescDirtyGpaPages), 0);
+      assert(
+        h.summary.vxpgCow.bufferDescDirtyGpaPages.max < h.summary.vacuumFreeze.bufferDescDirtyGpaPages.median * 0.25,
+        `${path}: expected VxpgZeroPinScan BufferDesc dirty < 25% of VACUUM PinBuffer baseline`,
+      );
+      const expBdPct = round(
+        (1 - h.summary.vxpgCow.bufferDescDirtyGpaPages.median / h.summary.vacuumFreeze.bufferDescDirtyGpaPages.median) * 100,
+        1,
+      );
+      assert(
+        h.summary.bufferDescDirtyReductionVsVacuumPctMedian === expBdPct,
+        `${path}: bufferDescDirtyReductionVsVacuumPctMedian ${h.summary.bufferDescDirtyReductionVsVacuumPctMedian} != ${expBdPct}`,
+      );
+      for (const t of h.trials) {
+        assert(
+          t.vxpgCow.customPlanProvider === "VxpgZeroPinScan" &&
+            (t.vxpgCow.zeroPinBlocks ?? 0) > 0 &&
+            (t.vxpgCow.zeroPinFallbackBlocks ?? 0) === 0,
+          `${path} trial ${t.trial}: expected 100% VxpgZeroPinScan with 0 fallback blocks`,
+        );
+      }
+    } else {
+      assert(h.summary.vxpgCow.bufferDescDirtyGpaPages.min >= 256, `${path}: expected bufferDescDirtyGpaPages >= 256 (0.78125% PinBuffer floor)`);
+    }
   }
 
   const expScrubSpeedup = round(h.summary.vacuumFreeze.scrubElapsedMs.median / h.summary.vxpgCow.scrubElapsedMs.median, 2);
@@ -957,15 +990,27 @@ function verifyHeadlineCowProof(path, { expectedTrials = 10, requireNegativeCont
   assert(h.summary.forkSelectSpeedupVsUnfrozenMedian === expSelectSpeedup, `${path}: forkSelectSpeedupVsUnfrozenMedian mismatch`);
 
   if (requireNegativeControls) {
-    const reqNc = ["skip_hint_scrub", "skip_vm_update", "skip_posting_lists", "skip_lsn_recheck", "skip_atfork_reseed"];
-    assert(h.allNegativeControlsCaught === true && Array.isArray(h.negativeControls) && h.negativeControls.length === 5, `${path}: expected 5/5 negative controls caught`);
+    const reqNc =
+      expectedNegativeControls === 6
+        ? ["skip_hint_scrub", "disable_zero_pin", "skip_vm_update", "skip_posting_lists", "skip_lsn_recheck", "skip_atfork_reseed"]
+        : ["skip_hint_scrub", "skip_vm_update", "skip_posting_lists", "skip_lsn_recheck", "skip_atfork_reseed"];
+    assert(
+      h.allNegativeControlsCaught === true &&
+        Array.isArray(h.negativeControls) &&
+        h.negativeControls.length === expectedNegativeControls,
+      `${path}: expected ${expectedNegativeControls}/${expectedNegativeControls} negative controls caught`,
+    );
     for (const id of reqNc) {
       const nc = h.negativeControls.find((c) => c.id === id);
       assert(Boolean(nc && nc.caught === true), `${path}: negative control "${id}" missing or not caught`);
     }
   }
+  const bdTag =
+    requireZeroPin && h.summary.vxpgCow.bufferDescDirtyGpaPages
+      ? `, HOLDS bufDesc=${h.summary.vacuumFreeze.bufferDescDirtyGpaPages.median}->${h.summary.vxpgCow.bufferDescDirtyGpaPages.median}pg (-${h.summary.bufferDescDirtyReductionVsVacuumPctMedian}%)`
+      : "";
   console.log(
-    `[OK]   ${path} (n=${h.trialsCompleted}, rows=${h.rows}, sb=${h.sharedBuffers}, checksums=on, HOLDS m_rows=${h.summary.unfrozen.mRowsDirtyGpaPages.median}->${h.summary.vxpgCow.mRowsDirtyGpaPages.max}pg, scrub=${h.summary.vxpgCow.scrubElapsedMs.median}ms [p5=${h.summary.vxpgCow.scrubElapsedMs.p5},p95=${h.summary.vxpgCow.scrubElapsedMs.p95}] vs VACUUM ${h.summary.vacuumFreeze.scrubElapsedMs.median}ms [${expScrubSpeedup}x], SELECT=${h.summary.vxpgCow.forkSelectMs.median}ms vs ${h.summary.unfrozen.forkSelectMs.median}ms [${expSelectSpeedup}x], amcheck=0${requireNegativeControls ? ", NC=5/5 caught" : ""}, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (n=${h.trialsCompleted}, rows=${h.rows}, sb=${h.sharedBuffers}, checksums=on, HOLDS m_rows=${h.summary.unfrozen.mRowsDirtyGpaPages.median}->${h.summary.vxpgCow.mRowsDirtyGpaPages.max}pg${bdTag}, scrub=${h.summary.vxpgCow.scrubElapsedMs.median}ms [p5=${h.summary.vxpgCow.scrubElapsedMs.p5},p95=${h.summary.vxpgCow.scrubElapsedMs.p95}] vs VACUUM ${h.summary.vacuumFreeze.scrubElapsedMs.median}ms [${expScrubSpeedup}x], SELECT=${h.summary.vxpgCow.forkSelectMs.median}ms vs ${h.summary.unfrozen.forkSelectMs.median}ms [${expSelectSpeedup}x], amcheck=0${requireNegativeControls ? `, NC=${expectedNegativeControls}/${expectedNegativeControls} caught` : ""}, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
   );
   return raw;
 }
@@ -1050,37 +1095,48 @@ function verifyIncrementalRebranchProof(path, { expectedTrials = 5 } = {}) {
 
   const expScrubSpd = round(inc.summary.vacuumFreeze.scrubElapsedMs.median / inc.summary.vxpgCow.scrubElapsedMs.median, 2);
   assert(inc.summary.scrubSpeedupVsVacuumMedian === expScrubSpd, `${path}: scrubSpeedupVsVacuumMedian mismatch`);
+  let incBdTag = "";
+  if (inc.summary.vxpgCow.bufferDescDirtyGpaPages && inc.summary.vacuumFreeze.bufferDescDirtyGpaPages) {
+    verifyStatSummary(`${path} vxpgCow.bufferDescDirtyGpaPages`, inc.summary.vxpgCow.bufferDescDirtyGpaPages, cow.map((x) => x.bufferDescDirtyGpaPages), 0);
+    verifyStatSummary(`${path} vacuum.bufferDescDirtyGpaPages`, inc.summary.vacuumFreeze.bufferDescDirtyGpaPages, vac.map((x) => x.bufferDescDirtyGpaPages), 0);
+    assert(
+      inc.summary.vxpgCow.bufferDescDirtyGpaPages.max < inc.summary.vacuumFreeze.bufferDescDirtyGpaPages.median * 0.25,
+      `${path}: expected incremental VxpgZeroPinScan BufferDesc dirty < 25% of VACUUM baseline`,
+    );
+    incBdTag = `, HOLDS bufDesc=${inc.summary.vacuumFreeze.bufferDescDirtyGpaPages.median}->${inc.summary.vxpgCow.bufferDescDirtyGpaPages.median}pg (-${inc.summary.bufferDescDirtyReductionVsVacuumPctMedian}%)`;
+  }
   console.log(
-    `[OK]   ${path} (n=${inc.trialsCompleted}, base=${inc.baseRows} + delta=${inc.deltaRows}, skippedAllVis=${inc.summary.vxpgCow.alreadyAllVisiblePages.median}, HOLDS m_rows=${inc.summary.unfrozen.mRowsDirtyGpaPages.median}->0pg, scrub=${inc.summary.vxpgCow.scrubElapsedMs.median}ms [0 heap reads] vs VACUUM ${inc.summary.vacuumFreeze.scrubElapsedMs.median}ms = ${expScrubSpd}x, SELECT=${inc.summary.vxpgCow.forkSelectMs.median}ms, amcheck=0, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
+    `[OK]   ${path} (n=${inc.trialsCompleted}, base=${inc.baseRows} + delta=${inc.deltaRows}, skippedAllVis=${inc.summary.vxpgCow.alreadyAllVisiblePages.median}, HOLDS m_rows=${inc.summary.unfrozen.mRowsDirtyGpaPages.median}->0pg${incBdTag}, scrub=${inc.summary.vxpgCow.scrubElapsedMs.median}ms [0 heap reads] vs VACUUM ${inc.summary.vacuumFreeze.scrubElapsedMs.median}ms = ${expScrubSpd}x, SELECT=${inc.summary.vxpgCow.forkSelectMs.median}ms, amcheck=0, commit=${data.commit.slice(0, 7)}, sha256=${sha256(raw)})`,
   );
   return raw;
 }
 
-// 0. Pre-registered n=10 Headline Proof + 6 External Oracles + 5 Live Negative Controls (Stock virtax 0.1.30 rules 16, 5/5 GREEN Run 53253909112 @ 86f9221):
+// 0. Pre-registered n=10 Headline Proof + 6 External Oracles + 6 Live Negative Controls + VxpgZeroPinScan (Stock virtax 0.1.30 rules 16, 5/5 GREEN Run 53271545056 @ 577ff5a):
 const headlineCi = resolve("docs/proof-headline-0.1.30-ci.json");
-const headlineCiRaw = verifyHeadlineCowProof(headlineCi);
+const headlineCiRaw = verifyHeadlineCowProof(headlineCi, { requireZeroPin: true, expectedNegativeControls: 6 });
 verifyMirror(headlineCi, resolve("site/proof-headline-ci.json"), headlineCiRaw);
 
-// 0b. Large-Scale Verification (2 GiB shared_buffers, 1,000,000 rows / 558.04 MiB table, 2 vCPU, 4 GiB pgdata Disk, n=3, Run 53253909112 @ 86f9221):
+// 0b. Large-Scale Verification (2 GiB shared_buffers, 1,000,000 rows / 558.04 MiB table, 2 vCPU, 4 GiB pgdata Disk, n=3, Run 53271545056 @ 577ff5a):
 const headlineScale2gCi = resolve("docs/proof-headline-scale2g-0.1.30-ci.json");
 const headlineScale2gCiRaw = verifyHeadlineCowProof(headlineScale2gCi, {
   expectedTrials: 3,
   requireNegativeControls: false,
+  requireZeroPin: true,
   minHoldsGpa: 140000,
 });
 verifyMirror(headlineScale2gCi, resolve("site/proof-headline-scale2g-ci.json"), headlineScale2gCiRaw);
 
-// 0c. Killer Regime A — Partially-Resident 1.2 GiB Table / 256MB shared_buffers (n=3, Run 53253909112 @ 86f9221):
+// 0c. Killer Regime A — Partially-Resident 1.2 GiB Table / 256MB shared_buffers (n=3, Run 53271545056 @ 577ff5a):
 const partialResCi = resolve("docs/proof-partial-resident-0.1.30-ci.json");
 const partialResCiRaw = verifyPartialResidentProof(partialResCi, { expectedTrials: 3 });
 verifyMirror(partialResCi, resolve("site/proof-partial-resident-ci.json"), partialResCiRaw);
 
-// 0d. Killer Regime B — Incremental 1% Delta Re-Branching (1M base + 10k delta, n=5, Run 53253909112 @ 86f9221):
+// 0d. Killer Regime B — Incremental 1% Delta Re-Branching (1M base + 10k delta, n=5, Run 53271545056 @ 577ff5a):
 const incrementalCi = resolve("docs/proof-incremental-0.1.30-ci.json");
 const incrementalCiRaw = verifyIncrementalRebranchProof(incrementalCi, { expectedTrials: 5 });
 verifyMirror(incrementalCi, resolve("site/proof-incremental-ci.json"), incrementalCiRaw);
 
-// 1. Unified Public GitHub Actions Stock virtax 0.1.30 (rules 16) Run 53253909112 (ALL 5 JOBS GREEN @ 86f9221):
+// 1. Unified Public GitHub Actions Stock virtax 0.1.30 (rules 16) Run 53271545056 (ALL 5 JOBS GREEN @ 577ff5a):
 //    1a. L1 KVM Full Proof & Bench (Exp A-K, M v5) + Multi-Frame Burst Exp O + Live Merge Exp P + COPY Rescue Exp Q + Fork-Fenced S3 DR Exp R
 const benchCi = resolve("docs/bench-results-virtax-0.1.30-ci-l1.json");
 const proofCi = resolve("docs/proof-virtax-0.1.30-ci-l1.json");
