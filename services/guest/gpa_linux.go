@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -41,34 +42,62 @@ func pidMapsContainVA(pid int, va uint64) bool {
 	return false
 }
 
-func resolvePostgresPID(hintPID int, va uint64) int {
-	if pidMapsContainVA(hintPID, va) {
-		return hintPID
+func pidStatusMatchesInnerPID(rootPID, targetInnerPID int) bool {
+	if rootPID <= 0 || targetInnerPID <= 0 {
+		return false
 	}
-	entries, err := os.ReadDir("/proc")
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", rootPID))
 	if err != nil {
-		return hintPID
+		return false
 	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid <= 1 {
-			continue
-		}
-		comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
-		if err != nil {
-			continue
-		}
-		if !strings.HasPrefix(strings.TrimSpace(string(comm)), "postgres") {
-			continue
-		}
-		if pidMapsContainVA(pid, va) {
-			return pid
+	nsPids := parseNSpidsFromStatus(string(raw))
+	return len(nsPids) > 0 && nsPids[len(nsPids)-1] == targetInnerPID
+}
+
+// candidatePostgresPIDs returns root-namespace postgres PIDs whose /proc/<pid>/maps contain va,
+// prioritizing exact matches for backendPID (including across container PID namespaces via NSpid),
+// followed by other postgres processes sorted descending by PID so active backends/bgwriter are
+// probed ahead of a clean-restarted postmaster whose BufferBlocks PTEs may never have been faulted.
+func candidatePostgresPIDs(backendPID, postmasterPID int, va uint64) (exactBackend []int, others []int) {
+	seen := make(map[int]bool)
+	entries, err := os.ReadDir("/proc")
+	if err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			pid, err := strconv.Atoi(e.Name())
+			if err != nil || pid <= 1 {
+				continue
+			}
+			comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+			if err != nil {
+				continue
+			}
+			if !strings.HasPrefix(strings.TrimSpace(string(comm)), "postgres") {
+				continue
+			}
+			if !pidMapsContainVA(pid, va) {
+				continue
+			}
+			seen[pid] = true
+			if backendPID > 0 && (pid == backendPID || pidStatusMatchesInnerPID(pid, backendPID)) {
+				exactBackend = append(exactBackend, pid)
+			} else {
+				others = append(others, pid)
+			}
 		}
 	}
-	return hintPID
+	sort.Slice(exactBackend, func(i, j int) bool { return exactBackend[i] > exactBackend[j] })
+	sort.Slice(others, func(i, j int) bool { return others[i] > others[j] })
+	if backendPID > 0 && !seen[backendPID] && pidMapsContainVA(backendPID, va) {
+		exactBackend = append([]int{backendPID}, exactBackend...)
+		seen[backendPID] = true
+	}
+	if postmasterPID > 0 && !seen[postmasterPID] && pidMapsContainVA(postmasterPID, va) {
+		others = append(others, postmasterPID)
+	}
+	return exactBackend, others
 }
 
 func readPagemapRangePFNs(f *os.File, vaStart, lengthBytes, pageBytes uint64) ([]uint64, error) {
@@ -122,46 +151,105 @@ func resolveSharedBufferGPAsOS(va *pgSharedBufferVaddrs, blkStart, descStart uin
 		BlockBytes:    va.BlockBytes,
 		NBuffers:      va.NBuffers,
 	}
-	// Prefer the still-open backend PID (which just faulted clean read-only PTEs for every
-	// resident shared buffer in vxpg_shared_buffer_vaddrs) over postmaster, falling back to
-	// PostmasterPID if the backend PID is unavailable.
-	hintPID := va.BackendPID
-	if hintPID <= 0 || !pidMapsContainVA(hintPID, blkStart) {
-		hintPID = va.PostmasterPID
-	}
-	pid := resolvePostgresPID(hintPID, blkStart)
-	rep.ResolvedPID = pid
-	f, err := os.Open(fmt.Sprintf("/proc/%d/pagemap", pid))
-	if err != nil {
-		rep.Error = fmt.Sprintf("open /proc/%d/pagemap: %v", pid, err)
-		return rep
-	}
-	defer f.Close()
-
-	blkPFNs, err := readPagemapRangePFNs(f, blkStart, va.BufferBlocks.Bytes, va.PageBytes)
-	if err != nil {
-		rep.Error = fmt.Sprintf("read BufferBlocks pagemap: %v", err)
-		return rep
-	}
-	descPFNs, err := readPagemapRangePFNs(f, descStart, va.BufferDescriptors.Bytes, va.PageBytes)
-	if err != nil {
-		rep.Error = fmt.Sprintf("read BufferDescriptors pagemap: %v", err)
-		return rep
-	}
-	if len(blkPFNs) == 0 {
-		rep.Error = "pagemap returned 0 non-zero PFNs (CAP_SYS_ADMIN required)"
-		return rep
-	}
-
-	rep.Supported = true
-	rep.BufferBlocksRuns, rep.BufferBlocksPages = mergePagePFNs(blkPFNs)
-	rep.BufferDescRuns, rep.BufferDescPages = mergePagePFNs(descPFNs)
-
-	// Resolve per-relation resident shared_buffers VAs directly to guest PFNs.
 	pagesPerBuf := va.BlockBytes / va.PageBytes
 	if pagesPerBuf == 0 {
 		pagesPerBuf = 2
 	}
+	var expectedRelPages uint64
+	for _, r := range va.Relations {
+		if r.ResidentBuffers > 0 {
+			expectedRelPages += uint64(r.ResidentBuffers) * pagesPerBuf
+		}
+	}
+
+	// Prefer the still-open backend PID (matched directly or across container PID namespaces via
+	// /proc/<pid>/status NSpid), which just faulted clean read-only PTEs for every resident shared
+	// buffer in vxpg_shared_buffer_vaddrs(). If needed, probe remaining postgres processes sorted
+	// descending by PID so we never get stuck on a clean-restarted postmaster with 0 faulted PTEs.
+	exact, others := candidatePostgresPIDs(va.BackendPID, va.PostmasterPID, blkStart)
+	ordered := make([]int, 0, len(exact)+len(others))
+	ordered = append(ordered, exact...)
+	ordered = append(ordered, others...)
+	if len(ordered) == 0 {
+		fallback := va.BackendPID
+		if fallback <= 0 {
+			fallback = va.PostmasterPID
+		}
+		if fallback > 0 {
+			ordered = append(ordered, fallback)
+		}
+	}
+
+	var bestPID int
+	var bestFile *os.File
+	var bestBlkPFNs []uint64
+	var bestDescPFNs []uint64
+	var lastPID int
+	var lastErr error
+
+	defer func() {
+		if bestFile != nil {
+			_ = bestFile.Close()
+		}
+	}()
+
+	for idx, candPID := range ordered {
+		lastPID = candPID
+		f, err := os.Open(fmt.Sprintf("/proc/%d/pagemap", candPID))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		blkPFNs, err := readPagemapRangePFNs(f, blkStart, va.BufferBlocks.Bytes, va.PageBytes)
+		if err != nil {
+			lastErr = err
+			_ = f.Close()
+			continue
+		}
+		descPFNs, err := readPagemapRangePFNs(f, descStart, va.BufferDescriptors.Bytes, va.PageBytes)
+		if err != nil {
+			lastErr = err
+			_ = f.Close()
+			continue
+		}
+		if len(blkPFNs) > len(bestBlkPFNs) {
+			if bestFile != nil {
+				_ = bestFile.Close()
+			}
+			bestPID = candPID
+			bestFile = f
+			bestBlkPFNs = blkPFNs
+			bestDescPFNs = descPFNs
+		} else {
+			_ = f.Close()
+		}
+		// Exact backend match with present PFNs already faulted every resident BufferBlock PTE.
+		if idx < len(exact) && len(bestBlkPFNs) > 0 {
+			break
+		}
+		if expectedRelPages > 0 && uint64(len(bestBlkPFNs)) >= expectedRelPages {
+			break
+		}
+	}
+
+	if bestPID == 0 {
+		bestPID = lastPID
+	}
+	rep.ResolvedPID = bestPID
+	if bestFile == nil || len(bestBlkPFNs) == 0 {
+		if lastErr != nil {
+			rep.Error = fmt.Sprintf("read pagemap across %d candidates (backend=%d postmaster=%d last=%d): %v", len(ordered), va.BackendPID, va.PostmasterPID, lastPID, lastErr)
+		} else {
+			rep.Error = fmt.Sprintf("pagemap returned 0 non-zero PFNs across %d candidates (backend=%d postmaster=%d exact=%v last=%d; CAP_SYS_ADMIN required)", len(ordered), va.BackendPID, va.PostmasterPID, exact, lastPID)
+		}
+		return rep
+	}
+
+	rep.Supported = true
+	rep.BufferBlocksRuns, rep.BufferBlocksPages = mergePagePFNs(bestBlkPFNs)
+	rep.BufferDescRuns, rep.BufferDescPages = mergePagePFNs(bestDescPFNs)
+
+	// Resolve per-relation resident shared_buffers VAs directly to guest PFNs.
 	rels := make([]RelationGpaSummary, 0, len(va.Relations))
 	for _, r := range va.Relations {
 		relPFNs := make([]uint64, 0, uint64(r.ResidentBuffers)*pagesPerBuf)
@@ -171,7 +259,7 @@ func resolveSharedBufferGPAsOS(va *pgSharedBufferVaddrs, blkStart, descStart uin
 			}
 			vaOff := blkStart + uint64(run[0])*va.BlockBytes
 			byteLen := uint64(run[1]) * va.BlockBytes
-			p, rErr := readPagemapRangePFNs(f, vaOff, byteLen, va.PageBytes)
+			p, rErr := readPagemapRangePFNs(bestFile, vaOff, byteLen, va.PageBytes)
 			if rErr == nil && len(p) > 0 {
 				relPFNs = append(relPFNs, p...)
 			}

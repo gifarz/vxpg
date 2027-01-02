@@ -308,3 +308,18 @@ func TestCowScrubResultAndForkEpochJSON(t *testing.T) {
 		t.Fatalf("missing PRNG epoch fields in forkAudit JSON: %s", string(b))
 	}
 }
+
+func TestParseNSpidsFromStatus(t *testing.T) {
+	status := "Name:\tpostgres\nUmask:\t0077\nState:\tS (sleeping)\nPid:\t148\nNSpid:\t148\t37\nNSpgid:\t148\t37\n"
+	got := parseNSpidsFromStatus(status)
+	want := []int{148, 37}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parseNSpidsFromStatus = %v, want %v", got, want)
+	}
+	if got[len(got)-1] != 37 {
+		t.Fatalf("expected innermost container PID 37, got %d", got[len(got)-1])
+	}
+	if none := parseNSpidsFromStatus("Name:\tpostgres\nPid:\t12\n"); len(none) != 0 {
+		t.Fatalf("expected empty slice when NSpid absent, got %v", none)
+	}
+}

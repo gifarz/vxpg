@@ -66,6 +66,25 @@ func parseHexUint64(s string) (uint64, error) {
 	return strconv.ParseUint(trimmed, 16, 64)
 }
 
+// parseNSpidsFromStatus parses the Linux /proc/<pid>/status "NSpid:" line, returning
+// the process's PID from outermost (root) namespace to innermost (container) namespace.
+func parseNSpidsFromStatus(statusText string) []int {
+	for _, line := range strings.Split(statusText, "\n") {
+		if !strings.HasPrefix(line, "NSpid:") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimPrefix(line, "NSpid:"))
+		out := make([]int, 0, len(fields))
+		for _, f := range fields {
+			if v, err := strconv.Atoi(f); err == nil && v > 0 {
+				out = append(out, v)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 // mergePagePFNs deduplicates, sorts, and merges contiguous 4 KiB PFNs into compact runs.
 func mergePagePFNs(pfns []uint64) ([]GpaPageRun, uint64) {
 	if len(pfns) == 0 {
